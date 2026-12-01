@@ -103,3 +103,39 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
     db.sqlite.close()
   }
 })
+
+test('待转写录像依修改时间降序，相同时间优先较新编号，驻留完成可插队', async () => {
+  const db = openDatabase(':memory:', migrations),
+    order: number[] = []
+  const queue = new JobQueue(
+    db.orm,
+    {
+      asr: {
+        concurrency: 1,
+        async run(j) {
+          order.push(JSON.parse(j.payloadJson).id)
+        },
+      },
+    },
+    () => {},
+  )
+  try {
+    for (const [id, date] of [
+      [1, 300],
+      [2, 100],
+      [3, 300],
+      [4, 50],
+    ]) {
+      db.sqlite
+        .prepare('INSERT INTO recordings(id,title,recorded_at) VALUES(?,?,?)')
+        .run(id, '节目' + id, date)
+      queue.enqueue('asr', { id }, 1, id === 4 ? 2 : 0)
+    }
+    queue.start()
+    for (let i = 0; i < 100 && order.length !== 4; i++) await delay(10)
+    assert.deepEqual(order, [4, 3, 1, 2])
+  } finally {
+    await queue.stop()
+    db.sqlite.close()
+  }
+})

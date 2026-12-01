@@ -136,11 +136,15 @@ export class Rclone {
       )
     ).item
   }
-  async read(fs: string, file: string, signal: AbortSignal, range?: { start: number; end: number }) {
+  async streamAddress(fs: string, file: string) {
     const d = await this.session()
     const url =
       d.url + '/[' + encodeURIComponent(fs) + ']/' + file.split('/').map(encodeURIComponent).join('/')
-    const headers: Record<string, string> = { Authorization: d.authorization }
+    return { url, authorization: d.authorization }
+  }
+  async read(fs: string, file: string, signal: AbortSignal, range?: { start: number; end: number }) {
+    const { url, authorization } = await this.streamAddress(fs, file)
+    const headers: Record<string, string> = { Authorization: authorization }
     if (range) headers.Range = 'bytes=' + range.start + '-' + range.end
     const response = await fetch(url, { headers, signal })
     if (!response.ok || (range && response.status !== 206)) {

@@ -136,13 +136,15 @@ export class Storage {
       )
     )
       throw new Error('此目录已挂载')
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       if (!d.id)
-        this.db
-          .prepare(
-            "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,kind) VALUES(?,?,?,?,?,?,?,'zspace')",
-          )
-          .run(...args)
+        return Number(
+          this.db
+            .prepare(
+              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,kind) VALUES(?,?,?,?,?,?,?,'zspace')",
+            )
+            .run(...args).lastInsertRowid,
+        )
       else {
         const old = this.dirs().find((x) => x.id === d.id)
         if (!old) throw new Error('极空间目录不存在')
@@ -153,6 +155,7 @@ export class Storage {
             'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=? WHERE id=?',
           )
           .run(...args, d.id)
+        return d.id
       }
     })()
   }

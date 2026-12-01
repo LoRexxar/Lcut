@@ -69,12 +69,43 @@ export type SessionRow = { id: string; title: string }
 export type SessionView = SessionRow & { items: ChatItem[]; busy: boolean; partial: string }
 export type AgentEvent = { id: string; partial?: string }
 const session = z.uuid()
+export const engineMode = z.enum(['off', 'offline', 'audio', 'cloud'])
+const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().min(1).max(500) })
+export type ModelChoice = z.infer<typeof choice>
+export type Catalog = {
+  models: (ModelChoice & { name: string; ready: boolean; audio: boolean; reasoning: boolean })[]
+  providers: { id: string; name: string; ready: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
+  selection: Record<'chat' | 'background' | 'audio', ModelChoice | null>
+  thinking: 'off' | 'low' | 'medium' | 'high'
+}
+export type ProviderLogin = {
+  provider: string
+  status: 'working' | 'done' | 'error'
+  message: string
+  code?: string
+  link: boolean
+  prompt?: { label: string; secret: boolean; options?: { id: string; label: string }[] }
+}
 export const agentInputs = {
+  aiCatalog: z.undefined(),
+  aiLogin: z.string().min(1).max(160),
+  aiLoginState: z.undefined(),
+  aiLoginOpen: z.undefined(),
+  aiLoginAnswer: z.string().min(1).max(8192),
+  aiLoginCancel: z.undefined(),
+  aiLogout: z.string().min(1).max(160),
+  aiChoose: z.object({
+    role: z.enum(['chat', 'background', 'audio']),
+    model: choice.nullable(),
+    thinking: z.enum(['off', 'low', 'medium', 'high']).optional(),
+  }),
+  aiProviderKey: z.object({ provider: z.string().min(1).max(160), key: z.string().trim().max(8192) }),
+  automation: z.object({ autoAsr: engineMode, autoSummary: z.boolean().optional() }),
   aiSettings: z.undefined(),
   aiSaveSettings: z.object({
     chat: endpoint,
     background: endpoint,
-    autoAsr: z.enum(['off', 'offline', 'cloud']),
+    autoAsr: engineMode,
     autoSummary: z.boolean(),
   }),
   aiDrafts: z.undefined(),
@@ -92,10 +123,20 @@ export const agentInputs = {
 export type AiSettings = {
   chat: PublicEndpoint
   background: PublicEndpoint
-  autoAsr: 'off' | 'offline' | 'cloud'
+  autoAsr: z.infer<typeof engineMode>
   autoSummary: boolean
 }
 export interface AgentResults {
+  aiLogin: void
+  aiLoginState: ProviderLogin | null
+  aiLoginOpen: void
+  aiLoginAnswer: void
+  aiLoginCancel: void
+  aiLogout: void
+  aiCatalog: Catalog
+  aiChoose: void
+  aiProviderKey: void
+  automation: void
   aiDrafts: Card[]
   aiSettings: AiSettings
   aiSaveSettings: void

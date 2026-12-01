@@ -262,7 +262,7 @@ function Detail({
         <>
           <h3>字幕（{cues.length} 句）</h3>
           <div className="buttons">
-            {(['offline', 'cloud'] as const).map((engine) => (
+            {(['offline', 'audio', 'cloud'] as const).map((engine) => (
               <button
                 disabled={busy}
                 key={engine}
@@ -273,7 +273,7 @@ function Detail({
                   })
                 }
               >
-                {engine === 'offline' ? '离线转字幕' : '云端转字幕'}
+                {engine === 'offline' ? '离线转字幕' : engine === 'audio' ? '大模型转字幕' : '云端转字幕'}
               </button>
             ))}
             <button

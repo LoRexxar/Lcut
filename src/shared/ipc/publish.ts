@@ -39,8 +39,6 @@ export const publishInputs = {
   pubGenerate: z.object({ asset: id, platforms: z.array(platform).min(1).max(5) }),
   pubAccountAdd: platform.default('bilibili'),
   pubLoginConfirm: z.object({ id, alias: z.string().trim().min(1).max(120) }),
-  pubPlugins: z.undefined(),
-  pubPlugin: z.object({ platform, clear: z.boolean() }),
   pubVerify: id,
   pubRecord: z.object({ id, remoteId: z.string().trim().min(1).max(300), url: z.string().url().max(4096) }),
   pubAccountRemove: id,
@@ -95,8 +93,6 @@ export interface PublishResults {
   pubSubmit: number
   pubOpen: void
   pubGenerate: (Copy & { platform: Platform })[]
-  pubPlugins: Partial<Record<Platform, string>>
-  pubPlugin: void
   pubVerify: void
   pubRecord: void
   pubLoginConfirm: void

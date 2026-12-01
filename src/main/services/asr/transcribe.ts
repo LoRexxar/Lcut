@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { AgentSettings } from '../agent/runtime'
 import { z } from 'zod'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { MediaSettings } from './config'
@@ -120,11 +121,57 @@ export class Transcriber {
     private model: ModelManager,
     private settings: MediaSettings,
     private request: (url: string, init?: RequestInit) => Promise<Response>,
+    private agent?: AgentSettings,
   ) {}
+  async runRemote(
+    remote: { url: string; authorization: string; cache: (dir: string) => Promise<string> },
+    engine: 'audio' | 'offline' | 'cloud',
+    progress: (n: number) => void,
+    signal: AbortSignal,
+    onDuration: (duration: number) => void,
+  ) {
+    const root = join(this.dir, 'asr-tmp')
+    await mkdir(root, { recursive: true })
+    const temp = await mkdtemp(join(root, 'nas-')),
+      audio = join(temp, 'audio.flac')
+    const extract = (args: string[]) =>
+      this.tools.run(
+        'ffmpeg',
+        ['-nostdin', '-v', 'error', '-y', ...args, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'flac', audio],
+        24 * 3600 * 1000,
+        signal,
+      )
+    try {
+      try {
+        await extract(['-headers', 'Authorization: ' + remote.authorization + '\r\n', '-i', remote.url])
+      } catch {
+        signal.throwIfAborted()
+        await extract(['-i', await remote.cache(temp)])
+      }
+      const duration = Math.round(
+        1000 *
+          Number(
+            (
+              await this.tools.run(
+                'ffprobe',
+                ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', audio],
+                60000,
+                signal,
+              )
+            ).trim(),
+          ),
+      )
+      if (!(duration > 0)) throw new Error('远端录像缺少可识别音轨')
+      onDuration(duration)
+      return await this.run(audio, duration, engine, progress, signal)
+    } finally {
+      await rm(temp, { recursive: true, force: true })
+    }
+  }
   async run(
     file: string,
     duration: number,
-    engine: 'offline' | 'cloud',
+    engine: 'offline' | 'cloud' | 'audio',
     progress: (n: number) => void,
     signal: AbortSignal,
   ) {
@@ -205,6 +252,21 @@ export class Transcriber {
               ).map((line) => ({ ...line, startMs: Math.max(offset, line.startMs) })),
             ),
           )
+        } else if (engine === 'audio') {
+          if (!this.agent) throw new Error('语音大模型未就绪')
+          for (const [i, path] of paths.entries()) {
+            const text = await this.agent.transcribe(await readFile(path), config.hotwords, signal)
+            appendCloud(
+              out,
+              {
+                text,
+                startMs: start + Math.round(ranges[i].a / 32),
+                endMs: start + Math.round(ranges[i].b / 32),
+              },
+              offset,
+              end,
+            )
+          }
         } else if (engine === 'cloud') {
           for (const [i, path] of paths.entries()) {
             const data = new FormData()

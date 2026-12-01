@@ -154,32 +154,104 @@ test('导入、纠偏、滑窗与维度切换后，离线录像的混合检索�
   }
 })
 
-test(
-  '真实 FFmpeg 与 SenseVoice INT8 识别指定中文样音',
-  { skip: !process.env.LCUT_ASR_SAMPLE || !process.env.LCUT_ASR_DATA },
-  async () => {
-    const dataDir = process.env.LCUT_ASR_DATA!,
-      sample = process.env.LCUT_ASR_SAMPLE!,
-      manager = tools()
-    const db = openDatabase(':memory:', migrations),
-      settings = new MediaSettings(db.sqlite, vault)
+test('真实 FFmpeg 与 SenseVoice INT8 识别指定中文样音', async () => {
+  const dataDir = await fs.mkdtemp(join(tmpdir(), 'lcut-asr-')),
+    sample = resolve('tests/fixtures/sensevoice-zh.wav'),
+    manager = tools()
+  const db = openDatabase(':memory:', migrations),
+    settings = new MediaSettings(db.sqlite, vault)
+  try {
+    const engine = new Transcriber(
+      dataDir,
+      manager,
+      new ModelManager(dataDir, fetch, resolve('resources/models/sensevoice-int8')),
+      settings,
+      fetch,
+    )
+    const info = JSON.parse(
+      await manager.run('ffprobe', ['-v', 'error', '-of', 'json', '-show_format', sample]),
+    )
+    const lines = await engine.run(
+      sample,
+      Math.ceil(Number(info.format.duration) * 1000),
+      'offline',
+      () => {},
+      signal,
+    )
+    assert.match(lines.map((c) => c.text).join(''), /早上.*下午/)
+    console.log('真实离线转写', lines)
+  } finally {
+    await manager.stop()
+    db.sqlite.close()
+  }
+})
+
+test('持续写入单文件驻留、手动读取与结束后优先转写', async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'lcut-writer-')),
+    folder = join(root, '节目')
+  await fs.mkdir(folder)
+  const db = openDatabase(':memory:', migrations),
+    manager = tools(),
+    ready: { id: number; priority?: number; manual?: boolean }[] = []
+  const service = new Library(
+    db.sqlite,
+    root,
+    manager,
+    () => 160,
+    () => {},
+    {
+      ready: (id, _dir, { priority, partial: manual }) => {
+        ready.push({ id, priority, manual })
+      },
+      source: async () => null,
+      match: async () => undefined,
+    },
+  )
+  try {
+    await service.save({
+      path: folder,
+      name: '节目',
+      enabled: true,
+      watchEnabled: false,
+      defaultStreamer: '',
+      defaultCategory: '',
+    })
+    const file = join(folder, '直播.ts')
+    await manager.run('ffmpeg', [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=s=160x120:d=3',
+      '-c:v',
+      'mpeg2video',
+      '-f',
+      'mpegts',
+      file,
+    ])
+    const bytes = await fs.readFile(file)
+    const scan = service.scan(1, () => {}, signal)
+    for (let i = 0; i < 50 && !service.waiting().length; i++) await delay(10)
+    const timer = setInterval(() => {
+      void fs.appendFile(file, bytes.subarray(-1880))
+    }, 50)
     try {
-      const engine = new Transcriber(dataDir, manager, new ModelManager(dataDir, fetch), settings, fetch)
-      const info = JSON.parse(
-        await manager.run('ffprobe', ['-v', 'error', '-of', 'json', '-show_format', sample]),
-      )
-      const lines = await engine.run(
-        sample,
-        Math.ceil(Number(info.format.duration) * 1000),
-        'offline',
-        () => {},
-        signal,
-      )
-      assert.match(lines.map((c) => c.text).join(''), /早上.*下午/)
-      console.log('真实离线转写', lines)
+      await service.readWaiting(1, '直播.ts')
+      await scan
+      assert.ok(ready.some((x) => x.manual))
+      assert.equal(service.waiting()[0].file, '直播.ts')
     } finally {
-      await manager.stop()
-      db.sqlite.close()
+      clearInterval(timer)
     }
-  },
-)
+    for (let i = 0; i < 100 && service.waiting().length; i++) await delay(50)
+    assert.deepEqual(service.waiting(), [])
+    assert.equal(ready.at(-1)?.priority, 2)
+    assert.equal(ready.at(-1)?.manual, false)
+    assert.equal(service.list({}).length, 1)
+  } finally {
+    await service.stop()
+    await manager.stop()
+    db.sqlite.close()
+  }
+})

@@ -67,3 +67,9 @@ playwright-report/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+!/resources/models/
+/resources/models/sensevoice-int8/*
+!/resources/models/sensevoice-int8/.gitkeep
+
+!/tests/fixtures/sensevoice-zh.wav

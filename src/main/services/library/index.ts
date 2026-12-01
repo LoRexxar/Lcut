@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { watch, type FSWatcher } from 'chokidar'
 import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
-import type { Directory, Params, Recording } from '../../../shared/ipc/media'
+import type { Directory, Params, Recording, WaitingFile } from '../../../shared/ipc/media'
 
 const video = /\.(mp4|flv|ts|mkv|mov)$/i
 const sample = 1024 * 1024
@@ -30,6 +30,16 @@ export async function fingerprint(file: string, size: number) {
   }
 }
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT'
+const busyFile = (e: unknown) =>
+  ['EACCES', 'EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')
+async function observeStat(path: string) {
+  try {
+    return await fileStat(path)
+  } catch (e) {
+    if (!busyFile(e)) throw e
+    return { size: 0, mtimeMs: 0 }
+  }
+}
 async function fileStat(file: string) {
   try {
     return await stat(file)
@@ -38,9 +48,41 @@ async function fileStat(file: string) {
   }
 }
 
+export type AsrReadiness = { priority: number; requested: boolean; reread: boolean; partial: boolean }
 export class Library {
   private watchers = new Map<number, { watcher: FSWatcher; timer?: NodeJS.Timeout }>()
   private stopping = false
+  private life = new AbortController()
+  private residents = new Map<
+    string,
+    WaitingFile & {
+      mtime: number
+      timer?: NodeJS.Timeout
+      work?: Promise<void>
+      partial?: number
+      path: string
+      priority: number
+      requested?: boolean
+    }
+  >()
+  isPartial(id: number) {
+    return [...this.residents.values()].some((v) => v.partial === id)
+  }
+  waiting(): WaitingFile[] {
+    return [...this.residents.values()].map(({ dir, directory, file, bytes, since, changed }) => ({
+      dir,
+      directory,
+      file,
+      bytes,
+      since,
+      changed,
+    }))
+  }
+  private forget(key: string) {
+    clearTimeout(this.residents.get(key)?.timer)
+    this.residents.delete(key)
+  }
+
   constructor(
     private db: Store['sqlite'],
     private dataDir: string,
@@ -48,7 +90,7 @@ export class Library {
     private quietMs: () => number,
     private requestScan: (id: number) => void,
     private nas?: {
-      ready: (recording: number, dir: number) => void
+      ready: (recording: number, dir: number, state: AsrReadiness) => void
       match: (size: number, hash: string, signal: AbortSignal) => Promise<number | undefined>
       source: (id: number, hydrate: boolean) => Promise<string | null>
     },
@@ -101,6 +143,7 @@ export class Library {
       return old.id
     })()
     await this.watchDirectory(id)
+    if (input.enabled) this.requestScan(id)
   }
   async remove(id: number) {
     this.db.transaction(() => {
@@ -119,6 +162,7 @@ export class Library {
     await this.unwatch(id)
   }
   private async unwatch(id: number) {
+    for (const [key, v] of this.residents) if (v.dir === id) this.forget(key)
     const item = this.watchers.get(id)
     if (item) {
       this.watchers.delete(id)
@@ -133,27 +177,40 @@ export class Library {
     if (!d?.enabled || !d.watchEnabled) return
     const watcher = watch(d.path, { ignoreInitial: true, followSymlinks: false })
     const item: { watcher: FSWatcher; timer?: NodeJS.Timeout } = { watcher }
-    const changed = () => {
-      clearTimeout(item.timer)
-      item.timer = setTimeout(() => this.requestScan(id), 500)
-    }
     this.watchers.set(id, item)
     watcher
-      .on('all', (event, file) => {
-        if (video.test(file) || event === 'unlinkDir' || event === 'addDir') changed()
+      .on('all', (event, path) => {
+        if (!video.test(path)) return
+        const rel = relative(d.path, path),
+          key = d.id + '/' + rel
+        if (event === 'unlink') {
+          this.forget(key)
+          this.db
+            .prepare(
+              "UPDATE recording_locations SET state='missing' WHERE directory_id=? AND relative_path=?",
+            )
+            .run(id, rel)
+        } else if (event === 'add' || event === 'change') {
+          void observeStat(path)
+            .then((st) => {
+              if (st && this.watchers.get(id) === item) this.observe(d, rel, st, true)
+            })
+            .catch((e) => console.error('检查录像失败', e))
+        }
       })
-      .on('ready', changed)
-      .on('error', (error) => {
-        console.error('目录监听出错', d.path, error)
-        changed()
-      })
+      .on('ready', () => this.requestScan(id))
+      .on('error', (e) => console.error('目录监听出错', d.path, e))
   }
   async stop() {
     this.stopping = true
+    this.life.abort()
+    const work = [...this.residents.values()].map((v) => v.work)
+    for (const k of this.residents.keys()) this.forget(k)
+    await Promise.allSettled(work)
     await Promise.all([...this.watchers.keys()].map((id) => this.unwatch(id)))
   }
 
-  async scan(id: number, progress: (n: number) => void, signal: AbortSignal) {
+  async scan(id: number, progress: (n: number) => void, signal: AbortSignal, requested = false) {
     const d = this.directories().find((d) => d.id === id)
     if (!d?.enabled) return
     const observed = new Map<string, { size: number; mtimeMs: number }>()
@@ -182,7 +239,7 @@ export class Library {
         }
         if (!entry.isFile() || !video.test(entry.name)) continue
         const rel = relative(d.path, path),
-          s = await fileStat(path)
+          s = await observeStat(path)
         if (!s) continue
         seen.add(rel)
         const prev = known.get(rel)
@@ -200,74 +257,167 @@ export class Library {
     })()
     const total = observed.size
     const errors: string[] = []
-    // 写入几小时的直播不能独占扫描队列。跨两轮仍在增长的文件交给后续任务。
-    for (let round = 0; observed.size && round < 2; round++) {
-      await delay(this.quietMs(), undefined, { signal })
-      for (const [rel, prev] of observed) {
-        if (!valid()) return
-        const path = join(d.path, rel)
-        try {
-          const s = await fileStat(path)
-          if (s && (s.size !== prev.size || s.mtimeMs !== prev.mtimeMs)) {
-            observed.set(rel, s)
-            continue
-          }
-          if (s) {
-            const hash = await fingerprint(path, s.size)
-            const record = this.db
-              .prepare('SELECT id,duration_ms duration FROM recordings WHERE fast_fingerprint=?')
-              .get(hash) as { id: number; duration: number | null } | undefined
-            const existing = record?.id ?? (await this.nas?.match(s.size, hash, signal))
-            const meta = record?.duration ? null : await this.probe(path, hash, signal)
-            const end = await fileStat(path)
-            if (end && (s.size !== end.size || s.mtimeMs !== end.mtimeMs)) {
-              observed.set(rel, end)
-              continue
-            }
-            if (end && valid())
-              this.db.transaction(() => {
-                const recordingId =
-                  existing ??
-                  this.db
-                    .prepare(
-                      `INSERT INTO recordings(title,streamer_name,category,recorded_at,duration_ms,file_size,fast_fingerprint,video_codec,audio_codec,width,height,fps,thumb_path)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-                    )
-                    .run(
-                      basename(path, extname(path)),
-                      d.defaultStreamer,
-                      d.defaultCategory,
-                      Math.round(s.mtimeMs),
-                      meta!.duration,
-                      s.size,
-                      hash,
-                      meta!.video,
-                      meta!.audio,
-                      meta!.width,
-                      meta!.height,
-                      meta!.fps,
-                      meta!.thumb,
-                    ).lastInsertRowid
-                if (existing && meta) this.saveProbe(existing, hash, meta)
-                this.db
-                  .prepare(
-                    `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
-                ON CONFLICT(directory_id,relative_path) DO UPDATE SET recording_id=excluded.recording_id,state='present',verified_at=excluded.verified_at,observed_size=excluded.observed_size,observed_mtime=excluded.observed_mtime`,
-                  )
-                  .run(recordingId, id, rel, Date.now(), s.size, s.mtimeMs)
-                this.nas?.ready(Number(recordingId), id)
-              })()
-          }
-        } catch (error) {
-          signal.throwIfAborted()
-          errors.push(rel + '：' + String(error))
-        }
-        observed.delete(rel)
-        progress(Math.floor(((total - observed.size) * 99) / total))
-      }
+    for (const [rel, st] of observed) {
+      this.observe(d, rel, st, false)
+      if (requested) this.residents.get(d.id + '/' + rel)!.requested = true
     }
-    if (observed.size && valid()) this.requestScan(id)
+    for (let round = 0; round < 2 && observed.size; round++) {
+      await delay(this.quietMs(), undefined, { signal })
+      for (const [rel] of [...observed].sort((a, b) => b[1].mtimeMs - a[1].mtimeMs)) {
+        if (!valid()) return
+        try {
+          await this.check(d, rel, false, signal)
+        } catch (e) {
+          signal.throwIfAborted()
+          errors.push(rel + '：' + String(e))
+        }
+        if (!this.residents.has(d.id + '/' + rel)) observed.delete(rel)
+      }
+      progress(Math.floor((99 * (total - observed.size)) / total))
+    }
+    for (const rel of observed.keys()) this.arm(d, rel)
     if (errors.length) throw new Error(errors.slice(0, 3).join('\n'))
+  }
+  private observe(d: Directory, rel: string, st: { size: number; mtimeMs: number }, monitor: boolean) {
+    const path = join(d.path, rel),
+      key = d.id + '/' + rel,
+      v = this.residents.get(key),
+      now = Date.now()
+    if (!v)
+      this.residents.set(key, {
+        path,
+        dir: d.id,
+        directory: d.name,
+        file: rel,
+        bytes: st.size,
+        mtime: st.mtimeMs,
+        since: now,
+        changed: now,
+        priority: monitor ? 1 : 0,
+      })
+    else if (v.bytes !== st.size || v.mtime !== st.mtimeMs) {
+      Object.assign(v, { bytes: st.size, mtime: st.mtimeMs, changed: now, priority: 1 })
+    }
+    if (monitor) this.arm(d, rel)
+  }
+  private arm(d: Directory, rel: string) {
+    const v = this.residents.get(d.id + '/' + rel)
+    if (!v || this.stopping) return
+    clearTimeout(v.timer)
+    v.timer = setTimeout(
+      () => {
+        void this.check(d, rel, false, this.life.signal)
+          .catch((e) => {
+            if (!this.stopping) console.error('驻留监测', rel, e)
+          })
+          .finally(() => this.arm(d, rel))
+      },
+      Math.min(5000, this.quietMs()),
+    )
+  }
+  async readWaiting(id: number, rel: string) {
+    const d = this.directories().find((x) => x.id === id && x.enabled)
+    if (!d || this.residents.get(d.id + '/' + rel)?.file !== rel) throw new Error('文件已结束驻留，请刷新')
+    await this.check(d, rel, true, this.life.signal)
+  }
+  private async check(d: Directory, rel: string, manual: boolean, signal: AbortSignal) {
+    const path = join(d.path, rel),
+      key = d.id + '/' + rel,
+      v = this.residents.get(key)
+    if (!v) return
+    if (v.work) {
+      await v.work
+      if (manual && this.residents.has(key)) await this.check(d, rel, true, signal)
+      return
+    }
+    v.work = (async () => {
+      try {
+        const s = await fileStat(path),
+          id = d.id
+        if (!s) {
+          this.forget(key)
+          return
+        }
+        this.observe(d, rel, s, false)
+        if (!manual && Date.now() - v.changed < this.quietMs()) return
+        const hash = await fingerprint(path, s.size)
+        const record = this.db
+          .prepare('SELECT id,duration_ms duration FROM recordings WHERE fast_fingerprint=?')
+          .get(hash) as { id: number; duration: number | null } | undefined
+        const existing = record?.id ?? (await this.nas?.match(s.size, hash, signal))
+        const meta = record?.duration ? null : await this.probe(path, hash, signal)
+        const end = await fileStat(path)
+        if (!end || this.stopping || this.residents.get(key) !== v) return
+        if (!manual && (end.size !== s.size || end.mtimeMs !== s.mtimeMs)) {
+          this.observe(d, rel, end, false)
+          return
+        }
+        this.db.transaction(() => {
+          const recordingId =
+            existing ??
+            v.partial ??
+            this.db
+              .prepare(
+                `INSERT INTO recordings(title,streamer_name,category,recorded_at,duration_ms,file_size,fast_fingerprint,video_codec,audio_codec,width,height,fps,thumb_path)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+              )
+              .run(
+                basename(path, extname(path)),
+                d.defaultStreamer,
+                d.defaultCategory,
+                Math.round(s.mtimeMs),
+                meta!.duration,
+                s.size,
+                hash,
+                meta!.video,
+                meta!.audio,
+                meta!.width,
+                meta!.height,
+                meta!.fps,
+                meta!.thumb,
+              ).lastInsertRowid
+          if ((existing || v.partial) && meta) this.saveProbe(Number(recordingId), hash, meta)
+          if (v.partial === recordingId)
+            this.db
+              .prepare('UPDATE recordings SET file_size=?,recorded_at=? WHERE id=?')
+              .run(s.size, Math.round(s.mtimeMs), recordingId)
+          if (manual && !existing) v.partial = Number(recordingId)
+          this.db
+            .prepare(
+              `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
+                ON CONFLICT(directory_id,relative_path) DO UPDATE SET recording_id=excluded.recording_id,state='present',verified_at=excluded.verified_at,observed_size=excluded.observed_size,observed_mtime=excluded.observed_mtime`,
+            )
+            .run(recordingId, id, rel, Date.now(), s.size, s.mtimeMs)
+          this.nas?.ready(Number(recordingId), id, {
+            priority: manual || v.priority ? 2 : 0,
+            requested: manual || !!v.requested,
+            reread: manual || (!!v.partial && !record),
+            partial: manual,
+          })
+        })()
+
+        if (!manual) this.forget(key)
+      } catch (e) {
+        signal.throwIfAborted()
+        if (
+          busyFile(e) ||
+          /moov atom not found|Invalid data found|End of file|Permission denied|being used by another process|文件在采样过程中发生变化/i.test(
+            String(e),
+          )
+        ) {
+          v.priority = 1
+          if (manual) throw new Error('文件仍被占用或尚无可读媒体头，已继续驻留')
+          return
+        }
+        this.forget(key)
+        throw e
+      }
+    })()
+    try {
+      await v.work
+    } finally {
+      v.work = undefined
+    }
   }
   private async probe(path: string, hash: string, signal: AbortSignal) {
     const raw = await this.tools.run(
@@ -374,6 +524,7 @@ export class Library {
     }
   }
   async source(id: number, hydrate = true) {
+    for (const v of this.residents.values()) if (v.partial === id) return v.path
     const rows = this.db
       .prepare(
         `SELECT l.id,d.path,l.relative_path file,l.observed_size size,l.observed_mtime mtime FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id

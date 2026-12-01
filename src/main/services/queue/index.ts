@@ -123,7 +123,16 @@ export class JobQueue {
               : undefined,
           ),
         )
-        .orderBy(desc(jobs.priority), asc(jobs.id))
+        .orderBy(
+          desc(jobs.priority),
+          ...(type === 'asr'
+            ? [
+                sql`(SELECT recorded_at FROM recordings WHERE id=json_extract(${jobs.payloadJson}, '$.id')) DESC`,
+                sql`json_extract(${jobs.payloadJson}, '$.id') DESC`,
+              ]
+            : []),
+          asc(jobs.id),
+        )
         .limit(free)
         .all()
       for (const job of pending) {

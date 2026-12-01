@@ -12,6 +12,9 @@ export const mediaInputs = {
   ...agentInputs,
   ...nasInputs,
   ...clipInputs,
+  subtitleInit: z.undefined(),
+  fillSubtitles: z.undefined(),
+  readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
   directories: z.undefined(),
   chooseFolder: z.undefined(),
   saveDirectory: z.object({
@@ -39,7 +42,7 @@ export const mediaInputs = {
     tags: z.array(short).max(100),
   }),
   thumbnail: id,
-  asr: z.object({ id, engine: z.enum(['offline', 'cloud']) }),
+  asr: z.object({ id, engine: z.enum(['offline', 'audio', 'cloud']) }),
   transcript: id,
   importSubs: id,
   editCue: z.object({ id, text: z.string().trim().min(1).max(20000) }),
@@ -64,6 +67,22 @@ export const mediaInputs = {
   cancel: id,
 }
 
+export type WaitingFile = {
+  dir: number
+  directory: string
+  file: string
+  bytes: number
+  since: number
+  changed: number
+}
+export type InitState = {
+  total: number
+  ready: number
+  engine: Params<'automation'>['autoAsr']
+  active: { title: string; progress: number } | null
+  waiting: WaitingFile[]
+  directories: number
+}
 export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
 export type Directory = Required<Params<'saveDirectory'>>
@@ -100,8 +119,11 @@ export type MediaConfig = {
   hotwords: string
   quietSeconds: number
 }
-export type ModelStatus = { ready: boolean; bytes: number; total: number }
+export type ModelStatus = { bundled: boolean; ready: boolean; bytes: number; total: number }
 export interface MediaResults extends PublishResults, AgentResults, ClipResults, NasResults {
+  subtitleInit: InitState
+  fillSubtitles: void
+  readWaiting: void
   directories: Directory[]
   chooseFolder: string | null
   saveDirectory: void

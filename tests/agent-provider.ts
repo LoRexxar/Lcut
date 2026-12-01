@@ -30,7 +30,19 @@ export async function modelEndpoint() {
       name = '',
       args: unknown,
       step = ''
-    if (!names.length && JSON.parse(prompt.startsWith('{') ? prompt : '{}').platforms) {
+    if (model === 'test-audio') {
+      const part = content.find((x: { type: string }) => x.type === 'input_audio')
+      if (
+        Buffer.from(part.input_audio.data, 'base64').toString('ascii', 0, 4) !== 'RIFF' ||
+        !prompt.includes('星河')
+      ) {
+        res.writeHead(400)
+        res.end()
+        return
+      }
+      step = 'audio'
+      answer = '星河逆转'
+    } else if (!names.length && JSON.parse(prompt.startsWith('{') ? prompt : '{}').platforms) {
       const request = JSON.parse(prompt)
       step = 'publish'
       answer = JSON.stringify(

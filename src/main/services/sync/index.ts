@@ -1,10 +1,11 @@
+import type { WaitingFile } from '../../../shared/ipc/media'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, stat, lstat, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, posix } from 'node:path'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
-import { Library, fingerprint } from '../library'
+import { Library, fingerprint, type AsrReadiness } from '../library'
 import { Storage, relPath, localPath, smbRoot } from './storage'
 import type { Entry } from '../../sidecars/rclone'
 
@@ -24,6 +25,7 @@ export type SyncTask = {
   location?: number
   recording?: number
   event?: Rule['trigger']
+  manual?: boolean
   afterAsrJob?: number
 }
 const alive = new AbortController().signal
@@ -33,6 +35,36 @@ const inspect = (p: string) =>
     return undefined
   })
 export class Sync {
+  private readonly waitingFiles = new Map<
+    string,
+    WaitingFile & { mtime: number; timer?: NodeJS.Timeout; partial?: number; requested?: boolean }
+  >()
+  private readonly monitoring = new AbortController()
+  isPartial(id: number) {
+    return [...this.waitingFiles.values()].some((v) => v.partial === id)
+  }
+  waiting(): WaitingFile[] {
+    return [...this.waitingFiles.values()].map(({ dir, directory, file, bytes, since, changed }) => ({
+      dir,
+      directory,
+      file,
+      bytes,
+      since,
+      changed,
+    }))
+  }
+  clearWaiting(dir?: number) {
+    for (const [key, v] of this.waitingFiles)
+      if (dir === undefined || v.dir === dir) {
+        clearTimeout(v.timer)
+        this.waitingFiles.delete(key)
+      }
+  }
+  async stopMonitoring() {
+    this.monitoring.abort()
+    this.clearWaiting()
+    await this.tail
+  }
   private tail = Promise.resolve()
   private readonly namespace: string
   constructor(
@@ -40,6 +72,8 @@ export class Sync {
     private dataDir: string,
     private library: Library,
     private enqueue: (type: 'sync' | 'pull', task: SyncTask) => number,
+    private quietMs = () => 0,
+    private ready?: (id: number, state: AsrReadiness) => void,
   ) {
     this.db
       .prepare("INSERT OR IGNORE INTO media_settings(key,value) VALUES('transfer_namespace',?)")
@@ -156,7 +190,7 @@ export class Sync {
       }
     }
   }
-  private async scan(dirId: number, p: (n: number) => void, s: AbortSignal) {
+  private async scan(dirId: number, p: (n: number) => void, s: AbortSignal, requested = false) {
     const d = this.storage.dirs().find((d) => d.id === dirId && d.enabled)
     if (!d) throw new Error('极空间目录已停用或移除')
     const fs = await this.fs(this.dir(dirId), s),
@@ -164,50 +198,22 @@ export class Sync {
         (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path),
       )
     const prior = new Map(this.present(dirId).map((l) => [l.file, l]))
+    const fresh = files.filter((e) => {
+      const old = prior.get(relPath(e.Path))
+      return !old || old.mtime !== Date.parse(e.ModTime) || old.size !== e.Size
+    })
+    for (const e of fresh) {
+      this.observeNas(d, e)
+      if (requested) this.waitingFiles.get(d.id + '/' + relPath(e.Path))!.requested = true
+    }
+    files.sort((a, b) => Date.parse(b.ModTime) - Date.parse(a.ModTime))
     for (const [i, e] of files.entries()) {
-      s.throwIfAborted()
       const file = relPath(e.Path),
-        mtime = Date.parse(e.ModTime),
-        old = prior.get(file)
+        key = dirId + '/' + file
+      const old = prior.get(file)
       prior.delete(file)
-      const candidate = this.db
-        .prepare('SELECT id FROM recordings WHERE file_size=? AND id!=? LIMIT 1')
-        .get(e.Size, old?.recordingId ?? 0)
-      const unchanged = old?.size === e.Size && old.mtime === mtime
-      const oldHash = old && this.record(old.recordingId).hash
-      if (!unchanged || (candidate && old && !oldHash)) {
-        const hash = !d.indexOnly || candidate || oldHash ? await this.hash(fs, file, e.Size, s) : null
-        const same =
-          hash &&
-          (this.db.prepare('SELECT id FROM recordings WHERE fast_fingerprint=?').pluck().get(hash) ??
-            (await this.matchRemote(e.Size, hash, s, old?.recordingId)))
-        const id = this.db.transaction(() => {
-          const record = Number(
-            same ||
-              (unchanged && old?.recordingId) ||
-              this.db
-                .prepare(
-                  'INSERT INTO recordings(title,file_size,fast_fingerprint,recorded_at,streamer_name,category) VALUES(?,?,?,?,?,?)',
-                )
-                .run(
-                  posix.basename(file, extname(file)),
-                  e.Size,
-                  hash,
-                  mtime,
-                  d.defaultStreamer,
-                  d.defaultCategory,
-                ).lastInsertRowid,
-          )
-          if (hash)
-            this.db
-              .prepare('UPDATE recordings SET fast_fingerprint=? WHERE id=? AND fast_fingerprint IS NULL')
-              .run(hash, record)
-          this.put(record, dirId, file, e.Size, mtime, !!hash)
-          if (unchanged && old && record !== old.recordingId) this.mergePlaceholder(old.recordingId, record)
-          return record
-        })()
-        if (!d.indexOnly) this.trigger('after_ready', id, dirId)
-      }
+      if (this.waitingFiles.has(key)) await this.checkNas(dirId, file, false, s, fs)
+      else await this.indexNas(d, fs, e, old, s)
       p(Math.floor(((i + 1) * 98) / files.length))
     }
     this.db.transaction(() => {
@@ -216,6 +222,138 @@ export class Sync {
           .prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?")
           .run(l.id)
     })()
+  }
+  private observeNas(d: ReturnType<Storage['dirs']>[number], e: Entry) {
+    const file = relPath(e.Path),
+      key = d.id + '/' + file,
+      v = this.waitingFiles.get(key),
+      now = Date.now(),
+      mtime = Date.parse(e.ModTime)
+    if (!v)
+      this.waitingFiles.set(key, {
+        dir: d.id,
+        directory: d.name,
+        file,
+        mtime,
+        bytes: e.Size,
+        since: now,
+        changed: now,
+      })
+    else if (v.bytes !== e.Size || v.mtime !== mtime) Object.assign(v, { mtime, bytes: e.Size, changed: now })
+  }
+  async checkNas(id: number, file: string, manual: boolean, s = this.monitoring.signal, fs?: string) {
+    const key = id + '/' + file,
+      v = this.waitingFiles.get(key)
+    if (!v) throw new Error('录像已结束驻留')
+    const d = this.storage.dirs().find((x) => x.id === id && x.enabled)
+    if (!d) {
+      this.clearWaiting(id)
+      return
+    }
+    try {
+      if (!manual && Date.now() - v.changed < this.quietMs()) return
+      fs ??= await this.fs(this.dir(id), s)
+      const e = await this.rc.stat(fs, file, s)
+      if (!e) {
+        this.waitingFiles.delete(key)
+        return
+      }
+      this.observeNas(d, { ...e, Path: file })
+      if (!manual && Date.now() - v.changed < this.quietMs()) return
+      try {
+        const stream = await this.rc.read(fs, file, s)
+        await stream.cancel()
+      } catch (error) {
+        s.throwIfAborted()
+        if (manual) throw new Error('远端录像暂不可读，继续驻留。' + String(error))
+        return
+      }
+      const old = this.db
+        .prepare(
+          "SELECT recording_id recordingId,observed_size size,observed_mtime mtime FROM recording_locations WHERE directory_id=? AND relative_path=? AND state='present'",
+        )
+        .get(id, file) as ReturnType<Sync['present']>[number] | undefined
+      const recording = await this.indexNas(d, fs, { ...e, Path: file }, old, s, v.partial, manual)
+      const rid = recording ?? old?.recordingId
+      if (rid) {
+        if (manual && !old) v.partial = rid
+        this.ready?.(rid, {
+          priority: manual || v.changed > v.since ? 2 : 0,
+          requested: manual || !!v.requested,
+          reread: manual || (!!v.partial && old?.mtime !== Date.parse(e.ModTime)),
+          partial: manual,
+        })
+      }
+      if (!manual) this.waitingFiles.delete(key)
+    } finally {
+      clearTimeout(v.timer)
+      if (this.waitingFiles.has(key) && !this.monitoring.signal.aborted)
+        v.timer = setTimeout(
+          () => {
+            void this.exclusive(() => this.checkNas(id, file, false), this.monitoring.signal).catch((e) => {
+              if (!this.monitoring.signal.aborted) console.error('极空间驻留监测失败', file, e)
+            })
+          },
+          Math.max(500, Math.min(5000, this.quietMs())),
+        )
+    }
+  }
+  private async indexNas(
+    d: ReturnType<Storage['dirs']>[number],
+    fs: string,
+    e: Entry,
+    old: ReturnType<Sync['present']>[number] | undefined,
+    s: AbortSignal,
+    partial?: number,
+    manual = false,
+  ) {
+    const dirId = d.id,
+      file = relPath(e.Path),
+      mtime = Date.parse(e.ModTime)
+    const candidate = this.db
+      .prepare('SELECT id FROM recordings WHERE file_size=? AND id!=? LIMIT 1')
+      .get(e.Size, old?.recordingId ?? 0)
+    const unchanged = old?.size === e.Size && old.mtime === mtime
+    const oldHash = old && this.record(old.recordingId).hash
+    if (!unchanged || (candidate && old && !oldHash)) {
+      const hash = !d.indexOnly || candidate || oldHash ? await this.hash(fs, file, e.Size, s) : null
+      const same =
+        hash &&
+        (this.db.prepare('SELECT id FROM recordings WHERE fast_fingerprint=?').pluck().get(hash) ??
+          (await this.matchRemote(e.Size, hash, s, old?.recordingId)))
+      const id = this.db.transaction(() => {
+        const record = Number(
+          same ||
+            (unchanged && old?.recordingId) ||
+            partial ||
+            this.db
+              .prepare(
+                'INSERT INTO recordings(title,file_size,fast_fingerprint,recorded_at,streamer_name,category) VALUES(?,?,?,?,?,?)',
+              )
+              .run(
+                posix.basename(file, extname(file)),
+                e.Size,
+                hash,
+                mtime,
+                d.defaultStreamer,
+                d.defaultCategory,
+              ).lastInsertRowid,
+        )
+        if (partial === record)
+          this.db
+            .prepare('UPDATE recordings SET file_size=?,recorded_at=?,duration_ms=NULL WHERE id=?')
+            .run(e.Size, mtime, record)
+        if (hash)
+          this.db
+            .prepare('UPDATE recordings SET fast_fingerprint=? WHERE id=? AND fast_fingerprint IS NULL')
+            .run(hash, record)
+        this.put(record, dirId, file, e.Size, mtime, !!hash)
+        if (unchanged && old && record !== old.recordingId) this.mergePlaceholder(old.recordingId, record)
+        return record
+      })()
+      if (!d.indexOnly && !manual) this.trigger('after_ready', id, dirId)
+      return id
+    }
   }
   private mergePlaceholder(old: number, id: number) {
     // 索引目录离线期间本地入库的同一原片，在重新扫描确认指纹后合并其历史引用。
@@ -257,6 +395,26 @@ export class Sync {
     let bytes = 0
     for (const f of files) bytes += (await inspect(join(f.path, relPath(f.file))))?.size ?? 0
     return bytes
+  }
+  async asrRemote(id: number, signal: AbortSignal) {
+    const l = this.storage
+      .locations(id)
+      .find(
+        (l) =>
+          l.kind === 'zspace' &&
+          l.state === 'present' &&
+          this.storage.dirs().some((d) => d.id === l.directoryId && d.enabled),
+      )
+    if (!l) throw new Error('原片离线，请检查录像目录或极空间连接')
+    const fs = await this.fs(this.dir(l.directoryId), signal)
+    return {
+      ...(await this.rc.streamAddress(fs, l.file)),
+      cache: async (folder: string) => {
+        const name = 'source' + extname(l.file)
+        await this.rc.transfer(fs, l.file, folder, name, l.size ?? 0, null, () => {}, signal)
+        return join(folder, name)
+      },
+    }
   }
   async direct(id: number, hydrate = true) {
     for (const l of this.storage.locations(id).filter((l) => l.kind === 'zspace' && l.state === 'present')) {
@@ -476,7 +634,7 @@ export class Sync {
     return this.exclusive(async () => {
       s.throwIfAborted()
       const id = task.id!
-      if (task.action === 'scan') return this.scan(id, p, s)
+      if (task.action === 'scan') return this.scan(id, p, s, task.manual)
       if (task.action === 'clean') {
         const retained: string[] = []
         const rows = this.db

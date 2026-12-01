@@ -19,7 +19,6 @@ import {
   Sun,
   Copy,
   PanelLeft,
-  Plug,
   Languages,
   RefreshCw,
   Search,
@@ -35,7 +34,7 @@ import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
 import { notify, Pill, Segments, Toasts } from './ui'
-import { PublishPage, Plugins } from './media/Publish'
+import { PublishPage } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
 import { MediaSettingsPage } from './media/Settings'
@@ -55,8 +54,7 @@ const categories = [
   ['常规与存储', HardDrive],
   ['语音转写与检索', Languages],
   ['极空间与同步', Network],
-  ['AI 模型与自动化', Sparkles],
-  ['上传插件', Plug],
+  ['AI 与自动化', Sparkles],
 ] as const
 const api = window.lcut
 const nav = [
@@ -475,7 +473,15 @@ function App() {
             />
           )}
           {page === '录像库' && <LibraryPage jobs={jobs} viewClip={viewClip} />}
-          {page === '字幕搜索' && <SearchPage viewClip={viewClip} />}
+          {page === '字幕搜索' && (
+            <SearchPage
+              viewClip={viewClip}
+              openNas={() => {
+                setCategory('极空间与同步')
+                setPage('设置')
+              }}
+            />
+          )}
           {clip && (
             <div className="clip-host" hidden={page !== '片段提取'}>
               <Clips
@@ -587,9 +593,8 @@ function App() {
                 )}
                 {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} />}
                 {category === '常规与存储' && <ClipPreferences />}
-                {category === 'AI 模型与自动化' && <AgentPreferences />}
+                {category === 'AI 与自动化' && <AgentPreferences />}
                 {category === '极空间与同步' && <NasSettings jobs={jobs} />}
-                {category === '上传插件' && <Plugins />}
               </div>
             </div>
           )}

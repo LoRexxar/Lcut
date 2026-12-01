@@ -14,6 +14,9 @@ extraResources:
   - from: resources/bin
     to: bin
     filter: ["**/*", "!.gitkeep"]
+  - from: resources/models
+    to: models
+    filter: ["**/*", "!**/.gitkeep"]
   - from: resources/migrations
     to: migrations
     filter: ["*.sql", "meta/_journal.json"]

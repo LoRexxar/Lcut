@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -40,13 +40,44 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.fail(JSON.stringify(queue.list().map((j) => [j.type, j.status, j.lastError])))
   }
   try {
-    const chat = { baseUrl: http.url, model: 'chat' },
-      background = { baseUrl: http.url, model: 'cheap' }
-    await m.aiSaveSettings({ chat, background, autoAsr: 'cloud', autoSummary: true })
+    const pi = join(root, 'pi')
+    await mkdir(pi)
+    process.env.PI_CODING_AGENT_DIR = pi
+    await writeFile(
+      join(pi, 'models.json'),
+      JSON.stringify({
+        providers: {
+          fixture: {
+            baseUrl: http.url,
+            api: 'openai-completions',
+            models: ['chat', 'cheap', 'test-audio'].map((id) => ({ id })),
+          },
+        },
+      }),
+    )
+    await writeFile(
+      join(pi, 'auth.json'),
+      JSON.stringify({ fixture: { type: 'api_key', key: 'fixture-key' } }),
+    )
+    const c = await m.aiCatalog(undefined)
+    assert.deepEqual(
+      c.models
+        .filter((x) => x.provider === 'fixture' && x.ready)
+        .map((x) => x.id)
+        .sort(),
+      ['chat', 'cheap', 'test-audio'],
+    )
+    for (const [role, id] of [
+      ['chat', 'chat'],
+      ['background', 'cheap'],
+      ['audio', 'test-audio'],
+    ] as const)
+      await m.aiChoose({ role, model: { provider: 'fixture', id } })
+    await m.automation({ autoAsr: 'audio', autoSummary: true })
     await m.saveConfig({
       cloud: { baseUrl: http.url, model: 'asr' },
       embedding: { baseUrl: '', model: '' },
-      hotwords: '',
+      hotwords: '星河 => 星河',
       quietSeconds: 1,
     })
     await tools.run('ffmpeg', [
@@ -108,7 +139,13 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await m.scan(local)
     await wait(() => queue.list().some((j) => j.type === 'ai_summary' && j.status === 'succeeded'))
     assert.equal((await m.insights(1)).summary, '全场逆转摘要')
-    await wait(() => queue.list().some((j) => j.type === 'sync' && j.status === 'succeeded'))
+    await wait(() =>
+      queue
+        .list()
+        .some(
+          (j) => j.type === 'sync' && JSON.parse(j.payloadJson).action === 'rule' && j.status === 'succeeded',
+        ),
+    )
     assert.equal((await m.recordings({}))[0].syncStatus, 'nas_only')
     const s = await m.aiCreate(undefined)
     await m.aiSend({ id: s.id, text: '检索逆转并建议提取' })
@@ -185,7 +222,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.equal((await m.aiList(undefined)).length, 0)
     assert.equal((await m.aiDrafts(undefined)).length, 1)
     console.log(
-      '自动扫描 → 云 ASR → 摘要；四轮工具调用、重开会话、确认导出字节',
+      '自动扫描 → pi 音频大模型转写 → 摘要；四轮工具调用、重开会话、确认导出字节',
       (await stat(clip.path)).size,
       '；长字幕三次 Map、一次 Reduce',
     )

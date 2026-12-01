@@ -15,98 +15,57 @@ import { Pill, Empty } from '../ui'
 import { useEffect, useRef, useState } from 'react'
 import type { AiSettings, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
 import { platforms } from '../../../shared/platforms'
-import type { Params } from '../../../shared/ipc/media'
 import { media, useActions } from './common'
 import { preciseTime } from './ClipPlayer'
 import './agent.css'
+import { ModelPicker, ProviderAccess } from './ModelPicker'
 
 export function AgentPreferences() {
-  const [cfg, set] = useState<Params<'aiSaveSettings'>>(),
-    [saved, show] = useState<AiSettings>()
-  const { act, setNotice, busy } = useActions()
-  const refresh = async () => {
-    const v = await media('aiSettings', undefined)
-    set(v)
-    show(v)
-  }
+  const [cfg, set] = useState<AiSettings>()
+  const { act } = useActions()
   useEffect(() => {
-    void act(refresh)
+    void act(async () => set(await media('aiSettings', undefined)))
   }, [])
+  async function save(next: AiSettings) {
+    await media('automation', { autoAsr: next.autoAsr, autoSummary: next.autoSummary })
+    set(next)
+  }
   return (
-    <section className="panel media-box settings-extra">
-      <h2>AI 模型与自动化</h2>
+    <section className="panel media-box media-stack">
+      <h2>AI 与自动化</h2>
+      <ModelPicker role="chat" label="主对话模型" />
+      <ModelPicker role="background" label="后台摘要模型" />
+      <ProviderAccess />
       {cfg && (
-        <form
-          className="media-stack"
-          onSubmit={(e) => {
-            e.preventDefault()
-            void act(async () => {
-              await media('aiSaveSettings', cfg)
-              await refresh()
-              setNotice('AI 设置已保存')
-            })
-          }}
-        >
-          {(['chat', 'background'] as const).map((k) => (
-            <fieldset className="ai-endpoint" key={k}>
-              <legend>{k === 'chat' ? '主对话模型' : '后台分析模型（留空复用主模型）'}</legend>
-              {(['baseUrl', 'model', 'key'] as const).map((field) => (
-                <label key={field}>
-                  {field === 'baseUrl' ? '兼容接口地址' : field === 'model' ? '模型 ID' : 'API 密钥'}
-                  <input
-                    type={field === 'key' ? 'password' : 'text'}
-                    autoComplete="off"
-                    value={cfg[k][field] ?? ''}
-                    placeholder={
-                      field === 'key'
-                        ? saved?.[k].hasKey
-                          ? '已加密保存'
-                          : '可选'
-                        : field === 'baseUrl'
-                          ? 'https://…/v1'
-                          : ''
-                    }
-                    onChange={(e) => set({ ...cfg, [k]: { ...cfg[k], [field]: e.target.value } })}
-                  />
-                </label>
-              ))}
-              {saved?.[k].hasKey && (
-                <button type="button" onClick={() => set({ ...cfg, [k]: { ...cfg[k], key: '' } })}>
-                  {cfg[k].key === '' ? '保存后移除密钥' : '移除密钥'}
-                </button>
-              )}
-            </fieldset>
-          ))}
+        <fieldset>
+          <legend>自动化</legend>
           <label>
-            录像入库后自动转写{' '}
+            新增录像转写{' '}
             <select
               value={cfg.autoAsr}
-              onChange={(e) => set({ ...cfg, autoAsr: e.target.value as AiSettings['autoAsr'] })}
+              onChange={(e) =>
+                void act(() => save({ ...cfg, autoAsr: e.target.value as AiSettings['autoAsr'] }))
+              }
             >
-              <option value="off">关闭</option>
-              <option value="offline">本地离线</option>
-              <option value="cloud">云端 API</option>
+              <option value="offline">内置离线模型</option>
+              <option value="audio">大模型语音识别</option>
+              <option value="cloud">专用云端语音模型</option>
+              <option value="off">暂停初始化</option>
             </select>
           </label>
           <label>
             <input
               type="checkbox"
               checked={cfg.autoSummary}
-              onChange={(e) => set({ ...cfg, autoSummary: e.target.checked })}
+              onChange={(e) => void act(() => save({ ...cfg, autoSummary: e.target.checked }))}
             />{' '}
-            字幕完成后自动生成摘要与高光
+            字幕完成后生成摘要与高光
           </label>
-          <div>
-            <button className="primary" disabled={busy}>
-              保存 AI 设置
-            </button>
-          </div>
-        </form>
+        </fieldset>
       )}
     </section>
   )
 }
-
 const actionName = { extract: '片段提取草案', pull: '极空间拉取草案', publish: '平台文案草案' }
 type Links = { jobStatus: (id: number) => string; tasks: () => void; clip: (id: number, ms?: number) => void }
 function ProposalCard({
@@ -387,6 +346,7 @@ export function AgentPage(links: Links) {
       <section className="panel ai-chat">
         <header>
           <h2>{drafts ? '已保存文案' : view?.title || '新会话'}</h2>
+          <ModelPicker role="chat" label="对话模型" />
         </header>
         <div
           className="ai-thread"

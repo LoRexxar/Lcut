@@ -1,7 +1,7 @@
 import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
 import { Segments, Pill, Empty } from '../ui'
 import { useEffect, useState } from 'react'
-import type { Directory, Params, SearchHit } from '../../../shared/ipc/media'
+import type { Directory, Params, SearchHit, InitState } from '../../../shared/ipc/media'
 import { media, time, useActions } from './common'
 
 function highlight(text: string, terms: string[]) {
@@ -14,7 +14,13 @@ function highlight(text: string, terms: string[]) {
     .split(new RegExp('(' + escaped.join('|') + ')', 'ig'))
     .map((part, i) => (words.has(part.toLocaleLowerCase()) ? <mark key={i}>{part}</mark> : part))
 }
-export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) => void }) {
+export function SearchPage({
+  viewClip,
+  openNas,
+}: {
+  viewClip: (id: number, ms: number) => void
+  openNas: () => void
+}) {
   const [dirs, setDirs] = useState<Pick<Directory, 'id' | 'name'>[]>([]),
     [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
     [from, start] = useState(''),
@@ -27,8 +33,124 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
       (e) => setNotice(String(e)),
     )
   }, [])
+  const [init, update] = useState<InitState>()
+  const refresh = async () => update(await media('subtitleInit', undefined))
+  useEffect(() => {
+    let alive = true
+    const poll = () =>
+      media('subtitleInit', undefined).then(
+        (s) => {
+          if (alive) update(s)
+        },
+        (e) => {
+          if (alive) setNotice(String(e))
+        },
+      )
+    void poll()
+    const timer = setInterval(poll, 1500)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [])
+  const addLocal = () =>
+    act(async () => {
+      const path = await media('chooseFolder', undefined)
+      if (!path) return
+      await media('saveDirectory', {
+        path,
+        name: path.split(/[\\/]/).filter(Boolean).at(-1) || path,
+        defaultStreamer: '',
+        defaultCategory: '',
+        enabled: true,
+        watchEnabled: true,
+      })
+      setDirs([...(await media('directories', undefined)), ...(await media('nasDirs', undefined))])
+      await refresh()
+    })
   return (
     <div className="media-stack">
+      {init && (
+        <section className="panel media-box media-stack">
+          <div className="media-row">
+            <div>
+              <h2>字幕库初始化</h2>
+              <small>
+                {init.ready} / {init.total} 场已转写 ·{' '}
+                {init.active
+                  ? init.active.title + ' · ' + init.active.progress + '%'
+                  : init.engine === 'off'
+                    ? '自动识别已暂停'
+                    : '等待新录像'}
+              </small>
+            </div>
+            <div className="buttons">
+              <select
+                aria-label="自动转写引擎"
+                value={init.engine}
+                onChange={(e) => {
+                  const autoAsr = e.target.value as InitState['engine']
+                  void act(async () => {
+                    await media('automation', { autoAsr })
+                    await refresh()
+                  })
+                }}
+              >
+                <option value="offline">内置离线</option>
+                <option value="audio">大模型语音</option>
+                <option value="cloud">专用云端</option>
+                <option value="off">暂停自动识别</option>
+              </select>
+              <button
+                disabled={busy || !init.directories}
+                onClick={() =>
+                  void act(async () => {
+                    await media('fillSubtitles', undefined)
+                    setNotice('已安排扫描与字幕补齐')
+                    await refresh()
+                  })
+                }
+              >
+                扫描并补齐字幕
+              </button>
+            </div>
+          </div>
+          {init.active && <progress max={100} value={init.active.progress} />}
+          {!init.directories && (
+            <div className="buttons">
+              <button onClick={() => void addLocal()}>添加本地录像目录</button>
+              <button onClick={openNas}>配置极空间目录</button>
+            </div>
+          )}
+          {!!init.waiting.length && (
+            <details>
+              <summary>录制写入中 · {init.waiting.length} 个文件驻留等待</summary>
+              {init.waiting.map((w) => (
+                <div className="media-row" key={w.dir + '/' + w.file}>
+                  <div>
+                    <b>{w.file}</b>
+                    <small>
+                      {w.directory} · {(w.bytes / 1048576).toFixed(1)} MiB · 最近变化{' '}
+                      {new Date(w.changed).toLocaleTimeString()}
+                    </small>
+                  </div>
+                  <button
+                    onClick={() =>
+                      void act(async () => {
+                        await media('readWaiting', { dir: w.dir, file: w.file })
+                        setNotice('已安排识别当前可读内容')
+                        await refresh()
+                      })
+                    }
+                  >
+                    手动立即识别
+                  </button>
+                </div>
+              ))}
+            </details>
+          )}
+        </section>
+      )}
       <form
         className="panel media-box media-form search-form"
         onSubmit={(e) => {

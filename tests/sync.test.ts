@@ -1,3 +1,6 @@
+import { Transcriber } from '../src/main/services/asr/transcribe'
+import { ModelManager } from '../src/main/services/asr/model'
+import { MediaSettings } from '../src/main/services/asr/config'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -123,7 +126,9 @@ test('真实 WebDAV 回退、备份校验、冷释放和缓存拉回，取消限
       '-f',
       'lavfi',
       '-i',
-      'testsrc2=s=320x160:r=10:d=3',
+      'testsrc2=s=320x160:r=10:d=6',
+      '-i',
+      resolve('tests/fixtures/sensevoice-zh.wav'),
       '-c:v',
       'libx264',
       file,
@@ -146,6 +151,29 @@ test('真实 WebDAV 回退、备份校验、冷释放和缓存拉回，取消限
     await sync.run({ action: 'evict', id: record.id }, () => {}, s)
     assert.equal(await library.source(record.id), null)
     assert.equal(library.list({})[0].syncStatus, 'nas_only')
+    const remoteSource = await sync.asrRemote(record.id, s)
+    const asr = new Transcriber(
+      root,
+      tools,
+      new ModelManager(root, fetch, resolve('resources/models/sensevoice-int8')),
+      new MediaSettings(db, { get: () => undefined, set() {}, remove() {} }),
+      fetch,
+    )
+    const lines = await asr.runRemote(
+      {
+        ...remoteSource,
+        cache: () => {
+          throw new Error('可读 WebDAV 流不应触发整片缓存')
+        },
+      },
+      'offline',
+      () => {},
+      s,
+      () => {},
+    )
+    assert.match(lines.map((x) => x.text).join(''), /早上.*下午/)
+    assert.deepEqual(await readdir(join(root, 'asr-tmp')), [])
+
     assert.ok(
       db
         .prepare("SELECT rowid FROM transcript_segments_fts WHERE transcript_segments_fts MATCH '归档'")

@@ -15,4 +15,4 @@ async function desktop(fixture: string) {
   )
 }
 test('桌面 DPAPI 多账号隔离、真实截帧、批量投稿回执、重试与取消清理', () => desktop('publish-electron.cjs'))
-test('隔离创作者窗口、文件注入、人工接管回执及外部插件进程树', () => desktop('creator-electron.cjs'))
+test('隔离创作者窗口、文件注入、人工接管回执与删除账号', () => desktop('creator-electron.cjs'))

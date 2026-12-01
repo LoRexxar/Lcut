@@ -683,9 +683,6 @@ legend {
   flex-basis: 100%;
   text-align: right;
 }
-.plugins code {
-  padding: 0 8px;
-}
 .settings-extra > .media-row h3 {
   font-size: 14px;
 }

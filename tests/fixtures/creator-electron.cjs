@@ -5,13 +5,11 @@ const assert = require('node:assert/strict'),
   path = require('node:path'),
   http = require('node:http'),
   { once } = require('node:events'),
-  { setTimeout: delay } = require('node:timers/promises'),
-  { execFileSync } = require('node:child_process')
+  { setTimeout: delay } = require('node:timers/promises')
 const { WebRunner } = require('../../src/main/services/publish/adapters/web-runner'),
   { douyin } = require('../../src/main/services/publish/adapters/douyin'),
   { Publishing, defaultBili } = require('../../src/main/services/publish'),
   { Accounts } = require('../../src/main/services/publish/accounts'),
-  { PluginSettings } = require('../../src/main/services/publish/adapters/cli-plugin'),
   { JobQueue } = require('../../src/main/services/queue'),
   { openDatabase } = require('../../src/main/db'),
   { PublishAssets } = require('../../src/main/services/publish/assets')
@@ -77,15 +75,13 @@ async function run() {
   )
   const accounts = new Accounts(db, { remove() {} }, () => web),
     assets = new PublishAssets(db, root, null, null, null)
-  const plugins = new PluginSettings(db),
-    svc = new Publishing(
+  const svc = new Publishing(
       db,
       assets,
       accounts,
       () => web,
       () => queue,
       (id) => web.close(id),
-      plugins,
     )
   const queue = new JobQueue(
     store.orm,
@@ -159,41 +155,7 @@ async function run() {
     await reader.loadURL(base + '/home')
     assert.equal(await reader.webContents.executeJavaScript('localStorage.length'), 0)
     reader.destroy()
-    const exe = path.join(root, '插件.exe'),
-      compiler = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
-    execFileSync(
-      compiler,
-      [
-        '/nologo',
-        '/reference:System.Web.Extensions.dll',
-        '/out:' + exe,
-        path.join(__dirname, 'upload-plugin.cs'),
-      ],
-      { windowsHide: true },
-    )
-    plugins.set('douyin', exe)
-    const [cli] = svc.create({
-      asset: 1,
-      bili: defaultBili,
-      submit: true,
-      targets: [target('plugin', ids[1])],
-    })
-    await wait(() => svc.task(cli).status === 'published')
-    assert.equal(svc.task(cli).remoteId, '12345')
-    const [stop] = svc.create({
-      asset: 1,
-      bili: defaultBili,
-      submit: true,
-      targets: [target('hold', ids[1])],
-    })
-    await wait(() => queue.list().some((j) => j.id === svc.task(stop).jobId && j.progress === 47))
-    const pids = (await fs.readFile(file + '.pids', 'utf8')).split(',').map(Number)
-    queue.cancel(svc.task(stop).jobId)
-    await wait(() => queue.list().find((j) => j.id === svc.task(stop).jobId).status === 'cancelled')
-    for (const pid of pids) assert.throws(() => process.kill(pid, 0))
-    plugins.set('douyin', null)
-    assert.equal(plugins.get('douyin'), undefined)
-    console.log('真实双账号 Partition 与 CDP、人工接管收稿、清除存储及 CLI 进度与进程树取消通过')
+    console.log('真实双账号 Partition 与 CDP、人工接管收稿、清除存储通过')
   } finally {
     await queue.stop()
     web.stop()

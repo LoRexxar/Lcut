@@ -205,3 +205,53 @@
     padding: 12px;
   }
 }
+
+.pi-picker {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pi-picker > button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.pi-options {
+  position: absolute;
+  top: 100%;
+  z-index: 8;
+  left: 0;
+  width: min(360px, 80vw);
+  min-width: 250px;
+  padding: 10px;
+  background: var(--panel, Canvas);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px #0002;
+}
+.ai-chat .pi-options {
+  left: auto;
+  right: 0;
+}
+.pi-options input {
+  width: 100%;
+}
+.pi-results {
+  overflow: auto;
+  max-height: 280px;
+  display: grid;
+}
+.pi-results button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  box-shadow: none;
+}
+.pi-results small {
+  display: block;
+  margin: 8px 4px;
+}

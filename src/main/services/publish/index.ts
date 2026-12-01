@@ -8,7 +8,7 @@ import type { Accounts } from './accounts'
 import type { JobQueue } from '../queue'
 import { NeedsAction, uploadArgs } from './adapters/bilibili'
 
-import { PluginSettings, uploadPlugin, workUrl } from './adapters/cli-plugin'
+import { workUrl } from './work-url'
 import type { PlatformUploader } from './uploader'
 export const defaultBili: BiliOptions = {
   tid: 171,
@@ -27,7 +27,6 @@ export class Publishing {
     private adapter: (platform: Platform) => PlatformUploader<BiliOptions>,
     private queue: () => JobQueue,
     private closeHeld: (id: number) => void = () => {},
-    readonly plugins = new PluginSettings(db),
   ) {}
   list(id?: number) {
     const rows = this.db
@@ -105,19 +104,14 @@ export class Publishing {
   submit(id: number, reviewed = false) {
     return this.db.transaction(() => {
       const t = this.task(id)
-      const plugin = this.plugins.get(t.platform)
       if (t.status === 'needs_user_action' && !reviewed) throw new NeedsAction(uncertain)
       if (!['draft', 'failed', 'needs_user_action'].includes(t.status)) throw new Error('此任务不可重复提交')
-      if (
-        !t.account ||
-        this.accounts.isBusy(t.account) ||
-        (!plugin && this.accounts.get(t.account).auth !== 'valid')
-      )
+      if (!t.account || this.accounts.isBusy(t.account) || this.accounts.get(t.account).auth !== 'valid')
         throw new Error('请先完成目标账号登录与体检')
-      if (t.platform === 'bilibili' && !plugin)
+      if (t.platform === 'bilibili')
         uploadArgs({ ...t, options: t.bili, file: this.assets.get(t.asset).path, cover: null })
       this.closeHeld(id)
-      const job = this.queue().enqueue('publish', { id, plugin: plugin ?? null }, 2)
+      const job = this.queue().enqueue('publish', { id }, 2)
       this.db
         .prepare("UPDATE publish_tasks SET status='queued',job_id=?,error_message=NULL WHERE id=?")
         .run(job, id)
@@ -186,9 +180,8 @@ export class Publishing {
     let sending = false,
       accepted = false
     try {
-      if ((this.plugins.get(t.platform) ?? null) !== plugin)
-        throw new NeedsAction('上传插件配置已变更，请核对后重新提交')
-      if (!t.account || (!plugin && this.accounts.get(t.account).auth !== 'valid'))
+      if (plugin) throw new NeedsAction('旧版本投稿需核对后重新提交')
+      if (!t.account || this.accounts.get(t.account).auth !== 'valid')
         throw new NeedsAction('目标账号需要重新登录')
       const a = this.assets.get(t.asset),
         cover = this.db.prepare('SELECT cover_path FROM publish_tasks WHERE id=?').pluck().get(id) as
@@ -204,8 +197,7 @@ export class Publishing {
         accepted = true
         this.accept(id, job.id, remote, url)
       }
-      if (plugin) await uploadPlugin(plugin, t.platform, t.account, input, progress, signal, receipt)
-      else await this.adapter(t.platform).upload(t.account, input, progress, signal, receipt, id)
+      await this.adapter(t.platform).upload(t.account, input, progress, signal, receipt, id)
     } catch (e) {
       if (accepted) throw new NeedsAction('平台已收稿，本地清理出错，请检查临时目录')
       const msg = e instanceof Error ? e.message : String(e)

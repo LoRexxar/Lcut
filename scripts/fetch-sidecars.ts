@@ -1,3 +1,4 @@
+import { ModelManager } from '../src/main/services/asr/model'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { createReadStream, existsSync, mkdirSync, renameSync } from 'node:fs'
@@ -130,6 +131,10 @@ async function main() {
     }
     console.log(`${release.repo} ${release.tag} 安装完成`)
   }
+  const model = new ModelManager(resolve('resources'), fetch)
+  if (!checkOnly) await model.download(() => {}, new AbortController().signal)
+  if (!(await model.status()).ready) throw new Error('内置 SenseVoice 模型缺失或 SHA256 校验失败')
+  console.log('SenseVoice-Small INT8 模型与词表已校验')
 }
 main().catch((error) => {
   console.error(error)

@@ -34,17 +34,22 @@ async function hash(path: string) {
 }
 
 export class ModelManager {
-  readonly folder: string
+  private readonly localFolder: string
+  private useBundled = false
+  get folder() {
+    return this.useBundled ? this.bundledFolder! : this.localFolder
+  }
   private checked = new Map<string, number>()
   private downloading = false
   constructor(
     dataDir: string,
     private request: (url: string, init?: RequestInit) => Promise<Response>,
+    private bundledFolder?: string,
   ) {
-    this.folder = join(dataDir, 'models', 'sensevoice-int8')
+    this.localFolder = join(dataDir, 'models', 'sensevoice-int8')
   }
-  private async valid(f: (typeof files)[number]) {
-    const path = join(this.folder, f.name),
+  private async valid(f: (typeof files)[number], folder = this.localFolder) {
+    const path = join(folder, f.name),
       s = await info(path)
     if (s?.size !== f.size) return false
     if (this.checked.get(path) === s.mtimeMs) return true
@@ -53,24 +58,29 @@ export class ModelManager {
     return true
   }
   async status(): Promise<ModelStatus> {
+    this.useBundled =
+      !!this.bundledFolder &&
+      (await Promise.all(files.map((f) => this.valid(f, this.bundledFolder)))).every(Boolean)
+    if (this.useBundled) return { ready: true, bytes: total, total, bundled: true }
     let bytes = 0,
       ready = true
     for (const f of files) {
       if (await this.valid(f)) bytes += f.size
       else {
         ready = false
-        bytes += Math.min(f.size, (await info(join(this.folder, f.name + '.part')))?.size ?? 0)
+        bytes += Math.min(f.size, (await info(join(this.localFolder, f.name + '.part')))?.size ?? 0)
       }
     }
-    return { ready, bytes, total }
+    return { ready, bytes, total, bundled: false }
   }
   async remove() {
     if (this.downloading) throw new Error('请先取消模型下载')
     for (const f of files)
-      for (const suffix of ['', '.part']) await rm(join(this.folder, f.name + suffix), { force: true })
+      for (const suffix of ['', '.part']) await rm(join(this.localFolder, f.name + suffix), { force: true })
     this.checked.clear()
   }
   async download(progress: (n: number) => void, signal: AbortSignal) {
+    if ((await this.status()).ready) return
     this.downloading = true
     let completed = 0,
       last = -1
@@ -82,10 +92,10 @@ export class ModelManager {
       }
     }
     try {
-      await mkdir(this.folder, { recursive: true })
+      await mkdir(this.localFolder, { recursive: true })
       for (const f of files) {
         if (!(await this.valid(f))) {
-          const dest = join(this.folder, f.name),
+          const dest = join(this.localFolder, f.name),
             part = dest + '.part'
           for (const host of sources) {
             const stalled = new AbortController()

@@ -1,4 +1,4 @@
-import { Image, Film, Plug, Sparkles, FileText } from 'lucide-react'
+import { Image, Film, Sparkles, FileText } from 'lucide-react'
 import { Segments, Pill, PlatformBadge, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
@@ -99,54 +99,6 @@ function CoverPreview({ id, cover }: { id: number; cover?: string | null }) {
         </div>
       )}
     </div>
-  )
-}
-export function Plugins() {
-  const [plugins, set] = useState<Partial<Record<Platform, string>>>({})
-  const { act, busy } = useActions()
-  const refresh = async () => set(await media('pubPlugins', undefined))
-  useEffect(() => {
-    void act(refresh)
-  }, [])
-  return (
-    <section className="panel media-box plugins">
-      <h2>
-        <Plug size={17} />
-        外部 CLI 上传插件
-      </h2>
-      {keys.map((k) => (
-        <div className="media-row" key={k}>
-          <PlatformBadge platform={k} />
-          <code className="grow">{plugins[k] || '使用内置适配器'}</code>
-          <button
-            className="sm"
-            disabled={busy}
-            onClick={() =>
-              void act(async () => {
-                await media('pubPlugin', { platform: k, clear: false })
-                await refresh()
-              })
-            }
-          >
-            选择可执行文件
-          </button>
-          {plugins[k] && (
-            <button
-              className="sm ghost"
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  await media('pubPlugin', { platform: k, clear: true })
-                  await refresh()
-                })
-              }
-            >
-              恢复内置
-            </button>
-          )}
-        </div>
-      ))}
-    </section>
   )
 }
 function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () => Promise<void> }) {
@@ -405,13 +357,12 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
         choices={[
           ['创建发布', '创建发布'],
           ['作品台账', '作品台账'],
-          ['账号管理', '账号与插件'],
+          ['账号管理', '账号管理'],
         ]}
       />
       {tab === '账号管理' && (
         <>
           <AccountView accounts={data.accounts} refresh={refresh} />
-          <Plugins />
         </>
       )}
       {tab === '作品台账' && (

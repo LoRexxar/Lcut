@@ -4,7 +4,7 @@ import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 import type { Store } from '../db'
 import { readFile, writeFile } from 'node:fs/promises'
 import type { SidecarManager } from '../sidecars/manager'
-import { Library } from './library'
+import { Library, type AsrReadiness } from './library'
 import { MediaSettings } from './asr/config'
 import { Subtitles, parseSubtitles, formatSubtitles } from './asr/subtitles'
 import { ModelManager } from './asr/model'
@@ -29,10 +29,9 @@ import { douyin } from './publish/adapters/douyin'
 import { kuaishou } from './publish/adapters/kuaishou'
 import { channels } from './publish/adapters/channels'
 import { xiaohongshu } from './publish/adapters/xiaohongshu'
-import { workUrl } from './publish/adapters/cli-plugin'
+import { workUrl } from './publish/work-url'
 import type { Platform, BiliOptions } from '../../shared/ipc/publish'
 import type { PlatformUploader } from './publish/uploader'
-import { platforms } from '../../shared/platforms'
 import { Publishing } from './publish'
 import { PublishAssets } from './publish/assets'
 import { join, extname } from 'node:path'
@@ -54,7 +53,7 @@ export function createMedia(
 ) {
   const db = store.sqlite,
     settings = new MediaSettings(db, new Vault(store.orm)),
-    model = new ModelManager(dataDir, request)
+    model = new ModelManager(dataDir, request, join(tools.directory, '..', 'models', 'sensevoice-int8'))
   function enqueue(type: string, payload: object = {}, includeRunning = false) {
     const json = JSON.stringify(payload)
     const existing = db
@@ -67,16 +66,29 @@ export function createMedia(
   }
   const aiSettings = new AgentSettings(db, new Vault(store.orm))
   const insights = new RecordingInsights(db)
-  function queueAsr(input: Params<'asr'>) {
+  function queueAsr(input: Params<'asr'>, automatic = false, priority = 0) {
+    const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
+    if (revision === undefined) throw new Error('录像已移除')
+    const payload = { ...input, automatic, revision }
     const active = db
       .prepare(
-        "SELECT id FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=?",
+        "SELECT id,status,payload_json FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=? ORDER BY status='pending' DESC LIMIT 1",
       )
-      .pluck()
-      .get(input.id)
-    if (active) return Number(active)
+      .get(input.id) as { id: number; status: string; payload_json: string } | undefined
+    if (active) {
+      if (active.status === 'pending') {
+        if (priority || !automatic)
+          db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?').run(
+            priority,
+            JSON.stringify(payload),
+            active.id,
+          )
+        return active.id
+      }
+      if (!priority || JSON.parse(active.payload_json).revision === revision) return active.id
+    }
     db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
-    return enqueue('asr', input)
+    return queue().enqueue('asr', payload, 1, priority)
   }
   function queueSummary(id: number) {
     const transcript = db
@@ -89,28 +101,52 @@ export function createMedia(
   const rc = new Rclone(tools.directory),
     storage = new Storage(db, new Vault(store.orm), rc)
   const schedule = (type: 'sync' | 'pull', task: SyncTask) => enqueue(type, task, true)
+  const deferredSync = new Set<number>()
+  function onReady(id: number, state: AsrReadiness) {
+    if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
+
+    const engine = aiSettings.read().autoAsr
+    if (!state.requested && engine === 'off') return
+    if (!state.reread && db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
+      return
+    return queueAsr({ id, engine: engine === 'off' ? 'offline' : engine }, !state.requested, state.priority)
+  }
   const library: Library = new Library(
     db,
     dataDir,
     tools,
     () => settings.read().quietSeconds * 1000,
-    (id) => enqueue('scan', { id }),
+    (id) => enqueue('scan', { id }, true),
     {
-      ready: (r, d) => {
-        let asrJob: number | undefined
-        const engine = aiSettings.read().autoAsr
-        if (
-          engine !== 'off' &&
-          !db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active=1').get(r)
-        )
-          asrJob = queueAsr({ id: r, engine })
-        sync.trigger('after_ready', r, d, asrJob)
+      ready: (id, dir, state) => {
+        const job = onReady(id, state)
+        if (!state.partial) sync.trigger('after_ready', id, dir, job)
       },
       match: (size, hash, s) => sync.matchRemote(size, hash, s),
       source: (id, hydrate) => sync.direct(id, hydrate),
     },
   )
-  const sync = new Sync(storage, dataDir, library, schedule)
+  const sync = new Sync(
+    storage,
+    dataDir,
+    library,
+    schedule,
+    () => settings.read().quietSeconds * 1000,
+    onReady,
+  )
+  function fill(dir?: number, manual = false) {
+    const engine = aiSettings.read().autoAsr
+    if (engine === 'off' && !manual) return
+    const ids = db
+      .prepare(
+        `SELECT r.id FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+      WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND (? IS NULL OR d.id=?))
+      AND NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active) ORDER BY r.recorded_at DESC,r.id DESC`,
+      )
+      .pluck()
+      .all(dir ?? null, dir ?? null) as number[]
+    for (const id of ids) queueAsr({ id, engine: engine === 'off' ? 'offline' : engine }, !manual)
+  }
   const source = (id: number) => library.source(id)
   const extractor = new Extractor(db, dataDir, tools, source)
   const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
@@ -150,11 +186,12 @@ export function createMedia(
     window()?.webContents.send('agent-changed', e),
   )
   function subtitlesReady(id: number) {
-    sync.trigger('after_asr', id)
+    if (library.isPartial(id) || sync.isPartial(id)) deferredSync.add(id)
+    else sync.trigger('after_asr', id)
     if (aiSettings.read().autoSummary) queueSummary(id)
   }
   const subs = new Subtitles(db, index)
-  const asr = new Transcriber(dataDir, tools, model, settings, request)
+  const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
   const restoreStatus = (id: number, fallback: string) =>
     db
       .prepare(
@@ -176,7 +213,14 @@ export function createMedia(
           await insights.summarize(id, aiSettings, progress, signal)
       },
     },
-    sync: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
+    sync: {
+      concurrency: 1,
+      async run(job, p, s) {
+        const x = JSON.parse(job.payloadJson)
+        await sync.run(x, p, s)
+        if (x.action === 'scan') fill(x.id, x.manual)
+      },
+    },
     pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
     extract: {
       concurrency: 1,
@@ -184,7 +228,11 @@ export function createMedia(
     },
     scan: {
       concurrency: 1,
-      run: (job, p, s) => sync.exclusive(() => library.scan(JSON.parse(job.payloadJson).id, p, s)),
+      async run(job, p, s) {
+        const x = JSON.parse(job.payloadJson)
+        await sync.exclusive(() => library.scan(x.id, p, s, x.manual))
+        fill(x.id, x.manual)
+      },
     },
     model: { concurrency: 1, run: (_job, p, s) => model.download(p, s) },
     embed: { concurrency: 1, run: (_job, p, s) => search.index(p, s) },
@@ -195,14 +243,16 @@ export function createMedia(
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
         try {
-          const path = await library.source(id)
-          if (!path) throw new Error('原片离线或文件已变化，请重新扫描')
+          const local = await library.source(id)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
-          if (!(duration > 0)) throw new Error('录像缺少有效时长')
-          const lines = await asr.run(path, duration, engine, p, signal)
+          const lines = local
+            ? await asr.run(local, duration, engine, p, signal)
+            : await asr.runRemote(await sync.asrRemote(id, signal), engine, p, signal, (d) =>
+                db.prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?').run(d, id),
+              )
           signal.throwIfAborted()
           db.transaction(() => {
-            subs.save(id, engine === 'cloud' ? 'cloud' : 'sensevoice', lines, job.id)
+            subs.save(id, engine === 'offline' ? 'sensevoice' : engine, lines, job.id)
             subtitlesReady(id)
           })()
         } catch (e) {
@@ -232,20 +282,6 @@ export function createMedia(
       const p = accounts.get(x.id).platform
       if (p === 'bilibili') throw new Error('请完成扫码')
       return web[p].confirm(x.id, x.alias)
-    },
-    pubPlugins: () =>
-      Object.fromEntries((Object.keys(platforms) as Platform[]).map((p) => [p, publisher.plugins.get(p)])),
-    async pubPlugin({ platform, clear }) {
-      if (clear) {
-        publisher.plugins.set(platform, null)
-        return
-      }
-      const choice = await dialog.showOpenDialog(window(), {
-        title: '选择可信的上传插件',
-        properties: ['openFile'],
-        filters: [{ name: 'Windows 可执行文件', extensions: ['exe'] }],
-      })
-      if (!choice.canceled) publisher.plugins.set(platform, choice.filePaths[0])
     },
     async pubImport() {
       const r = await dialog.showOpenDialog(window(), {
@@ -278,6 +314,34 @@ export function createMedia(
     pubLoginState: (id) => accounts.status(id),
     pubLoginCancel: (id) => accounts.cancelLogin(id),
     pubCheck: (id) => accounts.check(id),
+    aiLogin: (p) => aiSettings.login(p),
+    aiLoginOpen: () => shell.openExternal(aiSettings.loginUrl()),
+    aiLoginState: () => aiSettings.loginState(),
+    aiLoginCancel: () => aiSettings.cancelLogin(),
+    aiLoginAnswer: (v) => aiSettings.answer(v),
+    aiLogout: (p) => aiSettings.logout(p),
+    aiCatalog: () => aiSettings.catalog(),
+    aiChoose: (x) => aiSettings.choose(x),
+    aiProviderKey: (x) => aiSettings.providerKey(x),
+    automation: (x) => {
+      aiSettings.automation(x)
+      const pending = db
+        .prepare(
+          "SELECT id,payload_json FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
+        )
+        .all() as { id: number; payload_json: string }[]
+      for (const j of pending) {
+        if (x.autoAsr === 'off') {
+          queue().cancel(j.id)
+          restoreStatus(JSON.parse(j.payload_json).id, 'pending')
+        } else
+          db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.engine',?) WHERE id=?").run(
+            x.autoAsr,
+            j.id,
+          )
+      }
+      if (x.autoAsr !== 'off') fill()
+    },
     aiDrafts: () => agentTools.drafts(),
     aiSettings: () => aiSettings.public(),
     aiSaveSettings: (input) => aiSettings.save(input),
@@ -301,8 +365,17 @@ export function createMedia(
     nasSave: (c) => sync.exclusive(() => storage.saveConnection(c)),
     nasDelete: (id) => sync.exclusive(() => storage.deleteConnection(id)),
     nasTest: async (id) => (await storage.connect(id, '')).protocol + ' 连接成功，目录可读',
-    nasDirSave: (d) => sync.exclusive(() => storage.saveDir(d)),
-    nasDirDelete: (id) => sync.exclusive(() => storage.deleteDir(id)),
+    nasDirSave: (d) =>
+      sync.exclusive(() => {
+        const id = storage.saveDir(d)
+        sync.clearWaiting(id)
+        if (d.enabled) schedule('sync', { action: 'scan', id })
+      }),
+    nasDirDelete: (id) =>
+      sync.exclusive(() => {
+        storage.deleteDir(id)
+        sync.clearWaiting(id)
+      }),
     nasScan: (id) => schedule('sync', { action: 'scan', id }),
     ruleSave: (r) => sync.exclusive(() => storage.saveRule(r)),
     ruleDelete: (id) =>
@@ -383,6 +456,31 @@ export function createMedia(
         throw new Error('请选择可执行程序')
       return extractor.preference(key, r.filePaths[0])
     },
+    subtitleInit: () => ({
+      total: Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
+      ready: Number(
+        db.prepare('SELECT count(DISTINCT recording_id) FROM transcripts WHERE is_active').pluck().get(),
+      ),
+      active:
+        (db
+          .prepare(
+            "SELECT r.title,j.progress FROM jobs j JOIN recordings r ON r.id=json_extract(j.payload_json,'$.id') WHERE j.type='asr' AND j.status='running' LIMIT 1",
+          )
+          .get() as { title: string; progress: number } | undefined) ?? null,
+      engine: aiSettings.read().autoAsr,
+      waiting: [...library.waiting(), ...sync.waiting()],
+      directories: library.directories().length + storage.dirs().length,
+    }),
+    readWaiting: (x) =>
+      storage.dirs().some((d) => d.id === x.dir)
+        ? sync.exclusive(() => sync.checkNas(x.dir, x.file, true))
+        : library.readWaiting(x.dir, x.file),
+    fillSubtitles: () => {
+      for (const d of library.directories().filter((d) => d.enabled))
+        enqueue('scan', { id: d.id, manual: true }, true)
+      for (const d of storage.dirs().filter((d) => d.enabled))
+        enqueue('sync', { action: 'scan', id: d.id, manual: true }, true)
+    },
     directories: () => library.directories(),
     async chooseFolder() {
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
@@ -398,7 +496,6 @@ export function createMedia(
     metadata: (r) => library.edit(r),
     thumbnail: (id) => library.thumbnail(id),
     asr: async (input) => {
-      if (!(await library.source(input.id))) throw new Error('原片离线或已变化')
       if (input.engine === 'offline' && !(await model.status()).ready) throw new Error('请先下载离线模型')
       if (input.engine === 'cloud' && !settings.read().cloud.baseUrl) throw new Error('请先配置云端转写服务')
       return queueAsr(input)
@@ -480,6 +577,10 @@ export function createMedia(
       publisher.recover()
       await cli.start()
       await sync.recover()
+      db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
+      for (const d of library.directories().filter((d) => d.enabled)) enqueue('scan', { id: d.id }, true)
+      for (const d of storage.dirs().filter((d) => d.enabled)) schedule('sync', { action: 'scan', id: d.id })
+
       await Promise.all([
         server.start(),
         ...library
@@ -494,9 +595,10 @@ export function createMedia(
         accounts.stop(),
         cli.stop(),
         sessions.stop(),
+        aiSettings.stop(),
         server.stop(),
         library.stop(),
-        rc.stop(),
+        sync.stopMonitoring().finally(() => rc.stop()),
       ]),
   }
 }
