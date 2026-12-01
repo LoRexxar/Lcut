@@ -2,7 +2,36 @@
 
 **Lcut** 是一款面向 Windows 桌面端、零外部环境依赖、一键安装与自动更新的直播录像全生命周期管理工具。它坚持**「组合可控的成熟开源能力，聚焦自身核心工作流」**原则，围绕**「多目录/极空间自由同步 → 自动字幕沉淀与长期检索 → 内置 `pi` Agent 智能搜片与高光规划 → 极速纯净片段提取 → 国内多平台发布管理」**构建高效闭环。
 
-> 当前阶段为 **Phase 2B 内置 pi 助手与后台自动化**。可跨录像查台词、生成高光、确认提取或拉回草案，并保存各平台文案。
+## V1.0 发布工作台
+
+在「多平台发布 → 创建发布」选择提取片段、回挂成片或导入独立视频。可以指定时间截取封面，填写公共文案、套用已保存的 pi 草案，或用关联字幕生成分平台文案。勾选目标平台和账号后，保存草稿或确认入队。未绑定账号的目标会保存为草稿。任务中心显示进度并支持取消，作品台账保留远端编号、作品链接与原录像关联。
+
+在「账号管理」选择平台并添加账号。B站使用 biliup 扫码，凭据经 Windows DPAPI 加密保存，支持分区、版权、定时、封面、上传线路和分片并发。抖音、小红书、微信视频号、快手各自打开官方创作者窗口，每个账号有独立的持久化浏览器会话。删除账号会清理该会话的站点数据与缓存，历史作品保留。
+
+网页投稿会将所选视频和封面填入平台表单。遇到登录过期、验证码或页面变化时，台账转为「待人工处理」。可从台账打开验证窗口，亲自完成验证或投稿。读到明确的作品回执后，台账自动更新。窗口关闭或平台没有返回可识别编号时，先在创作者后台核对作品；已经收稿的可以登记编号与链接，确认尚未收稿的可以编辑或重新提交。
+
+### 外部 CLI 上传插件
+
+每个平台都可在账号管理选择一个受信任的 Windows 可执行文件。已选择的插件负责该平台的投稿，登录和体检仍通过内置适配器；插件需自行管理授权。点击「恢复内置适配器」清除配置。插件变更后，已排队的任务需重新核对。
+
+Lcut 直接启动可执行文件，向标准输入写入一行 UTF-8 JSON 并关闭输入流。载荷包含平台、Lcut 本地账号编号、成片和封面路径、文案、标签及平台参数。封面可为 null，B站参数放在 extra，其他平台的 extra 为空对象。
+
+```json
+{"platform":"douyin","accountId":1,"file":"D:/成片/回顾.mp4","cover":null,"title":"赛事回顾","description":"本场精彩片段","tags":["赛事"],"extra":{}}
+```
+
+标准输出每行一个 JSON 事件并以换行结束。可以上报多次进度，以一条已发布或需人工处理事件结束。作品链接须是对应平台的 HTTPS 地址。取消任务会终止插件进程树。没有有效回执时需要人工核对。
+
+```jsonl
+{"type":"progress","percent":42}
+{"type":"published","remoteId":"12345","url":"https://www.douyin.com/video/12345"}
+```
+
+需要用户处理时使用以下终止事件。
+
+```json
+{"type":"needs_user_action","message":"请在创作者后台核对账号登录状态"}
+```
 
 ## AI 助手与自动化
 
@@ -56,22 +85,19 @@ pnpm dev
 ```powershell
 pnpm typecheck
 pnpm test
+pnpm build
+pnpm sidecars --check
 pnpm pack:win
 pnpm dist:win
 ```
 
-核心测试使用 Electron 自带的 Node 运行时。更换 Electron 版本后执行 `pnpm rebuild`。打包默认输出到 `release`。NSIS 生成安装包、差分块映射与更新元数据，以上命令仅生成本地产物。自动更新读取本仓库的 GitHub Releases。手动发布时按 `latest.yml` 内的文件名上传安装包，上传同名追加 `.blockmap` 的块映射，并附上 `latest.yml`。
+核心测试使用 Electron 自带的 Node 运行时。更换 Electron 版本后执行 `pnpm run rebuild`。打包默认输出到 `release`。NSIS 生成安装包、差分块映射与更新元数据，以上命令仅生成本地产物。自动更新读取本仓库的 GitHub Releases。手动发布时按 `latest.yml` 内的文件名上传安装包，上传同名追加 `.blockmap` 的块映射，并附上 `latest.yml`。
 
 设置页可以指定其他盘符。重启后会打开所选目录下的 `lcut.db`，选择空目录会初始化新库，切回原目录可以继续使用原有数据。凭证密文存于同一数据库，解密依赖当前 Windows 用户的系统加密环境。默认向量维度为 512，全文索引使用中文分词并跟随字幕编辑和删除操作同步更新。
 
-## 核心特性规划
+## 桌面端与后台任务
 
-1. **Windows 快捷安装、使用与更新**：NSIS 一键安装 + `electron-updater` 差分自动更新；无需手动配置 Python / Node / Docker / FFmpeg / CUDA；所有原生引擎均以单文件 Sidecar 或内嵌 SDK 受控打包。
-2. **多目录与极空间 NAS 自由配置同步**：自由添加任意数量的本地目录与极空间目录（SMB / WebDAV），自定义目录映射与同步方向，基于内置 `rclone` 提供稳定断点续传、校验与冷热分层。
-3. **长期字幕数据中心与混合检索**：自动离线提取字幕（支持切换云端 API）并持久化至本地 SQLite（FTS5 中文全文 + `sqlite-vec` 语义向量）；原片归档至极空间后，多年历史字幕依然秒级可搜。
-4. **内置 `pi` AI Agent 联动**：直接嵌入成熟开源 Agent 运行时 `pi`（自带多模型网关、流式执行、会话管理与上下文压缩），Lcut 只需提供业务工具集与安全确认卡片，大幅降低开发维护负担。
-5. **轻量看片与纯净片段提取**：字幕联动播放定位，专注**无损快剪提取片段**（可选精确单段提取与附带片段字幕），不做冗余特效后期，一键交由剪映/PR 等专业软件精剪并支持成片回挂发布。
-6. **国内多平台上传与作品管理**：覆盖 B站、抖音、小红书、微信视频号、快手；B站可控接入 `biliup` 单文件引擎，其余平台复用 Electron 原生多账号隔离会话（支持验证码人工接管）。
+系统状态页可查看 SQLite、受控引擎和本机硬件编码器。工作台支持单实例、托盘常驻与数据目录切换。任务中心持久化扫描、转写、索引、提取、同步、摘要和投稿任务，重启后恢复可重试任务，投稿结果不明时保留人工核对状态。
 
 ## 规划文档导航
 
@@ -87,7 +113,7 @@ pnpm dist:win
 - **桌面端与自动更新**：Electron + TypeScript + React 19 + Vite + `electron-builder` (NSIS) + `electron-updater`
 - **内置 AI Agent 运行时**：**`pi`**（`@earendil-works/pi-agent-core` / `@earendil-works/pi-coding-agent` + `@earendil-works/pi-ai`）
 - **NAS 多目录同步引擎**：内置 **`rclone.exe`**（本地 `rcd` JSON API 受控调度 SMB / WebDAV）
-- **离线/云端 ASR 引擎**：内置 **`sherpa-onnx`**（`Silero VAD` + `SenseVoice-Small` / `Paraformer-zh`，DirectML/CPU）+ 可选 `whisper.cpp` + 云端 ASR 适配
+- **离线/云端 ASR 引擎**：内置 **`sherpa-onnx`**（SenseVoice-Small INT8）和可选 OpenAI 兼容云端转写接口
 - **音视频探测与纯净提取**：内置静态 **`ffmpeg.exe` / `ffprobe.exe`**（无损 `-c copy` 为主，可选硬件编码精确单段提取）
 - **本地数据库与检索**：SQLite (`better-sqlite3`, WAL) + FTS5（中文分词） + `sqlite-vec`（语义向量）
-- **多平台上传**：B站可控接入单文件 **`biliup.exe`**；抖音/小红书/视频号/快手采用 Electron `session.fromPartition` 隔离浏览器会话自动化（预留外部 CLI 上传插件扩展口）
+- **多平台上传**：B站可控接入单文件 **`biliup.exe`**；抖音/小红书/视频号/快手采用 Electron `session.fromPartition` 隔离浏览器会话自动化，也支持按平台配置外部 CLI 上传插件

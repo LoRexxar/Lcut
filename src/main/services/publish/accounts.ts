@@ -1,6 +1,7 @@
+import { randomInt } from 'node:crypto'
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
-import type { Account, LoginState } from '../../../shared/ipc/publish'
+import type { Account, LoginState, Platform } from '../../../shared/ipc/publish'
 import type { Profile, PlatformUploader } from './uploader'
 import type { BiliOptions } from '../../../shared/ipc/publish'
 import { credentialKey, NeedsAction } from './adapters/bilibili'
@@ -12,7 +13,7 @@ export class Accounts {
   constructor(
     private db: Store['sqlite'],
     private vault: Pick<Vault, 'set' | 'remove'>,
-    private uploader: PlatformUploader<BiliOptions>,
+    private adapter: (platform: Platform) => PlatformUploader<BiliOptions>,
   ) {}
   list() {
     return this.db
@@ -26,15 +27,26 @@ export class Accounts {
     if (!a) throw new Error('发布账号不存在')
     return a
   }
-  add() {
+  add(platform: Platform = 'bilibili') {
+    const adapter = this.adapter(platform)
+    let allocated: number | null = null
+    if (adapter.reserve) {
+      do {
+        allocated = randomInt(1, 2 ** 47)
+      } while (
+        this.db.prepare('SELECT 1 FROM publish_accounts WHERE id=?').get(allocated) ||
+        !adapter.reserve(allocated)
+      )
+    }
     const id = Number(
       this.db
         .prepare(
-          "INSERT INTO publish_accounts(platform,nickname,auth_status) VALUES('bilibili','待扫码账号','new')",
+          "INSERT INTO publish_accounts(id,platform,nickname,auth_status) VALUES(?,?,'待登录账号','new')",
         )
-        .run().lastInsertRowid,
+        .run(allocated, platform).lastInsertRowid,
     )
-    this.db.prepare('UPDATE publish_accounts SET auth_store_ref=? WHERE id=?').run(credentialKey(id), id)
+    if (platform === 'bilibili')
+      this.db.prepare('UPDATE publish_accounts SET auth_store_ref=? WHERE id=?').run(credentialKey(id), id)
     return id
   }
   identify(id: number, uid: string) {
@@ -42,10 +54,10 @@ export class Accounts {
     if (a.uid && a.uid !== uid) throw new NeedsAction('扫码身份与原账号不符，请使用原账号或新建账号')
     if (
       this.db
-        .prepare("SELECT id FROM publish_accounts WHERE platform='bilibili' AND remote_uid=? AND id<>?")
-        .get(uid, id)
+        .prepare('SELECT id FROM publish_accounts WHERE platform=? AND remote_uid=? AND id<>?')
+        .get(a.platform, uid, id)
     )
-      throw new NeedsAction('此 B站身份已绑定其他账号')
+      throw new NeedsAction('此平台身份已绑定其他账号')
   }
   storeCredential(id: number, uid: string, raw: string) {
     this.db.transaction(() => {
@@ -55,7 +67,6 @@ export class Accounts {
     })()
   }
   private available(id: number) {
-    if (this.get(id).platform !== 'bilibili') throw new Error('此平台尚未开放登录')
     if (
       this.active.has(id) ||
       this.db
@@ -94,7 +105,9 @@ export class Accounts {
   login(id: number) {
     const p = this.track(id, async (s) => {
       try {
-        const user = await this.uploader.login(id, s, (qr) => this.logins.set(id, { state: 'waiting', qr }))
+        const user = await this.adapter(this.get(id).platform).login(id, s, (qr) =>
+          this.logins.set(id, { state: 'waiting', qr }),
+        )
         this.save(id, user)
         this.logins.set(id, { state: 'ready' })
       } catch (e) {
@@ -115,7 +128,7 @@ export class Accounts {
   check(id: number) {
     return this.track(id, async (s) => {
       try {
-        this.save(id, await this.uploader.checkAuth(id, s))
+        this.save(id, await this.adapter(this.get(id).platform).checkAuth(id, s))
       } catch (e) {
         this.db
           .prepare('UPDATE publish_accounts SET auth_status=?,last_checked_at=? WHERE id=?')
@@ -125,15 +138,18 @@ export class Accounts {
     })
   }
   remove(id: number) {
-    this.available(id)
-    this.db.transaction(() => {
-      this.vault.remove(credentialKey(id))
-      this.db
-        .prepare('UPDATE publish_tasks SET account_name=coalesce(account_name,?) WHERE account_id=?')
-        .run(this.get(id).nickname, id)
-      this.db.prepare('DELETE FROM publish_accounts WHERE id=?').run(id)
-    })()
-    this.logins.delete(id)
+    return this.track(id, async () => {
+      const adapter = this.adapter(this.get(id).platform)
+      await adapter.clear?.(id)
+      this.db.transaction(() => {
+        this.vault.remove(credentialKey(id))
+        this.db
+          .prepare('UPDATE publish_tasks SET account_name=coalesce(account_name,?) WHERE account_id=?')
+          .run(this.get(id).nickname, id)
+        this.db.prepare('DELETE FROM publish_accounts WHERE id=?').run(id)
+      })()
+      this.logins.delete(id)
+    })
   }
   async stop() {
     for (const c of this.active.values()) c.abort()

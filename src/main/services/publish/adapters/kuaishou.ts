@@ -1,0 +1,20 @@
+import type { CreatorSite } from './web-runner'
+export const kuaishou: CreatorSite = {
+  home: 'https://cp.kuaishou.com/profile',
+  upload: 'https://cp.kuaishou.com/article/publish/video',
+  loginOrigins: ['https://passport.kuaishou.com'],
+  nickname: '.user-name,[class*="userName"],[class*="nickname"]',
+  video: 'input[type=file][accept*="video"],.upload-video input[type=file]',
+  title: 'input[placeholder*="标题"]',
+  combined: true,
+  description: 'div[contenteditable=true],textarea[placeholder*="描述"]',
+  risk: '.captcha-box,#captcha-box',
+  login: '[class*="login-panel"],[class*="login-qrcode"]',
+  button: '发布',
+  cookie: ['kuaishou.web.cp.api_st', 'kuaishou.server.web_st'],
+  receipt: '^https://(?:www\\.)?kuaishou\\.com/short-video/([A-Za-z0-9_-]+)',
+  response: '/rest/(?:cp|infra)/[^?]*(?:publishVideo|photo/publish|video/publish)/?$',
+  idPaths: ['data.photoId', 'photoId', 'data.photo_id'],
+  link: 'https://www.kuaishou.com/short-video/',
+  platform: 'kuaishou',
+}

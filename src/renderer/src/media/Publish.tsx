@@ -72,8 +72,14 @@ function Fields({ value, change }: { value: FormText; change: (x: FormText) => v
 function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () => Promise<void> }) {
   const [platform, setPlatform] = useState<Platform>('bilibili'),
     [login, setLogin] = useState(0),
+    [alias, setAlias] = useState(''),
+    [plugins, setPlugins] = useState<Partial<Record<Platform, string>>>({}),
     [state, setState] = useState<LoginState>({ state: 'idle' }),
     { act, notice, busy, setNotice } = useActions()
+  const reloadPlugins = async () => setPlugins(await media('pubPlugins', undefined))
+  useEffect(() => {
+    void reloadPlugins().catch((e) => setNotice(String(e)))
+  }, [])
   useEffect(() => {
     if (!login) return
     let active = true,
@@ -104,6 +110,7 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
     }
   }, [login])
   const start = async (id: number) => {
+    setAlias('')
     await media('pubLogin', id)
     setState({ state: 'waiting' })
     setLogin(id)
@@ -116,6 +123,7 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
           平台{' '}
           <select
             aria-label="账号平台"
+            disabled={!!login}
             value={platform}
             onChange={(e) => setPlatform(e.target.value as Platform)}
           >
@@ -127,106 +135,157 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
           </select>
         </label>
       </div>
-      {platform !== 'bilibili' ? (
-        <p>{platforms[platform]}将在 Phase 3B 开放登录与上传，当前可保存文案草稿。</p>
-      ) : (
-        <>
+      <>
+        <button
+          disabled={busy || !!login}
+          onClick={() =>
+            void act(async () => {
+              const id = await media('pubAccountAdd', platform)
+              await refresh()
+              await start(id)
+            })
+          }
+        >
+          添加{platforms[platform]}账号
+        </button>
+        {accounts
+          .filter((a) => a.platform === platform)
+          .map((a) => (
+            <div className="media-row" key={a.id}>
+              <div>
+                <b>{a.nickname}</b>
+                <small>
+                  账号 #{a.id} · {auth[a.auth ?? 'new'] ?? a.auth}
+                  {a.uid && ' · UID ' + a.uid}
+                  {a.checked && ' · ' + new Date(a.checked).toLocaleString()}
+                </small>
+              </div>
+              <div className="buttons">
+                <button disabled={busy || !!login} onClick={() => void act(() => start(a.id))}>
+                  {platform === 'bilibili' ? '扫码登录' : '打开登录窗口'}
+                </button>
+                <button
+                  disabled={busy || !!login}
+                  onClick={() =>
+                    void act(async () => {
+                      try {
+                        await media('pubCheck', a.id)
+                        setNotice('登录态有效')
+                      } finally {
+                        await refresh()
+                      }
+                    })
+                  }
+                >
+                  检查登录态
+                </button>
+                <button
+                  disabled={busy || !!login}
+                  onClick={() =>
+                    void act(async () => {
+                      if (confirm('移除此账号及其登录凭据？')) {
+                        await media('pubAccountRemove', a.id)
+                        await refresh()
+                      }
+                    })
+                  }
+                >
+                  移除账号
+                </button>
+              </div>
+            </div>
+          ))}
+        {login > 0 && (
+          <div className="media-row">
+            <div>
+              <b>{platform === 'bilibili' ? '使用哔哩哔哩客户端扫码' : '请在独立创作者窗口完成登录'}</b>
+              {state.qr ? (
+                <img
+                  width="220"
+                  height="220"
+                  style={{ display: 'block', imageRendering: 'pixelated' }}
+                  src={state.qr}
+                  alt="B站登录二维码"
+                />
+              ) : platform === 'bilibili' ? (
+                <p>正在加载二维码…</p>
+              ) : (
+                <div className="buttons">
+                  <label>
+                    账号昵称 <input value={alias} onChange={(e) => setAlias(e.target.value)} />
+                  </label>
+                  <button
+                    disabled={!alias.trim()}
+                    onClick={() =>
+                      void act(async () => {
+                        await media('pubLoginConfirm', { id: login, alias })
+                        setNotice('正在校验登录态')
+                      })
+                    }
+                  >
+                    我已登录，校验账号
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              onClick={() =>
+                void act(async () => {
+                  await media('pubLoginCancel', login)
+                })
+              }
+            >
+              取消登录
+            </button>
+          </div>
+        )}
+      </>
+      <details className="media-box">
+        <summary>外部 CLI 上传插件</summary>
+        <p>
+          {platforms[platform]} · {plugins[platform] ?? '使用内置适配器'}
+        </p>
+        <div className="buttons">
           <button
-            disabled={busy || !!login}
             onClick={() =>
               void act(async () => {
-                const id = await media('pubAccountAdd', undefined)
-                await refresh()
-                await start(id)
+                await media('pubPlugin', { platform, clear: false })
+                await reloadPlugins()
               })
             }
           >
-            添加 B站账号
+            选择可执行文件
           </button>
-          {accounts
-            .filter((a) => a.platform === platform)
-            .map((a) => (
-              <div className="media-row" key={a.id}>
-                <div>
-                  <b>{a.nickname}</b>
-                  <small>
-                    账号 #{a.id} · {auth[a.auth ?? 'new'] ?? a.auth}
-                    {a.uid && ' · UID ' + a.uid}
-                    {a.checked && ' · ' + new Date(a.checked).toLocaleString()}
-                  </small>
-                </div>
-                <div className="buttons">
-                  <button disabled={busy || !!login} onClick={() => void act(() => start(a.id))}>
-                    扫码登录
-                  </button>
-                  <button
-                    disabled={busy || !!login || !a.uid}
-                    onClick={() =>
-                      void act(async () => {
-                        try {
-                          await media('pubCheck', a.id)
-                          setNotice('登录态有效')
-                        } finally {
-                          await refresh()
-                        }
-                      })
-                    }
-                  >
-                    检查登录态
-                  </button>
-                  <button
-                    disabled={busy || !!login}
-                    onClick={() =>
-                      void act(async () => {
-                        if (confirm('移除此账号及其登录凭据？')) {
-                          await media('pubAccountRemove', a.id)
-                          await refresh()
-                        }
-                      })
-                    }
-                  >
-                    移除账号
-                  </button>
-                </div>
-              </div>
-            ))}
-          {login > 0 && (
-            <div className="media-row">
-              <div>
-                <b>使用哔哩哔哩客户端扫码</b>
-                {state.qr ? (
-                  <img
-                    width="220"
-                    height="220"
-                    style={{ display: 'block', imageRendering: 'pixelated' }}
-                    src={state.qr}
-                    alt="B站登录二维码"
-                  />
-                ) : (
-                  <p>正在加载二维码…</p>
-                )}
-              </div>
-              <button
-                onClick={() =>
-                  void act(async () => {
-                    await media('pubLoginCancel', login)
-                  })
-                }
-              >
-                取消扫码
-              </button>
-            </div>
+          {plugins[platform] && (
+            <button
+              onClick={() =>
+                void act(async () => {
+                  await media('pubPlugin', { platform, clear: true })
+                  await reloadPlugins()
+                })
+              }
+            >
+              恢复内置适配器
+            </button>
           )}
-        </>
-      )}
+        </div>
+      </details>
       {notice && <p role="status">{notice}</p>}
     </section>
   )
 }
 export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
   const [tab, setTab] = useState('创建发布'),
-    [data, setData] = useState<PublishResults['pubOverview']>({ assets: [], accounts: [], tasks: [] }),
+    [data, setData] = useState<PublishResults['pubOverview']>({
+      assets: [],
+      accounts: [],
+      tasks: [],
+      held: [],
+    }),
     [cards, setCards] = useState<Card[]>([])
+  const [record, setRecord] = useState(0),
+    [remoteId, setRemoteId] = useState(''),
+    [remoteUrl, setRemoteUrl] = useState('')
   const [asset, setAsset] = useState(0),
     [edit, setEdit] = useState(0),
     [common, setCommon] = useState<FormText>(formText(blank)),
@@ -241,6 +300,11 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
   useEffect(() => {
     void refresh().catch((e) => setNotice(String(e)))
   }, [signature])
+  useEffect(() => {
+    if (tab !== '作品台账' || !data.held.length) return
+    const timer = setInterval(() => void refresh().catch((e) => setNotice(String(e))), 2000)
+    return () => clearInterval(timer)
+  }, [tab, data.held.length])
   useEffect(() => {
     void media('aiDrafts', undefined)
       .then(setCards)
@@ -268,9 +332,12 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     setTargets(ds.map((d) => d.platform))
   }
   async function save(submit: boolean) {
-    if (submit && targets.includes('bilibili') && !confirm('将向选定的 B站账号投稿，确认入队？')) return
+    if (submit && !confirm('将向勾选的账号投稿，确认入队？')) return
     const batch = targets.flatMap((platform) =>
-      (platform === 'bilibili' && accounts.length ? accounts : [null]).map((account) => ({
+      (data.accounts.some((a) => a.platform === platform && accounts.includes(a.id))
+        ? accounts.filter((id) => data.accounts.some((a) => a.id === id && a.platform === platform))
+        : [null]
+      ).map((account) => ({
         account,
         platform,
         copy: toCopy(specific[platform] ?? common),
@@ -336,6 +403,47 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                 </div>
                 <div className="buttons">
                   {t.status === 'needs_user_action' && (
+                    <>
+                      {data.held.includes(t.id) && (
+                        <button onClick={() => void act(() => media('pubVerify', t.id))}>打开验证窗口</button>
+                      )}
+                      <button
+                        onClick={() => {
+                          setRecord(t.id)
+                          setRemoteId('')
+                          setRemoteUrl('')
+                        }}
+                      >
+                        登记已核对作品
+                      </button>
+                      {record === t.id && (
+                        <div className="media-form">
+                          <label>
+                            作品编号
+                            <input value={remoteId} onChange={(e) => setRemoteId(e.target.value)} />
+                          </label>
+                          <label>
+                            作品链接
+                            <input value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
+                          </label>
+                          <button
+                            disabled={!remoteId || !remoteUrl}
+                            onClick={() =>
+                              void act(async () => {
+                                await media('pubRecord', { id: t.id, remoteId, url: remoteUrl })
+                                setRecord(0)
+                                await refresh()
+                              })
+                            }
+                          >
+                            确认已发布
+                          </button>
+                          <button onClick={() => setRecord(0)}>取消登记</button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {t.status === 'needs_user_action' && (
                     <button
                       onClick={() => {
                         if (confirm('已核对创作中心，此作品尚未收稿，继续编辑？')) load(t)
@@ -345,33 +453,28 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                     </button>
                   )}
                   {['draft', 'failed'].includes(t.status) && <button onClick={() => load(t)}>编辑</button>}
-                  {t.platform === 'bilibili' &&
-                    ['draft', 'failed', 'needs_user_action'].includes(t.status) && (
-                      <button
-                        disabled={busy}
-                        onClick={() =>
-                          void act(async () => {
-                            const reviewed = t.status === 'needs_user_action'
-                            if (
-                              !confirm(
-                                reviewed
-                                  ? '请先核对创作中心，确认没有已收稿作品并重新投稿？'
-                                  : '确认向此账号投稿？',
-                              )
+                  {['draft', 'failed', 'needs_user_action'].includes(t.status) && (
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act(async () => {
+                          const reviewed = t.status === 'needs_user_action'
+                          if (
+                            !confirm(
+                              reviewed
+                                ? '请先核对创作中心，确认没有已收稿作品并重新投稿？'
+                                : '确认向此账号投稿？',
                             )
-                              return
-                            await media('pubSubmit', { id: t.id, reviewed })
-                            await refresh()
-                          })
-                        }
-                      >
-                        {t.status === 'draft'
-                          ? '提交发布'
-                          : t.status === 'failed'
-                            ? '重试投稿'
-                            : '核对后重投'}
-                      </button>
-                    )}
+                          )
+                            return
+                          await media('pubSubmit', { id: t.id, reviewed })
+                          await refresh()
+                        })
+                      }
+                    >
+                      {t.status === 'draft' ? '提交发布' : t.status === 'failed' ? '重试投稿' : '核对后重投'}
+                    </button>
+                  )}
                   {['queued', 'uploading'].includes(t.status) && t.jobId && (
                     <button
                       onClick={() =>
@@ -530,29 +633,32 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                     </fieldset>
                   ),
               )}
+              <fieldset className="wide">
+                <legend>投稿账号</legend>
+                <div className="buttons">
+                  {data.accounts
+                    .filter((a) => targets.includes(a.platform))
+                    .map((ac) => (
+                      <label key={ac.id}>
+                        <input
+                          type="checkbox"
+                          checked={accounts.includes(ac.id)}
+                          onChange={(e) =>
+                            setAccounts(
+                              e.target.checked ? [...accounts, ac.id] : accounts.filter((v) => v !== ac.id),
+                            )
+                          }
+                        />
+                        {platforms[ac.platform]} · {ac.nickname} · {auth[ac.auth ?? 'new']}
+                      </label>
+                    ))}
+                  <button onClick={() => setTab('账号管理')}>管理投稿账号</button>
+                </div>
+              </fieldset>
               {targets.includes('bilibili') && (
                 <fieldset className="wide">
                   <legend>B站投稿参数</legend>
-                  <div className="buttons wide">
-                    {data.accounts.length ? (
-                      data.accounts.map((ac) => (
-                        <label key={ac.id}>
-                          <input
-                            type="checkbox"
-                            checked={accounts.includes(ac.id)}
-                            onChange={(e) =>
-                              setAccounts(
-                                e.target.checked ? [...accounts, ac.id] : accounts.filter((i) => i !== ac.id),
-                              )
-                            }
-                          />
-                          {ac.nickname} · {auth[ac.auth ?? 'new']}
-                        </label>
-                      ))
-                    ) : (
-                      <button onClick={() => setTab('账号管理')}>添加投稿账号</button>
-                    )}
-                  </div>
+
                   <label>
                     分区 tid
                     <input
@@ -634,12 +740,17 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                 </button>
                 <button
                   className="primary"
-                  disabled={busy || !targets.includes('bilibili') || !accounts.length}
+                  disabled={
+                    busy ||
+                    !data.accounts.some((a) => targets.includes(a.platform) && accounts.includes(a.id))
+                  }
                   onClick={() => void act(() => save(true))}
                 >
                   立即入队发布
                 </button>
-                {targets.some((k) => k !== 'bilibili') && <small>其他平台将保存为草稿</small>}
+                {targets.some(
+                  (k) => !data.accounts.some((a) => a.platform === k && accounts.includes(a.id)),
+                ) && <small>未勾选账号的平台将保存为草稿</small>}
               </div>
             </section>
           )}

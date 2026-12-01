@@ -36,7 +36,12 @@ export const publishInputs = {
   pubSubmit: z.object({ id, reviewed: z.boolean().default(false) }),
   pubOpen: id,
   pubGenerate: z.object({ asset: id, platforms: z.array(platform).min(1).max(5) }),
-  pubAccountAdd: z.undefined(),
+  pubAccountAdd: platform.default('bilibili'),
+  pubLoginConfirm: z.object({ id, alias: z.string().trim().min(1).max(120) }),
+  pubPlugins: z.undefined(),
+  pubPlugin: z.object({ platform, clear: z.boolean() }),
+  pubVerify: id,
+  pubRecord: z.object({ id, remoteId: z.string().trim().min(1).max(300), url: z.string().url().max(4096) }),
   pubAccountRemove: id,
   pubLogin: id,
   pubLoginState: id,
@@ -81,13 +86,18 @@ export type Ledger = Copy & {
 }
 export type LoginState = { state: 'idle' | 'waiting' | 'ready' | 'failed'; qr?: string; message?: string }
 export interface PublishResults {
-  pubOverview: { assets: PubAsset[]; accounts: Account[]; tasks: Ledger[] }
+  pubOverview: { assets: PubAsset[]; accounts: Account[]; tasks: Ledger[]; held: number[] }
   pubImport: number | null
   pubCover: string | null
   pubCreate: number[]
   pubSubmit: number
   pubOpen: void
   pubGenerate: (Copy & { platform: Platform })[]
+  pubPlugins: Partial<Record<Platform, string>>
+  pubPlugin: void
+  pubVerify: void
+  pubRecord: void
+  pubLoginConfirm: void
   pubAccountAdd: number
   pubAccountRemove: void
   pubLogin: void

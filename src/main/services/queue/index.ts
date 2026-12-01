@@ -176,6 +176,15 @@ export class JobQueue {
     this.update(job.id, { status: 'succeeded', progress: 100, lastError: null })
   }
 
+  completeReviewed(id: number) {
+    const result = this.db
+      .update(jobs)
+      .set({ status: 'succeeded', progress: 100, lastError: null, updatedAt: Date.now() })
+      .where(and(eq(jobs.id, id), eq(jobs.type, 'publish'), eq(jobs.status, 'failed')))
+      .run()
+    if (result.changes) queueMicrotask(this.changed)
+  }
+
   async stop() {
     this.stopSignal.abort()
     await Promise.all(this.active.values())

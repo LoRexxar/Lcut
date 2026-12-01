@@ -2,12 +2,13 @@ import { access } from 'node:fs/promises'
 import type { Store } from '../../db'
 import type { Job } from '../../../shared/ipc'
 import type { Params } from '../../../shared/ipc/media'
-import type { BiliOptions, Ledger } from '../../../shared/ipc/publish'
+import type { BiliOptions, Ledger, Platform } from '../../../shared/ipc/publish'
 import type { PublishAssets } from './assets'
 import type { Accounts } from './accounts'
 import type { JobQueue } from '../queue'
 import { NeedsAction, uploadArgs } from './adapters/bilibili'
 
+import { PluginSettings, uploadPlugin, workUrl } from './adapters/cli-plugin'
 import type { PlatformUploader } from './uploader'
 export const defaultBili: BiliOptions = {
   tid: 171,
@@ -23,8 +24,10 @@ export class Publishing {
     private db: Store['sqlite'],
     readonly assets: PublishAssets,
     readonly accounts: Accounts,
-    private adapter: PlatformUploader<BiliOptions>,
+    private adapter: (platform: Platform) => PlatformUploader<BiliOptions>,
     private queue: () => JobQueue,
+    private closeHeld: (id: number) => void = () => {},
+    readonly plugins = new PluginSettings(db),
   ) {}
   list(id?: number) {
     const rows = this.db
@@ -79,6 +82,7 @@ export class Publishing {
             )
           )
             throw new Error('仅可编辑一条草稿或已失败投稿')
+          this.closeHeld(x.edit)
           this.db
             .prepare(
               "UPDATE publish_tasks SET asset_id=?,account_id=?,account_name=?,platform=?,title=?,description=?,tags_json=?,cover_path=?,platform_extra_json=?,status='draft',error_message=NULL,job_id=NULL WHERE id=?",
@@ -93,7 +97,7 @@ export class Publishing {
               )
               .run(...fields).lastInsertRowid,
           )
-        if (x.submit && t.platform === 'bilibili') this.submit(id)
+        if (x.submit && t.account !== null) this.submit(id)
         return id
       }),
     )()
@@ -101,13 +105,19 @@ export class Publishing {
   submit(id: number, reviewed = false) {
     return this.db.transaction(() => {
       const t = this.task(id)
-      if (t.platform !== 'bilibili') throw new Error('此平台目前仅支持草稿')
+      const plugin = this.plugins.get(t.platform)
       if (t.status === 'needs_user_action' && !reviewed) throw new NeedsAction(uncertain)
       if (!['draft', 'failed', 'needs_user_action'].includes(t.status)) throw new Error('此任务不可重复提交')
-      if (!t.account || this.accounts.isBusy(t.account) || this.accounts.get(t.account).auth !== 'valid')
+      if (
+        !t.account ||
+        this.accounts.isBusy(t.account) ||
+        (!plugin && this.accounts.get(t.account).auth !== 'valid')
+      )
         throw new Error('请先完成目标账号登录与体检')
-      uploadArgs({ ...t, options: t.bili, file: this.assets.get(t.asset).path, cover: null })
-      const job = this.queue().enqueue('publish', { id }, 2)
+      if (t.platform === 'bilibili' && !plugin)
+        uploadArgs({ ...t, options: t.bili, file: this.assets.get(t.asset).path, cover: null })
+      this.closeHeld(id)
+      const job = this.queue().enqueue('publish', { id, plugin: plugin ?? null }, 2)
       this.db
         .prepare("UPDATE publish_tasks SET status='queued',job_id=?,error_message=NULL WHERE id=?")
         .run(job, id)
@@ -133,6 +143,22 @@ export class Publishing {
       )
       .run(job)
   }
+  record(id: number, remote: string, url: string) {
+    const t = this.task(id)
+    if (t.status !== 'needs_user_action') throw new Error('仅可登记待核对作品')
+    this.accept(id, t.jobId!, remote, workUrl(t.platform, url))
+    this.closeHeld(id)
+  }
+  private accept(id: number, job: number, remote: string, url: string) {
+    this.db.transaction(() => {
+      const result = this.db
+        .prepare(
+          "UPDATE publish_tasks SET status='published',remote_video_id=?,remote_url=?,published_at=?,error_message=NULL WHERE id=? AND job_id=? AND status IN ('uploading','needs_user_action')",
+        )
+        .run(remote, url, Date.now(), id, job)
+      if (result.changes) this.queue().completeReviewed(job)
+    })()
+  }
   recover() {
     this.db.transaction(() => {
       this.db
@@ -153,14 +179,16 @@ export class Publishing {
     })()
   }
   async run(job: Job, progress: (n: number) => void, signal: AbortSignal) {
-    const { id } = JSON.parse(job.payloadJson),
+    const { id, plugin = null } = JSON.parse(job.payloadJson),
       t = this.task(id)
     if (t.status === 'published') return
     if (t.jobId !== job.id || t.status !== 'queued') throw new NeedsAction('请在作品台账检查当前任务')
     let sending = false,
       accepted = false
     try {
-      if (!t.account || this.accounts.get(t.account).auth !== 'valid')
+      if ((this.plugins.get(t.platform) ?? null) !== plugin)
+        throw new NeedsAction('上传插件配置已变更，请核对后重新提交')
+      if (!t.account || (!plugin && this.accounts.get(t.account).auth !== 'valid'))
         throw new NeedsAction('目标账号需要重新登录')
       const a = this.assets.get(t.asset),
         cover = this.db.prepare('SELECT cover_path FROM publish_tasks WHERE id=?').pluck().get(id) as
@@ -171,20 +199,13 @@ export class Publishing {
       signal.throwIfAborted()
       this.set(id, 'uploading')
       sending = true
-      await this.adapter.upload(
-        t.account,
-        { ...t, options: t.bili, file: a.path, cover },
-        progress,
-        signal,
-        (remote, url) => {
-          accepted = true
-          this.db
-            .prepare(
-              "UPDATE publish_tasks SET status='published',remote_video_id=?,remote_url=?,published_at=?,error_message=NULL WHERE id=?",
-            )
-            .run(remote, url, Date.now(), id)
-        },
-      )
+      const input = { ...t, options: t.bili, file: a.path, cover }
+      const receipt = (remote: string, url: string) => {
+        accepted = true
+        this.accept(id, job.id, remote, url)
+      }
+      if (plugin) await uploadPlugin(plugin, t.platform, t.account, input, progress, signal, receipt)
+      else await this.adapter(t.platform).upload(t.account, input, progress, signal, receipt, id)
     } catch (e) {
       if (accepted) throw new NeedsAction('平台已收稿，本地清理出错，请检查临时目录')
       const msg = e instanceof Error ? e.message : String(e)

@@ -63,8 +63,14 @@ async function verify() {
       return Response.json({ code: 0, data: { isLogin: true, mid, uname: '测试账号' + mid } })
     },
   )
-  const accounts = new Accounts(db, vault, adapter),
-    svc = new Publishing(db, assets, accounts, adapter, () => queue)
+  const accounts = new Accounts(db, vault, () => adapter),
+    svc = new Publishing(
+      db,
+      assets,
+      accounts,
+      () => adapter,
+      () => queue,
+    )
   const progress = new Set(),
     queue = new JobQueue(
       store.orm,
@@ -166,7 +172,7 @@ async function verify() {
     await wait(() => queue.list().find((j) => j.id === svc.task(stop).jobId).status === 'cancelled')
     assert.equal(svc.task(stop).status, 'needs_user_action')
     assert.deepEqual(await fs.readdir(dir), [])
-    accounts.remove(ids[0])
+    await accounts.remove(ids[0])
     assert.equal(vault.get(credentialKey(ids[0])), undefined)
     assert.equal(svc.task(one).nickname, '测试账号103')
     assert.equal(svc.task(one).account, null)

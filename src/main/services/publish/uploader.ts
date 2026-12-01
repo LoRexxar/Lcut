@@ -2,6 +2,8 @@ import type { Copy } from '../../../shared/ipc/publish'
 export type Profile = { uid: string; nickname: string }
 export type UploadInput<Options> = Copy & { file: string; cover: string | null; options: Options }
 export interface PlatformUploader<Options> {
+  reserve?(id: number): boolean
+  clear?(account: number): Promise<void>
   login(account: number, signal: AbortSignal, qr: (image: string) => void): Promise<Profile>
   checkAuth(account: number, signal: AbortSignal): Promise<Profile>
   upload(
@@ -10,5 +12,6 @@ export interface PlatformUploader<Options> {
     progress: (n: number) => void,
     signal: AbortSignal,
     accepted: (id: string, url: string) => void,
+    taskId: number,
   ): Promise<void>
 }

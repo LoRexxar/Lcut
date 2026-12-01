@@ -24,6 +24,15 @@ import { spawn } from 'node:child_process'
 import { Accounts } from './publish/accounts'
 import { Bilibili } from './publish/adapters/bilibili'
 import { Biliup } from '../sidecars/biliup'
+import { WebRunner } from './publish/adapters/web-runner'
+import { douyin } from './publish/adapters/douyin'
+import { kuaishou } from './publish/adapters/kuaishou'
+import { channels } from './publish/adapters/channels'
+import { xiaohongshu } from './publish/adapters/xiaohongshu'
+import { workUrl } from './publish/adapters/cli-plugin'
+import type { Platform, BiliOptions } from '../../shared/ipc/publish'
+import type { PlatformUploader } from './publish/uploader'
+import { platforms } from '../../shared/platforms'
 import { Publishing } from './publish'
 import { PublishAssets } from './publish/assets'
 import { join, extname } from 'node:path'
@@ -108,9 +117,18 @@ export function createMedia(
   const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
   const vault = new Vault(store.orm)
   const adapter: Bilibili = new Bilibili(cli, vault, (id, uid, raw) => accounts.storeCredential(id, uid, raw))
-  const accounts = new Accounts(db, vault, adapter)
+  const expected = (id: number) => accounts.get(id).uid
+  const web = {
+    douyin: new WebRunner(douyin, expected),
+    xiaohongshu: new WebRunner(xiaohongshu, expected),
+    channels: new WebRunner(channels, expected),
+    kuaishou: new WebRunner(kuaishou, expected),
+  }
+  const builtin = (p: Platform): PlatformUploader<BiliOptions> => (p === 'bilibili' ? adapter : web[p])
+  const accounts: Accounts = new Accounts(db, vault, builtin)
+  const closeHeld = (id: number) => Object.values(web).forEach((r) => r.close(id))
   const assets = new PublishAssets(db, dataDir, tools, extractor, aiSettings)
-  const publisher = new Publishing(db, assets, accounts, adapter, queue)
+  const publisher = new Publishing(db, assets, accounts, builtin, queue, closeHeld)
   const server = new MediaServer(tools, async (id) => {
     const path = await source(id)
     return path ? { path, ...extractor.recording(id) } : null
@@ -195,7 +213,40 @@ export function createMedia(
     },
   }
   const methods: Methods = {
-    pubOverview: () => ({ assets: assets.list(), accounts: accounts.list(), tasks: publisher.list() }),
+    pubOverview: () => {
+      const tasks = publisher.list()
+      return {
+        assets: assets.list(),
+        accounts: accounts.list(),
+        tasks,
+        held: tasks.filter((t) => t.platform !== 'bilibili' && web[t.platform].has(t.id)).map((t) => t.id),
+      }
+    },
+    pubVerify: (id) => {
+      const p = publisher.task(id).platform
+      if (p === 'bilibili') throw new Error('此任务没有网页验证窗口')
+      web[p].open(id)
+    },
+    pubRecord: (x) => publisher.record(x.id, x.remoteId, x.url),
+    pubLoginConfirm: (x) => {
+      const p = accounts.get(x.id).platform
+      if (p === 'bilibili') throw new Error('请完成扫码')
+      return web[p].confirm(x.id, x.alias)
+    },
+    pubPlugins: () =>
+      Object.fromEntries((Object.keys(platforms) as Platform[]).map((p) => [p, publisher.plugins.get(p)])),
+    async pubPlugin({ platform, clear }) {
+      if (clear) {
+        publisher.plugins.set(platform, null)
+        return
+      }
+      const choice = await dialog.showOpenDialog(window(), {
+        title: '选择可信的上传插件',
+        properties: ['openFile'],
+        filters: [{ name: 'Windows 可执行文件', extensions: ['exe'] }],
+      })
+      if (!choice.canceled) publisher.plugins.set(platform, choice.filePaths[0])
+    },
     async pubImport() {
       const r = await dialog.showOpenDialog(window(), {
         title: '导入独立成片',
@@ -216,16 +267,11 @@ export function createMedia(
     pubSubmit: (x) => publisher.submit(x.id, x.reviewed),
     async pubOpen(id) {
       const t = publisher.task(id)
-      if (
-        t.status !== 'published' ||
-        !t.url ||
-        !/^https:\/\/www\.bilibili\.com\/video\/(?:BV[a-zA-Z0-9]{10}|av\d+)$/.test(t.url)
-      )
-        throw new Error('作品链接无效')
-      await shell.openExternal(t.url)
+      if (t.status !== 'published' || !t.url) throw new Error('作品链接无效')
+      await shell.openExternal(workUrl(t.platform, t.url))
     },
     pubGenerate: (x) => assets.generate(x.asset, x.platforms),
-    pubAccountAdd: () => accounts.add(),
+    pubAccountAdd: (p) => accounts.add(p),
     pubAccountRemove: (id) => accounts.remove(id),
     pubLogin: (id) => accounts.login(id),
     pubLoginState: (id) => accounts.status(id),
@@ -417,7 +463,10 @@ export function createMedia(
         | { type: string; status: string; payload_json: string }
         | undefined
       queue().cancel(id)
-      if (row?.type === 'publish') publisher.cancel(id)
+      if (row?.type === 'publish') {
+        closeHeld(JSON.parse(row.payload_json).id)
+        publisher.cancel(id)
+      }
       if (row?.type === 'asr' && row.status === 'pending')
         restoreStatus(JSON.parse(row.payload_json).id, 'pending')
     },
@@ -439,6 +488,14 @@ export function createMedia(
       ])
     },
     stop: () =>
-      Promise.all([accounts.stop(), cli.stop(), sessions.stop(), server.stop(), library.stop(), rc.stop()]),
+      Promise.all([
+        ...Object.values(web).map((r) => r.stop()),
+        accounts.stop(),
+        cli.stop(),
+        sessions.stop(),
+        server.stop(),
+        library.stop(),
+        rc.stop(),
+      ]),
   }
 }
