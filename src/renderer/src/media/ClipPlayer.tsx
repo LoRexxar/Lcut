@@ -12,11 +12,12 @@ type Props = {
   setTime: (ms: number) => void
   seek: (ms: number) => void
   clip: Interval
+  highlights: Interval[]
   ranges: Interval[]
   mark: (edge: 'startMs' | 'endMs') => void
 }
 
-export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, mark }: Props) {
+export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
@@ -80,11 +81,11 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, mar
     }
   }, [info, target])
   const jump = (n: number) => seek(Math.min(info.durationMs, Math.max(0, n)))
-  const marker = (r: Interval, i: number) => (
+  const marker = (r: Interval, i: number, kind: 'range' | 'highlight' | 'selection') => (
     <i
-      key={i}
-      className={i < 0 ? 'selection' : ''}
-      title={r.title}
+      key={kind + i}
+      className={kind}
+      title={(kind === 'highlight' ? '高光 · ' : '') + r.title}
       style={{
         left: (r.startMs / info.durationMs) * 100 + '%',
         width: (Math.max(0, r.endMs - r.startMs) / info.durationMs) * 100 + '%',
@@ -116,8 +117,9 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, mar
         <strong>{preciseTime(drag ?? now)}</strong>
         <small> / {time(info.durationMs)}</small>
         <div className="clip-track">
-          {ranges.map(marker)}
-          {marker(clip, -1)}
+          {highlights.map((h, i) => marker(h, i, 'highlight'))}
+          {ranges.map((r, i) => marker(r, i, 'range'))}
+          {marker(clip, -1, 'selection')}
         </div>
         <input
           type="range"

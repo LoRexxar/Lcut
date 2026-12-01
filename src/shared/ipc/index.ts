@@ -51,5 +51,6 @@ export interface Desktop {
   listJobs(): Promise<Job[]>
   enqueueHealth(): Promise<number>
   retryJob(id: number): Promise<void>
+  onAgent(fn: (event: import('./agent').AgentEvent) => void): () => void
   onJobs(fn: (jobs: Job[]) => void): () => void
 }

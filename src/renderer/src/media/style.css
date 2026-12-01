@@ -207,6 +207,12 @@
   height: 4px;
   background: #517c44;
 }
+.clip-track .highlight {
+  top: 4px;
+  height: 3px;
+  min-width: 2px;
+  background: #5c5799;
+}
 .clip-track .selection {
   top: 5px;
   height: 4px;

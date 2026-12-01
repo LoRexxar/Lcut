@@ -14,6 +14,14 @@ const desktop: Desktop = {
   listJobs: () => invoke('list-jobs', undefined),
   enqueueHealth: () => invoke('enqueue-health', undefined),
   retryJob: (id) => invoke('retry-job', id),
+  onAgent(fn) {
+    const listener = (_event: Electron.IpcRendererEvent, value: import('../shared/ipc/agent').AgentEvent) =>
+      fn(value)
+    ipcRenderer.on('agent-changed', listener)
+    return () => {
+      ipcRenderer.removeListener('agent-changed', listener)
+    }
+  },
   onJobs(fn) {
     const listener = (_event: Electron.IpcRendererEvent, jobs: Job[]) => fn(jobs)
     ipcRenderer.on('jobs-changed', listener)

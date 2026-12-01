@@ -1,0 +1,131 @@
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+
+export async function modelEndpoint() {
+  const calls: { model: string; tools: string[]; step: string }[] = []
+  const server = createServer(async (req, res) => {
+    const body: Buffer[] = []
+    for await (const part of req) body.push(part)
+    if (req.url?.endsWith('/audio/transcriptions')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ text: '星河逆转' }))
+      return
+    }
+    const { model, tools = [], messages } = JSON.parse(Buffer.concat(body).toString())
+    const last = messages.findLastIndex((m: { role: string }) => m.role === 'user')
+    const content = messages[last].content
+    const prompt =
+      typeof content === 'string' ? content : content.map((p: { text: string }) => p.text).join('')
+    const names = tools.map((t: { function: { name: string } }) => t.function.name)
+    const highlight = {
+      title: '逆转',
+      startMs: 100,
+      endMs: 900,
+      reason: '字幕记录了逆转',
+      score: 91,
+      tags: ['高光'],
+    }
+    let answer = '',
+      name = '',
+      args: unknown,
+      step = ''
+    if (!names.length) {
+      const data = JSON.parse(prompt)
+      step = data.cues ? 'map' : 'reduce'
+      const h = data.cues
+        ? { ...highlight, startMs: data.cues[0].startMs, endMs: data.cues[0].endMs }
+        : data.parts[0].highlights[0]
+      answer = JSON.stringify({ summary: step === 'map' ? '分段关键事件' : '全场逆转摘要', highlights: [h] })
+    } else if (prompt === '停止测试') {
+      step = 'abort'
+    } else {
+      const responses = messages.slice(last + 1).filter((m: { role: string }) => m.role === 'tool')
+      const turns: [string, unknown][] = prompt.includes('文案')
+        ? [
+            [
+              'propose_publish_drafts',
+              {
+                recordingId: 1,
+                drafts: [
+                  {
+                    platform: 'bilibili',
+                    title: '逆转时刻',
+                    description: '一起回看这次逆转。',
+                    tags: ['赛事'],
+                  },
+                ],
+              },
+            ],
+          ]
+        : prompt.includes('拉取')
+          ? [
+              ['get_library_status', { recordingId: 1 }],
+              ['propose_nas_pull', { recordingId: 1 }],
+            ]
+          : [
+              ['search_subtitles', { query: '逆转', mode: 'keyword' }],
+              ['read_transcript_window', { recordingId: 1, startMs: 0, endMs: 1500 }],
+              ['save_highlights', { recordingId: 1, highlights: [highlight] }],
+              [
+                'propose_extract_clips',
+                { recordingId: 1, ranges: [{ title: '逆转', startMs: 100, endMs: 900 }], subtitles: true },
+              ],
+            ]
+      if (responses.length < turns.length) {
+        ;[name, args] = turns[responses.length]
+        name = 'lcut_' + name
+        step = name
+      } else {
+        answer = '已整理草案，请确认。'
+        step = 'done'
+      }
+    }
+    calls.push({ model, tools: names, step })
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+    const chunk = (delta: unknown, finish_reason: string | null = null) =>
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            id: 'chat-test',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model,
+            choices: [{ index: 0, delta, finish_reason }],
+          }) +
+          '\n\n',
+      )
+    chunk({ role: 'assistant' })
+    if (step === 'abort') {
+      chunk({ content: '等待停止' })
+      return
+    }
+    if (name)
+      chunk({
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_' + name,
+            type: 'function',
+            function: { name, arguments: JSON.stringify(args) },
+          },
+        ],
+      })
+    else {
+      chunk({ content: answer.slice(0, 3) })
+      chunk({ content: answer.slice(3) })
+    }
+    chunk({}, name ? 'tool_calls' : 'stop')
+    res.end('data: [DONE]\n\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return {
+    url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1',
+    calls,
+    close() {
+      server.closeAllConnections()
+      server.close()
+    },
+  }
+}

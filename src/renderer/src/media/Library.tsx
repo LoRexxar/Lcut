@@ -158,6 +158,7 @@ function Cover({ r }: { r: Recording }) {
   }, [r.id, r.hasThumb])
   return src ? <img className="cover" alt="" src={src} /> : <span className="cover">{r.format}</span>
 }
+import { Highlights, useInsights } from './Insights'
 function Detail({
   record,
   close,
@@ -169,6 +170,7 @@ function Detail({
   refresh: () => void
   revision: string
 }) {
+  const insights = useInsights(record.id, revision)
   const [draft, set] = useState({ ...record, tags: record.tags.join('，') }),
     [cues, show] = useState<Cue[]>([]),
     [cuePage, setCuePage] = useState(0),
@@ -332,6 +334,7 @@ function Detail({
           </div>
         ))}
       </div>
+      <Highlights id={record.id} state={insights} />
       <ReplicaPanel id={record.id} revision={revision} />
     </dialog>
   )
@@ -344,7 +347,7 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     [rev, bump] = useState(0)
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
-  const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull'])
+  const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
   useEffect(() => {
     let live = true
     Promise.all([

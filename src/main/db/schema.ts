@@ -2,6 +2,14 @@ import { sql } from 'drizzle-orm'
 import { sqliteTable, integer, text, real, blob, index, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 const id = () => integer('id').primaryKey()
+// 与入队操作在同一事务写入，避免重启或重复确认执行两次。
+export const agentDecisions = sqliteTable('agent_decisions', {
+  card: text('card').primaryKey(),
+  session: text('session').notNull(),
+  status: text('status').notNull(),
+  jobs: text('jobs').notNull(),
+  draft: text('draft'),
+})
 export const evictionJournal = sqliteTable('eviction_journal', {
   locationId: integer('location_id').primaryKey(),
   path: text('path').notNull(),

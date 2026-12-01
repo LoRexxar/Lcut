@@ -31,6 +31,7 @@ import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
+import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
 import { MediaSettingsPage } from './media/Settings'
 import './media/style.css'
@@ -68,6 +69,7 @@ const jobNames: Record<string, string> = {
   extract: '片段提取',
   sync: '极空间同步与归档',
   pull: '拉取极空间缓存',
+  ai_summary: 'AI 摘要与高光',
 }
 const engineLabels = {
   ffmpeg: '音视频处理',
@@ -464,8 +466,21 @@ function App() {
           )}
           {page === '设置' && <MediaSettingsPage jobs={jobs} />}
           {page === '设置' && <ClipPreferences />}
+          {page === 'AI 助手' && (
+            <AgentPage
+              jobStatus={(id) => {
+                const job = jobs.find((j) => j.id === id)
+                return job ? labels[job.status as keyof typeof labels] : ''
+              }}
+              tasks={() => setPage('任务中心')}
+              clip={viewClip}
+            />
+          )}
+          {page === '设置' && <AgentPreferences />}
           {page === '设置' && <NasSettings jobs={jobs} />}
-          {!['录像库', '字幕搜索', '片段提取', '设置', '任务中心', '系统状态概览'].includes(page) && (
+          {!['AI 助手', '录像库', '字幕搜索', '片段提取', '设置', '任务中心', '系统状态概览'].includes(
+            page,
+          ) && (
             <section className="panel empty">
               <CircleDashed />
               <h3>{page}将在后续阶段开放</h3>

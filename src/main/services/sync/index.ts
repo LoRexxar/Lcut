@@ -24,6 +24,7 @@ export type SyncTask = {
   location?: number
   recording?: number
   event?: Rule['trigger']
+  afterAsrJob?: number
 }
 const alive = new AbortController().signal
 const inspect = (p: string) =>
@@ -288,7 +289,7 @@ export class Sync {
     }
     return null
   }
-  trigger(event: Rule['trigger'], recording: number, source?: number) {
+  trigger(event: Rule['trigger'], recording: number, source?: number, asrJob?: number) {
     const locs = this.storage
       .locations(recording)
       .filter((l) => l.state === 'present' && (!source || l.directoryId === source))
@@ -301,7 +302,14 @@ export class Sync {
           .prepare('SELECT enabled,index_only idx FROM storage_directories WHERE id=?')
           .get(l.directoryId) as { enabled: number; idx: number }
         if (d.enabled && !d.idx)
-          this.enqueue('sync', { action: 'rule', id: r.id, location: l.id, recording, event })
+          this.enqueue('sync', {
+            action: 'rule',
+            id: r.id,
+            location: l.id,
+            recording,
+            event,
+            afterAsrJob: r.evictLocalAfterVerify ? asrJob : undefined,
+          })
       }
     }
   }
@@ -536,7 +544,12 @@ export class Sync {
               s,
             )
           }
-          if (rule.evictLocalAfterVerify && loc.kind === 'local') await this.evict(loc, s)
+          if (rule.evictLocalAfterVerify && loc.kind === 'local') {
+            const transcribed =
+              !task.afterAsrJob ||
+              this.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='succeeded'").get(task.afterAsrJob)
+            if (transcribed) await this.evict(loc, s)
+          }
           p(Math.floor(((i + 1) * 99) / planned.length))
         }
         return

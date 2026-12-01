@@ -3,6 +3,7 @@ import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
 import type { Asset, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
+import { Highlights, useInsights } from './Insights'
 import { ClipPlayer, preciseTime } from './ClipPlayer'
 
 export function ClipPreferences() {
@@ -135,6 +136,7 @@ export function Clips({
     { act, notice, setNotice, busy } = useActions()
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
+  const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
   const revision = changedJobs(jobs, ['extract'])
   const replicaRevision = changedJobs(jobs, ['pull', 'sync'])
   useEffect(() => {
@@ -228,6 +230,7 @@ export function Clips({
                 seek={jump}
                 clip={draft}
                 ranges={ranges}
+                highlights={insights.data.highlights}
                 mark={(edge) => setDraft({ ...draft, [edge]: now })}
               />
             )}
@@ -245,6 +248,14 @@ export function Clips({
               }}
             />
           </div>
+          <Highlights
+            id={recordingId}
+            state={insights}
+            jump={jump}
+            add={(h) =>
+              setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
+            }
+          />
           <section className="panel media-box">
             <h2>待提取区间</h2>
             <div className="clip-fields media-form">

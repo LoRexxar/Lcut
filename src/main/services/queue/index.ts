@@ -107,7 +107,15 @@ export class JobQueue {
       const pending = this.db
         .select()
         .from(jobs)
-        .where(and(eq(jobs.type, type), eq(jobs.status, 'pending')))
+        .where(
+          and(
+            eq(jobs.type, type),
+            eq(jobs.status, 'pending'),
+            type === 'sync'
+              ? sql`NOT EXISTS (SELECT 1 FROM jobs AS dependency WHERE dependency.id=json_extract(${jobs.payloadJson}, '$.afterAsrJob') AND dependency.status IN ('pending','running'))`
+              : undefined,
+          ),
+        )
         .orderBy(desc(jobs.priority), asc(jobs.id))
         .limit(free)
         .all()

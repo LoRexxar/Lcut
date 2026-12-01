@@ -111,7 +111,7 @@ export class SubtitleSearch {
       progress(Math.min(99, Math.floor((done * 100) / Math.max(1, total))))
     }
   }
-  async find(f: Params<'search'>): Promise<SearchHit[]> {
+  async find(f: Params<'search'>, signal = new AbortController().signal): Promise<SearchHit[]> {
     const filter = {
       dir: f.directoryId ?? null,
       stream: f.streamer ?? '',
@@ -147,7 +147,7 @@ export class SubtitleSearch {
     }
     lexical.forEach((row, i) => add(row.id, i, '关键词'))
     if (f.mode !== 'keyword' && model.baseUrl) {
-      const [vec] = await this.vectors([f.query], new AbortController().signal)
+      const [vec] = await this.vectors([f.query], signal)
       if (epoch === this.generation && vec.length !== this.dimension()) {
         this.reset(vec.length)
         this.requestIndex()
@@ -185,6 +185,7 @@ export class SubtitleSearch {
     const result: SearchHit[] = []
     const online = new Map<number, boolean>()
     for (const [id, rank] of [...ranks].sort((a, b) => b[1].score - a[1].score).slice(0, 40)) {
+      signal.throwIfAborted()
       const row = get.get(id) as
         | (Cue & {
             tid: number

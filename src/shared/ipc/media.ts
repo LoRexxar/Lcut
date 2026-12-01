@@ -1,21 +1,13 @@
 import { z } from 'zod'
+import { agentInputs, type AgentResults } from './agent'
+import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
 import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
-const endpoint = z.object({
-  baseUrl: z.union([
-    z.literal(''),
-    z.url({ protocol: /^https?$/ }).refine((value) => {
-      const url = new URL(value)
-      return !url.username && !url.password && !url.search && !url.hash
-    }, '服务地址不能包含密钥、查询参数或片段'),
-  ]),
-  model: short,
-  key: z.string().max(4096).optional(),
-})
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
 export const mediaInputs = {
+  ...agentInputs,
   ...nasInputs,
   ...clipInputs,
   directories: z.undefined(),
@@ -107,7 +99,7 @@ export type MediaConfig = {
   quietSeconds: number
 }
 export type ModelStatus = { ready: boolean; bytes: number; total: number }
-export interface MediaResults extends ClipResults, NasResults {
+export interface MediaResults extends AgentResults, ClipResults, NasResults {
   directories: Directory[]
   chooseFolder: string | null
   saveDirectory: void

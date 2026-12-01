@@ -9,6 +9,10 @@ import { ModelManager } from './asr/model'
 import { Transcriber } from './asr/transcribe'
 import { SubtitleSearch } from './search'
 import { Vault } from './vault'
+import { AgentSettings } from './agent/runtime'
+import { AgentTools } from './agent/tools'
+import { RecordingInsights } from './agent/insights'
+import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
 import { Storage } from './sync/storage'
 import { Sync, type SyncTask } from './sync'
@@ -45,6 +49,27 @@ export function createMedia(
       .get(type, json, +includeRunning)
     return existing ? Number(existing) : queue().enqueue(type, payload, type === 'asr' ? 1 : 2)
   }
+  const aiSettings = new AgentSettings(db, new Vault(store.orm))
+  const insights = new RecordingInsights(db)
+  function queueAsr(input: Params<'asr'>) {
+    const active = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=?",
+      )
+      .pluck()
+      .get(input.id)
+    if (active) return Number(active)
+    db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
+    return enqueue('asr', input)
+  }
+  function queueSummary(id: number) {
+    const transcript = db
+      .prepare('SELECT id FROM transcripts WHERE recording_id=? AND is_active=1')
+      .pluck()
+      .get(id)
+    if (!transcript) throw new Error('请先生成或导入字幕')
+    return enqueue('ai_summary', { id, transcript }, true)
+  }
   const rc = new Rclone(tools.directory),
     storage = new Storage(db, new Vault(store.orm), rc)
   const schedule = (type: 'sync' | 'pull', task: SyncTask) => enqueue(type, task, true)
@@ -55,7 +80,16 @@ export function createMedia(
     () => settings.read().quietSeconds * 1000,
     (id) => enqueue('scan', { id }),
     {
-      ready: (r, d) => sync.trigger('after_ready', r, d),
+      ready: (r, d) => {
+        let asrJob: number | undefined
+        const engine = aiSettings.read().autoAsr
+        if (
+          engine !== 'off' &&
+          !db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active=1').get(r)
+        )
+          asrJob = queueAsr({ id: r, engine })
+        sync.trigger('after_ready', r, d, asrJob)
+      },
       match: (size, hash, s) => sync.matchRemote(size, hash, s),
       source: (id, hydrate) => sync.direct(id, hydrate),
     },
@@ -77,6 +111,16 @@ export function createMedia(
     async (id) => !!(await library.source(id, false)),
     index,
   )
+  const agentTools = new AgentTools(insights, search, storage, extractor, queue, (id) =>
+    schedule('pull', { action: 'pull', id }),
+  )
+  const sessions = new PiSessions(dataDir, aiSettings, agentTools, (e) =>
+    window()?.webContents.send('agent-changed', e),
+  )
+  function subtitlesReady(id: number) {
+    sync.trigger('after_asr', id)
+    if (aiSettings.read().autoSummary) queueSummary(id)
+  }
   const subs = new Subtitles(db, index)
   const asr = new Transcriber(dataDir, tools, model, settings, request)
   const restoreStatus = (id: number, fallback: string) =>
@@ -87,6 +131,18 @@ export function createMedia(
       .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
+    ai_summary: {
+      concurrency: 1,
+      async run(job, progress, signal) {
+        const { id, transcript } = JSON.parse(job.payloadJson)
+        if (
+          db
+            .prepare('SELECT 1 FROM transcripts WHERE id=? AND recording_id=? AND is_active=1')
+            .get(transcript, id)
+        )
+          await insights.summarize(id, aiSettings, progress, signal)
+      },
+    },
     sync: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
     pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
     extract: {
@@ -114,7 +170,7 @@ export function createMedia(
           signal.throwIfAborted()
           db.transaction(() => {
             subs.save(id, engine === 'cloud' ? 'cloud' : 'sensevoice', lines, job.id)
-            sync.trigger('after_asr', id)
+            subtitlesReady(id)
           })()
         } catch (e) {
           restoreStatus(id, signal.aborted ? 'pending' : 'failed')
@@ -124,6 +180,19 @@ export function createMedia(
     },
   }
   const methods: Methods = {
+    aiDrafts: () => agentTools.drafts(),
+    aiSettings: () => aiSettings.public(),
+    aiSaveSettings: (input) => aiSettings.save(input),
+    aiSummary: queueSummary,
+    insights: (id) => insights.get(id),
+    markHighlight: (x) => insights.mark(x.id, x.status),
+    aiCreate: () => sessions.create(),
+    aiList: () => sessions.list(),
+    aiLoad: (id) => sessions.load(id),
+    aiDelete: (id) => sessions.remove(id),
+    aiSend: (x) => sessions.send(x.id, x.text),
+    aiAbort: (id) => sessions.abort(id),
+    aiDecide: (x) => sessions.decide(x.session, x.card, x.confirm),
     nasOverview: async () => ({
       connections: storage.connections(),
       directories: storage.dirs(),
@@ -234,15 +303,7 @@ export function createMedia(
       if (!(await library.source(input.id))) throw new Error('原片离线或已变化')
       if (input.engine === 'offline' && !(await model.status()).ready) throw new Error('请先下载离线模型')
       if (input.engine === 'cloud' && !settings.read().cloud.baseUrl) throw new Error('请先配置云端转写服务')
-      const active = db
-        .prepare(
-          "SELECT id FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=?",
-        )
-        .pluck()
-        .get(input.id)
-      if (active) return Number(active)
-      db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
-      return enqueue('asr', input)
+      return queueAsr(input)
     },
     transcript: (id) => subs.list(id),
     async importSubs(id) {
@@ -251,8 +312,11 @@ export function createMedia(
         filters: [{ name: '字幕', extensions: ['srt', 'vtt'] }],
       })
       if (r.canceled) return false
-      subs.save(id, 'imported', parseSubtitles(await readFile(r.filePaths[0], 'utf8')))
-      sync.trigger('after_asr', id)
+      const cues = parseSubtitles(await readFile(r.filePaths[0], 'utf8'))
+      db.transaction(() => {
+        subs.save(id, 'imported', cues)
+        subtitlesReady(id)
+      })()
       return true
     },
     editCue: (c) => subs.edit(c.id, c.text),
@@ -319,6 +383,6 @@ export function createMedia(
           .map((d) => library.watchDirectory(d.id)),
       ])
     },
-    stop: () => Promise.all([server.stop(), library.stop(), rc.stop()]),
+    stop: () => Promise.all([sessions.stop(), server.stop(), library.stop(), rc.stop()]),
   }
 }

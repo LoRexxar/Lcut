@@ -1,0 +1,199 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { openDatabase } from '../src/main/db'
+import { JobQueue } from '../src/main/services/queue'
+import { createMedia } from '../src/main/services/media'
+import { SidecarManager } from '../src/main/sidecars/manager'
+import { Subtitles } from '../src/main/services/asr/subtitles'
+import { modelEndpoint } from './agent-provider'
+
+test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台归并', { timeout: 100000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-pi-')),
+    videos = join(root, '录像')
+  await mkdir(videos)
+  const http = await modelEndpoint(),
+    tools = new SidecarManager(resolve('resources/bin'))
+  const store = openDatabase(join(root, 'lcut.db'), resolve('resources/migrations')),
+    db = store.sqlite
+  let queue: JobQueue
+  const services = () =>
+    createMedia(
+      store,
+      root,
+      tools,
+      () => queue,
+      () => null!,
+      fetch,
+    )
+  const media = services(),
+    m = media.methods
+  queue = new JobQueue(store.orm, media.handlers, () => {})
+  const wait = async (fn: () => boolean) => {
+    for (let i = 0; i < 300; i++) {
+      if (fn()) return
+      await delay(70)
+    }
+    assert.fail(JSON.stringify(queue.list().map((j) => [j.type, j.status, j.lastError])))
+  }
+  try {
+    const chat = { baseUrl: http.url, model: 'chat' },
+      background = { baseUrl: http.url, model: 'cheap' }
+    await m.aiSaveSettings({ chat, background, autoAsr: 'cloud', autoSummary: true })
+    await m.saveConfig({
+      cloud: { baseUrl: http.url, model: 'asr' },
+      embedding: { baseUrl: '', model: '' },
+      hotwords: '',
+      quietSeconds: 1,
+    })
+    await tools.run('ffmpeg', [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=s=160x90:d=2',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=duration=2',
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      join(videos, '比赛.mp4'),
+    ])
+    await m.saveDirectory({
+      name: '节目',
+      path: videos,
+      defaultStreamer: '',
+      defaultCategory: '',
+      watchEnabled: false,
+      enabled: true,
+    })
+    const local = (await m.directories(undefined))[0].id,
+      share = join(root, '归档')
+    await mkdir(share)
+    const nas = await m.nasSave({
+      name: '已挂载共享',
+      smbHost: share,
+      smbShare: '',
+      webdavUrl: '',
+      preferProtocol: 'smb_only',
+    })
+    await m.nasDirSave({
+      name: '归档',
+      connectionId: nas,
+      path: '',
+      defaultStreamer: '',
+      defaultCategory: '',
+      indexOnly: true,
+      enabled: true,
+    })
+    await m.ruleSave({
+      name: '归档并释放',
+      mode: 'upload_backup',
+      sourceDirId: local,
+      targetDirId: (await m.nasDirs(undefined))[0].id,
+      trigger: 'after_ready',
+      preserveSubdirs: true,
+      evictLocalAfterVerify: true,
+      bwlimitMbps: null,
+      enabled: true,
+    })
+    queue.start()
+    await m.scan(local)
+    await wait(() => queue.list().some((j) => j.type === 'ai_summary' && j.status === 'succeeded'))
+    assert.equal((await m.insights(1)).summary, '全场逆转摘要')
+    await wait(() => queue.list().some((j) => j.type === 'sync' && j.status === 'succeeded'))
+    assert.equal((await m.recordings({}))[0].syncStatus, 'nas_only')
+    const s = await m.aiCreate(undefined)
+    await m.aiSend({ id: s.id, text: '检索逆转并建议提取' })
+    const result = await m.aiLoad(s.id),
+      calls = result.items.filter((m) => m.kind === 'tool')
+    assert.deepEqual(
+      calls.map((c) => c.name),
+      [
+        'lcut_search_subtitles',
+        'lcut_read_transcript_window',
+        'lcut_save_highlights',
+        'lcut_propose_extract_clips',
+      ],
+    )
+    assert.equal(JSON.parse(calls[0].result!)[0].recordingId, 1)
+    assert.match(calls[1].result!, /星河逆转/)
+    assert.ok((await m.insights(1)).highlights.some((h) => h.source === 'pi_agent'))
+    assert.equal(queue.list().filter((j) => j.type === 'extract').length, 0)
+    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 7)
+    const restored = services(),
+      other = restored.methods
+    const card = (await other.aiLoad(s.id)).items.at(-2)!.card!
+    assert.equal(card.status, 'pending')
+    const decision = { session: s.id, card: card.id, confirm: true }
+    const yes = await other.aiDecide(decision)
+    assert.deepEqual((await other.aiDecide(decision)).jobs, yes.jobs)
+    await wait(() => queue.list().some((j) => j.id === yes.jobs[0] && j.status === 'succeeded'))
+    const clip = (await m.clips(1))[0]
+    assert.ok((await stat(clip.path)).size > 0)
+    await m.aiSend({ id: s.id, text: '从极空间拉取' })
+    const pullCard = (await m.aiLoad(s.id)).items.findLast((i) => i.card)!.card!
+    assert.equal(queue.list().filter((j) => j.type === 'pull').length, 0)
+    const approved = await m.aiDecide({ session: s.id, card: pullCard.id, confirm: true })
+    await wait(() => queue.list().some((j) => j.id === approved.jobs[0] && j.status === 'succeeded'))
+    assert.equal((await m.recordings({}))[0].syncStatus, 'synced')
+    await m.aiSend({ id: s.id, text: '准备平台文案' })
+    const draft = (await m.aiLoad(s.id)).items.findLast((i) => i.card)!.card!
+    await m.aiDecide({ session: s.id, card: draft.id, confirm: true })
+    assert.equal((await m.aiDrafts(undefined)).length, 1)
+    const advertised = http.calls.find((c) => c.model === 'chat')!.tools
+    assert.deepEqual(
+      [...new Set(http.calls.filter((c) => c.step.startsWith('lcut_')).map((c) => c.step))].sort(),
+      [...advertised].sort(),
+    )
+    assert.equal(db.prepare('SELECT count(*) FROM publish_tasks').pluck().get(), 0)
+    const paused = m.aiSend({ id: s.id, text: '停止测试' })
+    await wait(() => http.calls.some((c) => c.step === 'abort'))
+    await m.aiAbort(s.id)
+    await paused
+    assert.ok((await m.aiLoad(s.id)).items.some((i) => i.text === '已停止生成'))
+    const id = Number(
+      db.prepare("INSERT INTO recordings(title,duration_ms) VALUES('一小时赛事',3602000)").run()
+        .lastInsertRowid,
+    )
+    new Subtitles(db, () => {}).save(
+      id,
+      'imported',
+      [0, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + 900, text: '逆转' })),
+    )
+    const before = http.calls.length,
+      job = await m.aiSummary(id)
+    await wait(() => queue.list().some((j) => j.id === job && j.status === 'succeeded'))
+    assert.deepEqual(
+      http.calls.slice(before).map((c) => [c.model, c.step]),
+      [
+        ['cheap', 'map'],
+        ['cheap', 'map'],
+        ['cheap', 'map'],
+        ['cheap', 'reduce'],
+      ],
+    )
+    assert.equal((await m.insights(id)).highlights[0].source, 'ai_auto')
+    await other.aiDelete(s.id)
+    assert.equal((await m.aiList(undefined)).length, 0)
+    assert.equal((await m.aiDrafts(undefined)).length, 1)
+    console.log(
+      '自动扫描 → 云 ASR → 摘要；四轮工具调用、重开会话、确认导出字节',
+      (await stat(clip.path)).size,
+      '；长字幕三次 Map、一次 Reduce',
+    )
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    http.close()
+    db.close()
+  }
+})
