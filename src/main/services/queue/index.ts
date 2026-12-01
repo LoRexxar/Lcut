@@ -10,6 +10,7 @@ type Handler = {
 
 export class JobQueue {
   private readonly active = new Map<number, Promise<void>>()
+  private readonly controllers = new Map<number, AbortController>()
   private readonly stopSignal = new AbortController()
   private started = false
 
@@ -74,6 +75,19 @@ export class JobQueue {
     this.schedule()
   }
 
+  cancel(id: number) {
+    const controller = this.controllers.get(id)
+    if (controller) controller.abort()
+    else {
+      this.db
+        .update(jobs)
+        .set({ status: 'cancelled', updatedAt: Date.now() })
+        .where(and(eq(jobs.id, id), eq(jobs.status, 'pending')))
+        .run()
+      this.changed()
+    }
+  }
+
   private schedule() {
     if (!this.started || this.stopSignal.signal.aborted) return
     for (const [type, handler] of Object.entries(this.handlers)) {
@@ -93,11 +107,13 @@ export class JobQueue {
         .all()
       for (const job of pending) {
         const attempts = job.attempts + 1
+        this.controllers.set(job.id, new AbortController())
         this.update(job.id, { status: 'running', attempts, progress: 0 })
         const task = Promise.resolve()
           .then(() => this.execute({ ...job, attempts, status: 'running' }, handler))
           .finally(() => {
             this.active.delete(job.id)
+            this.controllers.delete(job.id)
             this.schedule()
           })
         this.active.set(job.id, task)
@@ -115,13 +131,16 @@ export class JobQueue {
   }
 
   private async execute(job: Job, handler: Handler) {
-    const signal = this.stopSignal.signal
+    const controller = this.controllers.get(job.id)!
+    const signal = AbortSignal.any([controller.signal, this.stopSignal.signal])
     try {
       signal.throwIfAborted()
       await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
       signal.throwIfAborted()
     } catch (error) {
-      if (signal.aborted) {
+      if (controller.signal.aborted) {
+        this.update(job.id, { status: 'cancelled', progress: 0, lastError: null })
+      } else if (signal.aborted) {
         this.update(job.id, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
       } else {
         this.update(job.id, {

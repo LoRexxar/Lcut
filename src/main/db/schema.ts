@@ -2,6 +2,10 @@ import { sql } from 'drizzle-orm'
 import { sqliteTable, integer, text, real, blob, index, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 const id = () => integer('id').primaryKey()
+export const mediaSettings = sqliteTable('media_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+})
 const timestamp = (name: string) =>
   integer(name)
     .notNull()
@@ -47,28 +51,32 @@ export const syncRules = sqliteTable('sync_rules', {
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
 })
 
-export const recordings = sqliteTable('recordings', {
-  id: id(),
-  title: text('title').notNull(),
-  streamerName: text('streamer_name'),
-  category: text('category'),
-  recordedAt: integer('recorded_at'),
-  durationMs: integer('duration_ms'),
-  fileSize: integer('file_size'),
-  fastFingerprint: text('fast_fingerprint'),
-  videoCodec: text('video_codec'),
-  audioCodec: text('audio_codec'),
-  width: integer('width'),
-  height: integer('height'),
-  fps: real('fps'),
-  thumbPath: text('thumb_path'),
-  spritePath: text('sprite_path'),
-  summaryMd: text('summary_md'),
-  tagsJson: text('tags_json'),
-  asrStatus: text('asr_status').notNull().default('pending'),
-  syncStatus: text('sync_status').notNull().default('pending'),
-  createdAt: timestamp('created_at'),
-})
+export const recordings = sqliteTable(
+  'recordings',
+  {
+    id: id(),
+    title: text('title').notNull(),
+    streamerName: text('streamer_name'),
+    category: text('category'),
+    recordedAt: integer('recorded_at'),
+    durationMs: integer('duration_ms'),
+    fileSize: integer('file_size'),
+    fastFingerprint: text('fast_fingerprint'),
+    videoCodec: text('video_codec'),
+    audioCodec: text('audio_codec'),
+    width: integer('width'),
+    height: integer('height'),
+    fps: real('fps'),
+    thumbPath: text('thumb_path'),
+    spritePath: text('sprite_path'),
+    summaryMd: text('summary_md'),
+    tagsJson: text('tags_json'),
+    asrStatus: text('asr_status').notNull().default('pending'),
+    syncStatus: text('sync_status').notNull().default('pending'),
+    createdAt: timestamp('created_at'),
+  },
+  (t) => [index('recordings_fingerprint').on(t.fastFingerprint)],
+)
 
 export const recordingLocations = sqliteTable(
   'recording_locations',
@@ -84,8 +92,13 @@ export const recordingLocations = sqliteTable(
     state: text('state').notNull().default('present'),
     verifiedAt: integer('verified_at'),
     lastAccessedAt: integer('last_accessed_at'),
+    observedSize: integer('observed_size'),
+    observedMtime: real('observed_mtime'),
   },
-  (t) => [uniqueIndex('location_path').on(t.directoryId, t.relativePath)],
+  (t) => [
+    uniqueIndex('location_path').on(t.directoryId, t.relativePath),
+    index('locations_recording').on(t.recordingId),
+  ],
 )
 
 export const transcripts = sqliteTable(
@@ -96,6 +109,7 @@ export const transcripts = sqliteTable(
       .notNull()
       .references(() => recordings.id, { onDelete: 'cascade' }),
     engine: text('engine').notNull(),
+    sourceJobId: integer('source_job_id').unique(),
     language: text('language').notNull().default('zh'),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
     segmentCount: integer('segment_count').notNull().default(0),
@@ -123,7 +137,10 @@ export const transcriptSegments = sqliteTable(
     editedText: text('edited_text'),
     confidence: real('confidence'),
   },
-  (t) => [uniqueIndex('segments_sequence').on(t.transcriptId, t.seq)],
+  (t) => [
+    uniqueIndex('segments_sequence').on(t.transcriptId, t.seq),
+    index('segments_time').on(t.transcriptId, t.startMs),
+  ],
 )
 
 export const transcriptChunks = sqliteTable(
@@ -226,7 +243,7 @@ export const jobs = sqliteTable(
     type: text('type').notNull(),
     payloadJson: text('payload_json').notNull(),
     priority: integer('priority').notNull().default(0),
-    status: text('status', { enum: ['pending', 'running', 'succeeded', 'failed'] })
+    status: text('status', { enum: ['pending', 'running', 'succeeded', 'failed', 'cancelled'] })
       .notNull()
       .default('pending'),
     progress: integer('progress').notNull().default(0),

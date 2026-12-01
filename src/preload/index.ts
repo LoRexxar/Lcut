@@ -5,6 +5,7 @@ function invoke<C extends Channel>(channel: C, input: Input<C>): Promise<Results
   return ipcRenderer.invoke(channel, input)
 }
 const desktop: Desktop = {
+  media: (channel, input) => ipcRenderer.invoke('media:' + channel, input),
   overview: () => invoke('overview', undefined),
   settings: () => invoke('settings', undefined),
   preferences: (input) => invoke('set-preferences', input),

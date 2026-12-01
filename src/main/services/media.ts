@@ -1,0 +1,187 @@
+import { dialog, type BrowserWindow } from 'electron'
+import type { Store } from '../db'
+import { readFile, writeFile } from 'node:fs/promises'
+import type { SidecarManager } from '../sidecars/manager'
+import { Library } from './library'
+import { MediaSettings } from './asr/config'
+import { Subtitles, parseSubtitles, formatSubtitles } from './asr/subtitles'
+import { ModelManager } from './asr/model'
+import { Transcriber } from './asr/transcribe'
+import { SubtitleSearch } from './search'
+import { Vault } from './vault'
+import type { JobQueue } from './queue'
+import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
+import type { Job } from '../../shared/ipc'
+
+type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
+type Run = (job: Job, progress: (n: number) => void, signal: AbortSignal) => Promise<void>
+
+export function createMedia(
+  store: Store,
+  dataDir: string,
+  tools: SidecarManager,
+  queue: () => JobQueue,
+  window: () => BrowserWindow,
+  request: (url: string, init?: RequestInit) => Promise<Response>,
+) {
+  const db = store.sqlite,
+    settings = new MediaSettings(db, new Vault(store.orm)),
+    model = new ModelManager(dataDir, request)
+  function enqueue(type: string, payload: object = {}, includeRunning = false) {
+    const json = JSON.stringify(payload)
+    const existing = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type=? AND payload_json=? AND (status='pending' OR (? AND status='running')) LIMIT 1",
+      )
+      .pluck()
+      .get(type, json, +includeRunning)
+    return existing ? Number(existing) : queue().enqueue(type, payload, type === 'asr' ? 1 : 2)
+  }
+  const library = new Library(
+    db,
+    dataDir,
+    tools,
+    () => settings.read().quietSeconds * 1000,
+    (id) => enqueue('scan', { id }),
+  )
+  const index = () => {
+    if (settings.read().embedding.baseUrl) enqueue('embed')
+  }
+  const search = new SubtitleSearch(db, settings, request, async (id) => !!(await library.source(id)), index)
+  const subs = new Subtitles(db, index)
+  const asr = new Transcriber(dataDir, tools, model, settings, request)
+  const restoreStatus = (id: number, fallback: string) =>
+    db
+      .prepare(
+        `UPDATE recordings SET asr_status=CASE WHEN EXISTS(SELECT 1 FROM transcripts WHERE recording_id=? AND is_active=1) THEN 'ready' ELSE ? END WHERE id=?`,
+      )
+      .run(id, fallback, id)
+
+  const handlers: Record<string, { concurrency: number; run: Run }> = {
+    scan: { concurrency: 1, run: (job, p, s) => library.scan(JSON.parse(job.payloadJson).id, p, s) },
+    model: { concurrency: 1, run: (_job, p, s) => model.download(p, s) },
+    embed: { concurrency: 1, run: (_job, p, s) => search.index(p, s) },
+    asr: {
+      concurrency: 1,
+      async run(job, p, signal) {
+        const { id, engine } = JSON.parse(job.payloadJson) as Params<'asr'>
+        if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
+        db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
+        try {
+          const path = await library.source(id)
+          if (!path) throw new Error('原片离线或文件已变化，请重新扫描')
+          const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
+          if (!(duration > 0)) throw new Error('录像缺少有效时长')
+          const lines = await asr.run(path, duration, engine, p, signal)
+          signal.throwIfAborted()
+          subs.save(id, engine === 'cloud' ? 'cloud' : 'sensevoice', lines, job.id)
+        } catch (e) {
+          restoreStatus(id, signal.aborted ? 'pending' : 'failed')
+          throw e
+        }
+      },
+    },
+  }
+  const methods: Methods = {
+    directories: () => library.directories(),
+    async chooseFolder() {
+      const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
+      return r.canceled ? null : r.filePaths[0]
+    },
+    saveDirectory: (d) => library.save(d),
+    removeDirectory: (id) => library.remove(id),
+    scan: (id) => {
+      if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
+      return enqueue('scan', { id }, true)
+    },
+    recordings: (q) => library.list(q),
+    metadata: (r) => library.edit(r),
+    thumbnail: (id) => library.thumbnail(id),
+    asr: async (input) => {
+      if (!(await library.source(input.id))) throw new Error('原片离线或已变化')
+      if (input.engine === 'offline' && !(await model.status()).ready) throw new Error('请先下载离线模型')
+      if (input.engine === 'cloud' && !settings.read().cloud.baseUrl) throw new Error('请先配置云端转写服务')
+      const active = db
+        .prepare(
+          "SELECT id FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=?",
+        )
+        .pluck()
+        .get(input.id)
+      if (active) return Number(active)
+      db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
+      return enqueue('asr', input)
+    },
+    transcript: (id) => subs.list(id),
+    async importSubs(id) {
+      const r = await dialog.showOpenDialog(window(), {
+        properties: ['openFile'],
+        filters: [{ name: '字幕', extensions: ['srt', 'vtt'] }],
+      })
+      if (r.canceled) return false
+      subs.save(id, 'imported', parseSubtitles(await readFile(r.filePaths[0], 'utf8')))
+      return true
+    },
+    editCue: (c) => subs.edit(c.id, c.text),
+    async exportSubs({ id, format }) {
+      const cues = subs.list(id)
+      if (!cues.length) throw new Error('此录像暂无字幕')
+      const r = await dialog.showSaveDialog(window(), {
+        defaultPath: '字幕-' + id + '.' + format,
+        filters: [{ name: '字幕', extensions: [format] }],
+      })
+      if (r.canceled || !r.filePath) return false
+      await writeFile(r.filePath, formatSubtitles(cues, format), 'utf8')
+      return true
+    },
+    search: (q) => search.find(q),
+    config: () => settings.public(),
+    saveConfig: (input) => {
+      db.transaction(() => {
+        if (settings.save(input)) {
+          search.reset()
+          index()
+        }
+      })()
+    },
+    model: () => model.status(),
+    download: () => enqueue('model', {}, true),
+    removeModel: () => {
+      if (
+        db
+          .prepare(
+            "SELECT 1 FROM jobs WHERE status IN ('pending','running') AND (type='model' OR (type='asr' AND json_extract(payload_json,'$.engine')='offline'))",
+          )
+          .get()
+      )
+        throw new Error('请先取消使用模型的任务')
+      return model.remove()
+    },
+    rebuild: () => {
+      if (!settings.read().embedding.baseUrl) throw new Error('请先配置向量模型')
+      return db.transaction(() => {
+        search.reset()
+        return enqueue('embed')
+      })()
+    },
+    cancel: (id) => {
+      const row = db.prepare('SELECT type,status,payload_json FROM jobs WHERE id=?').get(id) as
+        | { type: string; status: string; payload_json: string }
+        | undefined
+      queue().cancel(id)
+      if (row?.type === 'asr' && row.status === 'pending')
+        restoreStatus(JSON.parse(row.payload_json).id, 'pending')
+    },
+  }
+  return {
+    handlers,
+    methods,
+    start: () =>
+      Promise.all(
+        library
+          .directories()
+          .filter((d) => d.watchEnabled && d.enabled)
+          .map((d) => library.watchDirectory(d.id)),
+      ),
+    stop: () => library.stop(),
+  }
+}

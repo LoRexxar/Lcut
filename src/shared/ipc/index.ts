@@ -42,6 +42,7 @@ export type Results = {
 export type Channel = keyof typeof inputs
 export type Input<C extends Channel> = z.infer<(typeof inputs)[C]>
 export interface Desktop {
+  media: import('./media').MediaCall
   overview(): Promise<Overview>
   settings(): Promise<Settings>
   preferences(input: Input<'set-preferences'>): Promise<Settings>

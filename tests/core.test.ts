@@ -95,6 +95,9 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
     queue.retry(id)
     await until(() => queue.list()[0].status === 'succeeded')
     assert.equal(queue.list()[0].attempts, 1)
+    const cancelled = queue.enqueue('probe')
+    queue.cancel(cancelled)
+    await until(() => queue.list()[0].status === 'cancelled')
   } finally {
     await queue.stop()
     db.sqlite.close()

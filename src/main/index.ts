@@ -1,4 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, Tray } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, Tray } from 'electron'
+import { createMedia } from './services/media'
+import { mediaInputs, type MediaChannel, type Params } from '../shared/ipc/media'
 import { join } from 'node:path'
 import { openDatabase } from './db'
 import { JobQueue } from './services/queue'
@@ -57,7 +59,15 @@ async function start() {
     }))
   }
 
-  const queue = new JobQueue(
+  const media = createMedia(
+    { sqlite, orm },
+    settings.dataDir,
+    sidecars,
+    () => queue,
+    () => window!,
+    net.fetch.bind(net),
+  )
+  const queue: JobQueue = new JobQueue(
     orm,
     {
       health: {
@@ -72,13 +82,14 @@ async function start() {
           if (missing.length) throw new Error(`以下引擎未就绪：${missing.join('、')}`)
         },
       },
+      ...media.handlers,
     },
     () => {
       window?.webContents.send('jobs-changed', queue.list())
     },
   )
   cleanup = async () => {
-    await Promise.all([queue.stop(), sidecars.stop()])
+    await Promise.all([media.stop(), queue.stop(), sidecars.stop()])
     sqlite.close()
     tray?.destroy()
   }
@@ -121,6 +132,18 @@ async function start() {
   handle('list-jobs', () => queue.list())
   handle('enqueue-health', () => queue.enqueue('health'))
   handle('retry-job', (id) => queue.retry(id))
+  function registerMedia<K extends MediaChannel>(channel: K) {
+    ipcMain.handle('media:' + channel, (event, raw: unknown) => {
+      if (
+        !window ||
+        event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame
+      )
+        throw new Error('无权访问工作台')
+      return media.methods[channel](mediaInputs[channel].parse(raw) as Params<K>)
+    })
+  }
+  for (const channel of Object.keys(mediaInputs) as MediaChannel[]) registerMedia(channel)
 
   window = new BrowserWindow({
     title: 'Lcut 录像工作台',
@@ -152,6 +175,7 @@ async function start() {
   applyTray(settings.read().tray)
   configureUpdates()
   queue.start()
+  await media.start()
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
     await window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else await window.loadFile(join(__dirname, '../renderer/index.html'))

@@ -27,12 +27,17 @@ export class SidecarManager {
     } else child.kill('SIGTERM')
   }
 
-  private invoke(file: string, args: readonly string[], timeout: number) {
+  private invoke(file: string, args: readonly string[], timeout: number, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     if (this.closing) throw new Error('引擎管理器正在退出')
     const task = exec(join(this.directory, file), [...args], { windowsHide: true, maxBuffer: 512 * 1024 })
     const child = task.child
     const closed = new Promise<void>((resolve) => child.once('close', resolve))
     this.children.set(child, closed)
+    const cancel = () => {
+      void this.endTree(child).catch(console.error)
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
     const timer = setTimeout(() => {
       void this.endTree(child).catch(console.error)
     }, timeout)
@@ -40,12 +45,13 @@ export class SidecarManager {
       .then((result) => result.stdout + '\n' + result.stderr)
       .finally(() => {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', cancel)
         this.children.delete(child)
       })
   }
 
-  run(name: BinaryName, args: readonly string[], timeout = 15_000) {
-    return this.invoke(binaries[name].file, args, timeout)
+  run(name: BinaryName, args: readonly string[], timeout = 15_000, signal?: AbortSignal) {
+    return this.invoke(binaries[name].file, args, timeout, signal)
   }
 
   async inspect(): Promise<BinaryStatus[]> {

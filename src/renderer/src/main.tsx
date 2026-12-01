@@ -28,6 +28,10 @@ import {
 } from 'lucide-react'
 import type { Desktop, Job, Overview, Settings } from '../../shared/ipc'
 import './style.css'
+import { LibraryPage } from './media/Library'
+import { SearchPage } from './media/Search'
+import { MediaSettingsPage } from './media/Settings'
+import './media/style.css'
 
 declare global {
   interface Window {
@@ -46,7 +50,20 @@ const nav = [
   ['设置', Settings2],
 ] as const
 type Page = (typeof nav)[number][0]
-const labels = { pending: '等待中', running: '执行中', succeeded: '已完成', failed: '失败' }
+const labels = {
+  pending: '等待中',
+  running: '执行中',
+  succeeded: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+}
+const jobNames: Record<string, string> = {
+  health: '系统健康检查',
+  scan: '扫描录像目录',
+  asr: '语音转字幕',
+  model: '下载离线模型',
+  embed: '建立语义索引',
+}
 const engineLabels = {
   ffmpeg: '音视频处理',
   ffprobe: '媒体探测',
@@ -149,7 +166,15 @@ function Status({ info }: { info: Overview }) {
   )
 }
 
-function Tasks({ jobs, retry }: { jobs: Job[]; retry: (id: number) => void }) {
+function Tasks({
+  jobs,
+  retry,
+  cancel,
+}: {
+  jobs: Job[]
+  retry: (id: number) => void
+  cancel: (id: number) => void
+}) {
   return (
     <section className="panel">
       <header>
@@ -171,17 +196,21 @@ function Tasks({ jobs, retry }: { jobs: Job[]; retry: (id: number) => void }) {
                 <small>
                   #{job.id} · {new Date(job.createdAt).toLocaleString('zh-CN')}
                 </small>
-                <b>{job.type === 'health' ? '系统健康检查' : job.type}</b>
+                <b>{jobNames[job.type] ?? job.type}</b>
                 {job.lastError && <p className="errorText">{job.lastError}</p>}
               </div>
               <div>
                 <small>
                   尝试 {job.attempts} / {job.maxAttempts}
                 </small>
-                <progress max="100" value={job.progress} />
+                <progress max="100" aria-label="任务进度" value={job.progress} />{' '}
+                <small>{job.progress}%</small>
               </div>
               <div>
                 <Badge ok={job.status === 'succeeded'}>{labels[job.status]}</Badge>
+                {(job.status === 'running' || job.status === 'pending') && job.type !== 'health' && (
+                  <button onClick={() => cancel(job.id)}>取消</button>
+                )}
                 {job.status === 'failed' && <button onClick={() => retry(job.id)}>重试</button>}
               </div>
             </div>
@@ -319,7 +348,15 @@ function App() {
           )}
           {page === '系统状态概览' &&
             (info ? <Status info={info} /> : busy && <LoaderCircle className="spin" />)}
-          {page === '任务中心' && <Tasks jobs={jobs} retry={(id) => void action(() => api.retryJob(id))} />}
+          {page === '任务中心' && (
+            <Tasks
+              jobs={jobs}
+              retry={(id) => void action(() => api.retryJob(id))}
+              cancel={(id) => void action(() => api.media('cancel', id))}
+            />
+          )}
+          {page === '录像库' && <LibraryPage jobs={jobs} />}
+          {page === '字幕搜索' && <SearchPage />}
           {page === '设置' && settings && (
             <section className="panel settings">
               <header>
@@ -392,7 +429,8 @@ function App() {
               </div>
             </section>
           )}
-          {!['设置', '任务中心', '系统状态概览'].includes(page) && (
+          {page === '设置' && <MediaSettingsPage jobs={jobs} />}
+          {!['录像库', '字幕搜索', '设置', '任务中心', '系统状态概览'].includes(page) && (
             <section className="panel empty">
               <CircleDashed />
               <h3>{page}将在后续阶段开放</h3>

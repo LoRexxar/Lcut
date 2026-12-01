@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "better-sqlite3": "12.10.0",
+    "chokidar": "4.0.3",
     "drizzle-orm": "0.45.4",
     "electron-updater": "^6.6.2",
     "sqlite-vec": "0.1.9",

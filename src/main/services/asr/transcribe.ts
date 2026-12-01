@@ -1,0 +1,270 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { z } from 'zod'
+import type { SidecarManager } from '../../sidecars/manager'
+import type { MediaSettings } from './config'
+import type { ModelManager } from './model'
+import { correctText, type Line } from './subtitles'
+
+// FFmpeg 输出固定为 16 kHz、单声道、16 位 PCM。按实际样本数还原时间。
+function pcmData(wav: Buffer) {
+  for (let i = 12; i + 8 <= wav.length; ) {
+    const length = wav.readUInt32LE(i + 4)
+    if (wav.toString('ascii', i, i + 4) === 'data') return wav.subarray(i + 8, i + 8 + length)
+    i += 8 + length + (length % 2)
+  }
+  throw new Error('音频缺少 PCM 数据')
+}
+function wavBytes(pcm: Buffer) {
+  const header = Buffer.alloc(44)
+  header.write('RIFF')
+  header.writeUInt32LE(36 + pcm.length, 4)
+  header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(16000, 24)
+  header.writeUInt32LE(32000, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([header, pcm])
+}
+function speech(pcm: Buffer) {
+  const regions: { a: number; b: number }[] = []
+  let first = -1,
+    last = 0
+  const finish = () => {
+    if (first >= 0) regions.push({ a: Math.max(0, first - 2560), b: Math.min(pcm.length, last + 2560) })
+    first = -1
+  }
+  for (let i = 0; i < pcm.length; i += 640) {
+    const end = Math.min(i + 640, pcm.length)
+    let energy = 0
+    for (let j = i; j + 1 < end; j += 2) energy += pcm.readInt16LE(j) ** 2
+    if (energy / Math.max(1, (end - i) / 2) > 100 ** 2) {
+      if (first < 0) first = i
+      last = end
+    } else if (first >= 0 && i - last >= 16000 && (i - first >= 160000 || i - last >= 64000)) finish()
+  }
+  finish()
+  return regions
+}
+const localResult = z.object({
+  text: z.string(),
+  tokens: z.array(z.string()).optional(),
+  timestamps: z.array(z.number()).optional(),
+})
+function localLines(result: z.infer<typeof localResult>, startMs: number, endMs: number): Line[] {
+  const text = result.text.replace(/<\|[^|]*\|>/g, '').trim()
+  if (!text) return []
+  const firstToken = result.timestamps?.[0]
+  const origin = startMs
+  if (firstToken !== undefined && firstToken >= 0 && origin + firstToken * 1000 < endMs)
+    startMs = origin + Math.round(firstToken * 1000)
+  const parts = text.match(/[^。！？!?；;]+[。！？!?；;]*|[。！？!?；;]+/g) ?? [text]
+  if (parts.length < 2 || !result.timestamps?.length || result.tokens?.length !== result.timestamps.length)
+    return [{ startMs, endMs, text }]
+  // 仅在标点能对应到真实 token 边界时拆句。
+  const times: number[] = []
+  for (let i = 1; i < result.tokens.length; i++)
+    if (/[。！？!?；;]$/.test(result.tokens[i - 1]))
+      times.push(origin + Math.round(result.timestamps[i] * 1000))
+  if (times.length !== parts.length - 1 || times.some((t, i) => t <= (times[i - 1] ?? startMs) || t >= endMs))
+    return [{ startMs, endMs, text }]
+  return parts.map((s, i) => ({ text: s.trim(), startMs: times[i - 1] ?? startMs, endMs: times[i] ?? endMs }))
+}
+// 每个 24 秒窗口两侧各带 1 秒上下文。SenseVoice 的 token 按绝对时间归属到唯一窗口。
+function ownedTokens(result: z.infer<typeof localResult>, origin: number, start: number, end: number) {
+  const { tokens, timestamps } = result
+  if (!timestamps?.length || tokens?.length !== timestamps.length) return result
+  const owned = timestamps
+    .map((t, i) => ({ t, word: tokens[i] }))
+    .filter(({ t }) => origin + t * 1000 >= start && origin + t * 1000 < end)
+  if (owned.length === tokens.length) return result
+  return {
+    text: owned
+      .map((x) => x.word)
+      .join('')
+      .replaceAll('▁', ' ')
+      .trim(),
+    tokens: owned.map((x) => x.word),
+    timestamps: owned.map((x) => x.t),
+  }
+}
+// 部分云端模型仅返回整段文本。只在两个真实重叠的音频片段之间消除重复前缀。
+function appendCloud(out: Line[], line: Line, start: number, end: number) {
+  if (line.endMs <= start || line.startMs >= end) return
+  let text = line.text.trim()
+  const previous = out.at(-1)
+  if (previous && line.startMs < start && previous.endMs >= start) {
+    for (let n = Math.min(64, previous.text.length, text.length); n >= 1; n--) {
+      if (previous.text.endsWith(text.slice(0, n))) {
+        text = text.slice(n).trim()
+        break
+      }
+    }
+  }
+  if (text) out.push({ text, startMs: Math.max(start, line.startMs), endMs: Math.min(end, line.endMs) })
+}
+const cloudResult = z.object({
+  text: z.string(),
+  segments: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })).optional(),
+})
+
+export class Transcriber {
+  constructor(
+    private dir: string,
+    private tools: SidecarManager,
+    private model: ModelManager,
+    private settings: MediaSettings,
+    private request: (url: string, init?: RequestInit) => Promise<Response>,
+  ) {}
+  async run(
+    file: string,
+    duration: number,
+    engine: 'offline' | 'cloud',
+    progress: (n: number) => void,
+    signal: AbortSignal,
+  ) {
+    const config = this.settings.read()
+    if (engine === 'offline' && !(await this.model.status()).ready)
+      throw new Error('请先在设置中下载离线模型')
+    if (engine === 'cloud' && !config.cloud.baseUrl) throw new Error('请先配置云端转写服务')
+    const headers = engine === 'cloud' ? this.settings.auth('cloud') : {}
+    const tempRoot = join(this.dir, 'asr-tmp')
+    await mkdir(tempRoot, { recursive: true })
+    const temp = await mkdtemp(join(tempRoot, 'run-')),
+      block = join(temp, 'block.wav'),
+      out: Line[] = []
+    try {
+      for (let offset = 0; offset < duration; offset += 24000) {
+        signal.throwIfAborted()
+        const before = out.length
+        const start = Math.max(0, offset - 1000),
+          end = Math.min(duration, offset + 24000)
+        const readUntil = Math.min(duration, end + 1000)
+        await this.tools.run(
+          'ffmpeg',
+          [
+            '-nostdin',
+            '-v',
+            'error',
+            '-y',
+            '-ss',
+            String(start / 1000),
+            '-i',
+            file,
+            '-t',
+            String((readUntil - start) / 1000),
+            '-vn',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-c:a',
+            'pcm_s16le',
+            block,
+          ],
+          120000,
+          signal,
+        )
+        const pcm = pcmData(await readFile(block)),
+          ranges = speech(pcm).filter((r) => start + r.b / 32 > offset && start + r.a / 32 < end)
+        const paths: string[] = []
+        for (const [i, r] of ranges.entries()) {
+          const path = join(temp, 'speech-' + i + '.wav')
+          paths.push(path)
+          await writeFile(path, wavBytes(pcm.subarray(r.a, r.b)))
+        }
+        if (paths.length && engine === 'offline') {
+          const result = await this.tools.run(
+            'sherpa-onnx',
+            [
+              '--sense-voice-model=' + join(this.model.folder, 'model.int8.onnx'),
+              '--tokens=' + join(this.model.folder, 'tokens.txt'),
+              '--sense-voice-language=auto',
+              '--sense-voice-use-itn=true',
+              '--num-threads=2',
+              ...paths,
+            ],
+            300000,
+            signal,
+          )
+          const results = [...result.matchAll(/(?:^|\n)(\{\s*"[^\n]*?\})\s*\r?\n----/g)].map((m) =>
+            localResult.parse(JSON.parse(m[1])),
+          )
+          if (results.length !== ranges.length) throw new Error('离线引擎返回的语段数量不匹配')
+          results.forEach((res, i) =>
+            out.push(
+              ...localLines(
+                ownedTokens(res, start + ranges[i].a / 32, offset, end),
+                start + Math.round(ranges[i].a / 32),
+                Math.min(end, start + Math.round(ranges[i].b / 32)),
+              ).map((line) => ({ ...line, startMs: Math.max(offset, line.startMs) })),
+            ),
+          )
+        } else if (engine === 'cloud') {
+          for (const [i, path] of paths.entries()) {
+            const data = new FormData()
+            data.set(
+              'file',
+              new Blob([new Uint8Array(await readFile(path))], { type: 'audio/wav' }),
+              'speech.wav',
+            )
+            data.set('model', config.cloud.model)
+            data.set('response_format', config.cloud.model === 'whisper-1' ? 'verbose_json' : 'json')
+            const response = await this.request(config.cloud.baseUrl + '/audio/transcriptions', {
+              method: 'POST',
+              body: data,
+              headers,
+              redirect: 'error',
+              signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
+            })
+            if (!response.ok) throw new Error('云端转写 HTTP ' + response.status)
+            const res = cloudResult.parse(await response.json()),
+              a = start + Math.round(ranges[i].a / 32),
+              b = start + Math.round(ranges[i].b / 32)
+            if (res.segments?.length)
+              for (const s of res.segments)
+                appendCloud(
+                  out,
+                  {
+                    text: s.text.trim(),
+                    startMs: Math.max(a, a + Math.round(s.start * 1000)),
+                    endMs: Math.min(b, a + Math.round(s.end * 1000)),
+                  },
+                  offset,
+                  end,
+                )
+            else appendCloud(out, { startMs: a, endMs: b, text: res.text.trim() }, offset, end)
+          }
+        }
+        // 识别窗口可能切在一句话中间，只有窗口交界且语音连续时才接回上一句。
+        const previous = out[before - 1],
+          following = out[before]
+        if (
+          previous &&
+          following &&
+          previous.endMs === offset &&
+          following.startMs - offset < 800 &&
+          following.endMs - previous.startMs <= 30000 &&
+          !/[。！？!?.；;]$/.test(previous.text)
+        ) {
+          const space = /[a-z0-9]$/i.test(previous.text) && /^[a-z0-9]/i.test(following.text) ? ' ' : ''
+          previous.text += space + following.text
+          previous.endMs = following.endMs
+          out.splice(before, 1)
+        }
+        progress(Math.min(99, Math.round((end * 100) / duration)))
+      }
+      return out
+        .map((c) => ({ ...c, text: correctText(c.text, config.hotwords) }))
+        .filter((c) => c.text && c.endMs > c.startMs)
+        .sort((a, b) => a.startMs - b.startMs)
+    } finally {
+      await rm(temp, { recursive: true, force: true })
+    }
+  }
+}
