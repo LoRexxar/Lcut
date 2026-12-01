@@ -10,7 +10,7 @@ release/
 *.tsbuildinfo
 
 # Bundled large native sidecar binaries (fetched via scripts/fetch-sidecars.ts)
-resources/bin/
+resources/bin/*
 !resources/bin/.gitkeep
 
 # Local runtime data, SQLite databases, models & caches
@@ -40,6 +40,10 @@ cookies.json
 *.mp4
 *.flv
 *.ts
+!/*.ts
+!/src/**/*.ts
+!/scripts/**/*.ts
+!/tests/**/*.ts
 *.mkv
 *.mov
 *.avi

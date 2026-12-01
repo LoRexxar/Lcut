@@ -1,0 +1,50 @@
+{
+  "name": "lcut",
+  "version": "0.1.0",
+  "private": true,
+  "description": "直播录像桌面工作台",
+  "author": "LoRexxar",
+  "main": "out/main/index.js",
+  "packageManager": "pnpm@10.32.1",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "typecheck": "tsc --noEmit",
+    "build": "electron-vite build",
+    "rebuild": "electron-builder install-app-deps",
+    "postinstall": "electron-builder install-app-deps",
+    "test": "node scripts/test.cjs",
+    "db:generate": "drizzle-kit generate",
+    "sidecars": "tsx scripts/fetch-sidecars.ts",
+    "pack:win": "pnpm build && pnpm sidecars --check && electron-builder --win --dir --publish never",
+    "dist:win": "pnpm build && pnpm sidecars --check && electron-builder --win nsis --publish never"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.10.0",
+    "drizzle-orm": "0.45.4",
+    "electron-updater": "^6.6.2",
+    "sqlite-vec": "0.1.9",
+    "zod": "^4.1.12",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "lucide-react": "^0.562.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "@tailwindcss/vite": "^4.1.17",
+    "tailwindcss": "^4.1.17",
+    "drizzle-kit": "0.31.11",
+    "electron": "41.2.1",
+    "electron-builder": "26.18.0",
+    "electron-vite": "5.0.0",
+    "typescript": "~5.9.3",
+    "tsx": "^4.20.6",
+    "vite": "^7.3.0"
+  }
+}

@@ -1,0 +1,184 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, Tray } from 'electron'
+import { join } from 'node:path'
+import { openDatabase } from './db'
+import { JobQueue } from './services/queue'
+import { SettingsStore } from './services/settings'
+import { configureUpdates, checkUpdate } from './services/updates'
+import { resourceDirectory, SidecarManager } from './sidecars/manager'
+import { inputs, type Channel, type Input, type Overview, type Results } from '../shared/ipc'
+
+let window: BrowserWindow | null = null
+let tray: Tray | null = null
+let quitting = false
+let cleanup: (() => Promise<void>) | undefined
+
+function showWindow() {
+  if (window?.isMinimized()) window.restore()
+  window?.show()
+  window?.focus()
+}
+
+function handle<C extends Channel>(channel: C, fn: (input: Input<C>) => Results[C] | Promise<Results[C]>) {
+  ipcMain.handle(channel, (event, value: unknown) => {
+    if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
+      throw new Error('无权访问工作台')
+    return fn(inputs[channel].parse(value) as Input<C>)
+  })
+}
+
+async function start() {
+  const settings = new SettingsStore(app.getPath('userData'))
+  const resources = resourceDirectory(app.isPackaged, app.getAppPath(), process.resourcesPath)
+  const dbPath = join(settings.dataDir, 'lcut.db')
+  const { sqlite, orm } = openDatabase(dbPath, join(resources, 'migrations'))
+  const sidecars = new SidecarManager(join(resources, 'bin'))
+  let probe: Promise<Overview> | undefined
+  function overview(): Promise<Overview> {
+    return (probe ??= (async () => {
+      const database = sqlite
+        .prepare('SELECT sqlite_version() AS version, vec_version() AS vector')
+        .get() as { version: string; vector: string }
+      const binaries = await sidecars.inspect()
+      const encoders = await sidecars.probeEncoders(
+        binaries.some((bin) => bin.name === 'ffmpeg' && bin.ready),
+      )
+      return {
+        database: {
+          ...database,
+          journal: String(sqlite.pragma('journal_mode', { simple: true })),
+          path: dbPath,
+        },
+        binaries,
+        encoders,
+        checkedAt: Date.now(),
+      }
+    })().finally(() => {
+      probe = undefined
+    }))
+  }
+
+  const queue = new JobQueue(
+    orm,
+    {
+      health: {
+        concurrency: 1,
+        async run(_job, progress, signal) {
+          if (sqlite.pragma('quick_check', { simple: true }) !== 'ok') throw new Error('数据库完整性检查失败')
+          progress(30)
+          const result = await overview()
+          signal.throwIfAborted()
+          progress(90)
+          const missing = result.binaries.filter((bin) => !bin.ready).map((bin) => bin.name)
+          if (missing.length) throw new Error(`以下引擎未就绪：${missing.join('、')}`)
+        },
+      },
+    },
+    () => {
+      window?.webContents.send('jobs-changed', queue.list())
+    },
+  )
+  cleanup = async () => {
+    await Promise.all([queue.stop(), sidecars.stop()])
+    sqlite.close()
+    tray?.destroy()
+  }
+
+  const icon = join(resources, 'icon.png')
+  function applyTray(enabled: boolean) {
+    if (enabled && !tray) {
+      tray = new Tray(icon)
+      tray.setToolTip('Lcut 录像工作台')
+      tray.setContextMenu(
+        Menu.buildFromTemplate([
+          { label: '打开工作台', click: showWindow },
+          { type: 'separator' },
+          { label: '退出 Lcut', click: () => app.quit() },
+        ]),
+      )
+      tray.on('click', showWindow)
+    } else if (!enabled && tray) {
+      tray.destroy()
+      tray = null
+    }
+  }
+
+  handle('overview', overview)
+  handle('settings', () => settings.read())
+  handle('set-preferences', (change) => {
+    const saved = settings.save(change)
+    applyTray(saved.tray)
+    return saved
+  })
+  handle('select-directory', async () => {
+    const result = await dialog.showOpenDialog(window!, {
+      title: '选择下次启动使用的数据目录',
+      defaultPath: settings.read().nextDataDir,
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    return result.canceled ? settings.read() : settings.save({ dataDir: result.filePaths[0] })
+  })
+  handle('check-update', checkUpdate)
+  handle('list-jobs', () => queue.list())
+  handle('enqueue-health', () => queue.enqueue('health'))
+  handle('retry-job', (id) => queue.retry(id))
+
+  window = new BrowserWindow({
+    title: 'Lcut 录像工作台',
+    width: 1180,
+    height: 800,
+    minWidth: 850,
+    minHeight: 580,
+    icon,
+    autoHideMenuBar: true,
+    backgroundColor: '#f4f5ef',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.on('close', (event) => {
+    if (tray && !quitting) {
+      event.preventDefault()
+      window?.hide()
+    }
+  })
+  window.on('closed', () => {
+    window = null
+  })
+  applyTray(settings.read().tray)
+  configureUpdates()
+  queue.start()
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
+    await window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else await window.loadFile(join(__dirname, '../renderer/index.html'))
+  if (settings.read().autoCheck && app.isPackaged)
+    void checkUpdate().catch((error) => console.error('启动更新检查失败', error.message))
+}
+
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', showWindow)
+  app.on('window-all-closed', () => app.quit())
+  app.on('before-quit', (event) => {
+    if (!cleanup) return
+    event.preventDefault()
+    if (quitting) return
+    quitting = true
+    void cleanup()
+      .catch((error) => console.error('退出清理失败', error))
+      .finally(() => {
+        cleanup = undefined
+        app.quit()
+      })
+  })
+  void app
+    .whenReady()
+    .then(start)
+    .catch((error) => {
+      dialog.showErrorBox('Lcut 启动失败', String(error))
+      app.quit()
+    })
+} else app.quit()

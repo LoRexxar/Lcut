@@ -2,7 +2,31 @@
 
 **Lcut** 是一款面向 Windows 桌面端、零外部环境依赖、一键安装与自动更新的直播录像全生命周期管理工具。它坚持**「组合可控的成熟开源能力，聚焦自身核心工作流」**原则，围绕**「多目录/极空间自由同步 → 自动字幕沉淀与长期检索 → 内置 `pi` Agent 智能搜片与高光规划 → 极速纯净片段提取 → 国内多平台发布管理」**构建高效闭环。
 
-> 当前阶段：**需求规划与技术选型阶段**（尚未进入编码开发）。
+> 当前阶段为 **Phase 0 桌面基座**。系统状态概览、任务中心与基础设置可用，其余导航对应后续规划。
+
+## 本地开发与 Windows 构建
+
+开发机使用 Windows x64、Node.js 22.13 或更高版本及 pnpm 10.32.1。安装依赖时会为 Electron 重建原生 SQLite 模块。如果本机缺少可用的预编译文件，源码重建需要 Visual Studio C++ 构建工具和 Python。最终用户运行安装版无需这些工具。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm sidecars
+pnpm sidecars --check
+pnpm dev
+```
+
+引擎拉取脚本通过 Windows 自带的 curl 与 tar 下载固定版本，先核对发布包 SHA256，再核对解压成员。开发机离线时可使用已校验的本地缓存；检查模式仅读取 `resources/bin`。
+
+```powershell
+pnpm typecheck
+pnpm test
+pnpm pack:win
+pnpm dist:win
+```
+
+核心测试使用 Electron 自带的 Node 运行时。更换 Electron 版本后执行 `pnpm rebuild`。打包默认输出到 `release`。NSIS 生成安装包、差分块映射与更新元数据，以上命令仅生成本地产物。自动更新读取本仓库的 GitHub Releases。手动发布时按 `latest.yml` 内的文件名上传安装包，上传同名追加 `.blockmap` 的块映射，并附上 `latest.yml`。
+
+设置页可以指定其他盘符。重启后会打开所选目录下的 `lcut.db`，选择空目录会初始化新库，切回原目录可以继续使用原有数据。凭证密文存于同一数据库，解密依赖当前 Windows 用户的系统加密环境。默认向量维度为 512，全文索引使用中文分词并跟随字幕编辑和删除操作同步更新。
 
 ## 核心特性规划
 

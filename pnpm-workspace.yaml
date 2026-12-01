@@ -1,0 +1,5 @@
+nodeLinker: hoisted
+onlyBuiltDependencies:
+  - electron
+  - better-sqlite3
+  - esbuild

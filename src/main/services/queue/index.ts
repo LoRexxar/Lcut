@@ -1,0 +1,142 @@
+import { and, asc, count, desc, eq, sql } from 'drizzle-orm'
+import type { Store } from '../../db'
+import { jobs } from '../../db/schema'
+
+type Job = typeof jobs.$inferSelect
+type Handler = {
+  concurrency: number
+  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal) => Promise<void>
+}
+
+export class JobQueue {
+  private readonly active = new Map<number, Promise<void>>()
+  private readonly stopSignal = new AbortController()
+  private started = false
+
+  constructor(
+    private db: Store['orm'],
+    private handlers: Record<string, Handler>,
+    private changed: () => void,
+  ) {}
+
+  start() {
+    if (this.started) return
+    this.started = true
+    // 被进程中断的尝试不消耗失败重试预算。
+    this.db
+      .update(jobs)
+      .set({
+        status: 'pending',
+        progress: 0,
+        attempts: sql`max(0, attempts - 1)`,
+        updatedAt: Date.now(),
+      })
+      .where(eq(jobs.status, 'running'))
+      .run()
+    this.schedule()
+  }
+
+  list() {
+    return this.db.select().from(jobs).orderBy(desc(jobs.id)).all()
+  }
+
+  enqueue(type: string, payload: unknown = {}, maxAttempts = 3, priority = 0) {
+    if (!Object.hasOwn(this.handlers, type)) throw new Error('未注册此任务类型')
+    const row = this.db
+      .insert(jobs)
+      .values({
+        type,
+        payloadJson: JSON.stringify(payload),
+        maxAttempts,
+        priority,
+      })
+      .returning()
+      .get()
+    this.changed()
+    this.schedule()
+    return row.id
+  }
+
+  retry(id: number) {
+    const result = this.db
+      .update(jobs)
+      .set({
+        status: 'pending',
+        attempts: 0,
+        progress: 0,
+        lastError: null,
+        updatedAt: Date.now(),
+      })
+      .where(and(eq(jobs.id, id), eq(jobs.status, 'failed')))
+      .run()
+    if (!result.changes) throw new Error('只能重试失败的任务')
+    this.changed()
+    this.schedule()
+  }
+
+  private schedule() {
+    if (!this.started || this.stopSignal.signal.aborted) return
+    for (const [type, handler] of Object.entries(this.handlers)) {
+      const running = this.db
+        .select({ n: count() })
+        .from(jobs)
+        .where(and(eq(jobs.type, type), eq(jobs.status, 'running')))
+        .get()!
+      const free = handler.concurrency - running.n
+      if (free <= 0) continue
+      const pending = this.db
+        .select()
+        .from(jobs)
+        .where(and(eq(jobs.type, type), eq(jobs.status, 'pending')))
+        .orderBy(desc(jobs.priority), asc(jobs.id))
+        .limit(free)
+        .all()
+      for (const job of pending) {
+        const attempts = job.attempts + 1
+        this.update(job.id, { status: 'running', attempts, progress: 0 })
+        const task = Promise.resolve()
+          .then(() => this.execute({ ...job, attempts, status: 'running' }, handler))
+          .finally(() => {
+            this.active.delete(job.id)
+            this.schedule()
+          })
+        this.active.set(job.id, task)
+      }
+    }
+  }
+
+  private update(id: number, fields: Partial<Job>) {
+    this.db
+      .update(jobs)
+      .set({ ...fields, updatedAt: Date.now() })
+      .where(eq(jobs.id, id))
+      .run()
+    this.changed()
+  }
+
+  private async execute(job: Job, handler: Handler) {
+    const signal = this.stopSignal.signal
+    try {
+      signal.throwIfAborted()
+      await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
+      signal.throwIfAborted()
+    } catch (error) {
+      if (signal.aborted) {
+        this.update(job.id, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
+      } else {
+        this.update(job.id, {
+          status: job.attempts < job.maxAttempts ? 'pending' : 'failed',
+          lastError: error instanceof Error ? error.message : String(error),
+          progress: 0,
+        })
+      }
+      return
+    }
+    this.update(job.id, { status: 'succeeded', progress: 100, lastError: null })
+  }
+
+  async stop() {
+    this.stopSignal.abort()
+    await Promise.all(this.active.values())
+  }
+}
