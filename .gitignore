@@ -1,0 +1,65 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build & Electron packaging outputs
+out/
+dist/
+build/
+release/
+*.tsbuildinfo
+
+# Bundled large native sidecar binaries (fetched via scripts/fetch-sidecars.ts)
+resources/bin/
+!resources/bin/.gitkeep
+
+# Local runtime data, SQLite databases, models & caches
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+models/
+.cache/
+temp/
+tmp/
+logs/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+cookies.json
+*.cookie
+
+# Media & subtitle test samples
+*.mp4
+*.flv
+*.ts
+*.mkv
+*.mov
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.srt
+*.ass
+*.vtt
+
+# Coverage & test artifacts
+coverage/
+test-results/
+playwright-report/
+
+# IDE & OS
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
