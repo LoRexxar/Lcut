@@ -328,7 +328,7 @@ function Detail({
     </dialog>
   )
 }
-export function LibraryPage({ jobs }: { jobs: Job[] }) {
+export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
     [rows, setRows] = useState<Recording[]>([]),
     [selected, select] = useState<Recording>(),
@@ -419,6 +419,7 @@ export function LibraryPage({ jobs }: { jobs: Job[] }) {
               </small>
             </div>
             <button onClick={() => select(r)}>详情与字幕</button>
+            <button onClick={() => viewClip(r.id)}>查看与提取</button>
           </div>
         ))}
         {!rows.length && <p>当前筛选下没有录像。可在上方添加目录并扫描。</p>}

@@ -42,20 +42,26 @@ export class JobQueue {
   }
 
   enqueue(type: string, payload: unknown = {}, maxAttempts = 3, priority = 0) {
+    return this.enqueueBatch(type, [payload], maxAttempts, priority)[0]
+  }
+
+  enqueueBatch(type: string, payloads: unknown[], maxAttempts = 3, priority = 0) {
     if (!Object.hasOwn(this.handlers, type)) throw new Error('未注册此任务类型')
-    const row = this.db
+    const rows = this.db
       .insert(jobs)
-      .values({
-        type,
-        payloadJson: JSON.stringify(payload),
-        maxAttempts,
-        priority,
-      })
-      .returning()
-      .get()
+      .values(
+        payloads.map((payload) => ({
+          type,
+          payloadJson: JSON.stringify(payload),
+          maxAttempts,
+          priority,
+        })),
+      )
+      .returning({ id: jobs.id })
+      .all()
     this.changed()
     this.schedule()
-    return row.id
+    return rows.map((row) => row.id)
   }
 
   retry(id: number) {

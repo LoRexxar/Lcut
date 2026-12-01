@@ -12,7 +12,7 @@ function highlight(text: string, terms: string[]) {
     .split(new RegExp('(' + escaped.join('|') + ')', 'ig'))
     .map((part, i) => (words.has(part.toLocaleLowerCase()) ? <mark key={i}>{part}</mark> : part))
 }
-export function SearchPage() {
+export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) => void }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
     [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
     [from, start] = useState(''),
@@ -111,9 +111,7 @@ export function SearchPage() {
               </div>
             ))}
           </details>
-          <button disabled title="下一阶段开放">
-            查看与提取
-          </button>
+          <button onClick={() => viewClip(h.recordingId, h.cue.startMs)}>查看与提取</button>
         </article>
       ))}
     </div>

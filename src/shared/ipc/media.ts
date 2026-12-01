@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
 const endpoint = z.object({
@@ -14,6 +15,7 @@ const endpoint = z.object({
 })
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
 export const mediaInputs = {
+  ...clipInputs,
   directories: z.undefined(),
   chooseFolder: z.undefined(),
   saveDirectory: z.object({
@@ -100,7 +102,7 @@ export type MediaConfig = {
   quietSeconds: number
 }
 export type ModelStatus = { ready: boolean; bytes: number; total: number }
-export interface MediaResults {
+export interface MediaResults extends ClipResults {
   directories: Directory[]
   chooseFolder: string | null
   saveDirectory: void

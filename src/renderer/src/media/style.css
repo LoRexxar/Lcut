@@ -146,6 +146,149 @@
 .search-form {
   grid-template-columns: minmax(160px, 1fr) 135px auto;
 }
+.clip-title {
+  padding: 0;
+}
+.clip-title h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.clip-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(220px, 1fr);
+  gap: 14px;
+}
+.clip-player,
+.clip-cues {
+  min-width: 0;
+  overflow: hidden;
+}
+.screen {
+  aspect-ratio: 16 / 9;
+  background: #15201b;
+  display: grid;
+  place-items: center;
+  color: #e4eadf;
+}
+.screen video {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.transport {
+  padding: 12px 14px;
+}
+.transport strong,
+.workbench time {
+  font-variant-numeric: tabular-nums;
+}
+.transport strong {
+  font-size: 18px;
+}
+.transport select,
+.clip-options select {
+  background: white;
+  border: 1px solid #b9c5ba;
+  padding: 5px;
+  border-radius: 5px;
+}
+.clip-track {
+  position: relative;
+  margin-top: 9px;
+  height: 9px;
+  background: #e8ebe5;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.clip-track i {
+  position: absolute;
+  top: 0;
+  height: 4px;
+  background: #517c44;
+}
+.clip-track .selection {
+  top: 5px;
+  height: 4px;
+  background: #9b660c;
+}
+.scrub {
+  width: 100%;
+  accent-color: #50783d;
+  cursor: pointer;
+}
+.clip-cues {
+  display: flex;
+  flex-direction: column;
+}
+.clip-cues header {
+  display: flex;
+  justify-content: space-between;
+}
+.clip-cue-scroll {
+  overflow: auto;
+  flex: 1 1 0;
+  min-height: 140px;
+  padding: 0 10px;
+}
+.clip-cue-scroll p {
+  padding: 10px;
+}
+.clip-cue {
+  padding: 8px 6px;
+  border-bottom: 1px solid #e2e8dc;
+}
+.clip-cue[aria-current='true'] {
+  background: #e9f2dc;
+  border-left: 3px solid #63834d;
+}
+.clip-cue .cue-jump {
+  display: block;
+  width: 100%;
+  height: auto;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 3px;
+  white-space: pre-wrap;
+}
+.cue-jump time {
+  display: block;
+  color: #506946;
+  font-size: 11px;
+}
+.clip-cue .buttons button {
+  font-size: 11px;
+  padding: 2px 6px;
+  min-height: 24px;
+}
+.clip-fields {
+  display: grid;
+  grid-template-columns: minmax(110px, 2fr) 1fr 1fr auto;
+  align-items: end;
+  gap: 8px;
+}
+.clip-options {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 0 4px;
+}
+.workbench code,
+.workbench small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.transport small {
+  display: inline;
+}
+.asset-row {
+  align-items: start;
+}
+.asset-row > div:first-child {
+  flex: 1 1 260px;
+}
 .search-filters {
   grid-column: 1/-1;
 }

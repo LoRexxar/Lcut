@@ -1,4 +1,4 @@
-import { dialog, type BrowserWindow } from 'electron'
+import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 import type { Store } from '../db'
 import { readFile, writeFile } from 'node:fs/promises'
 import type { SidecarManager } from '../sidecars/manager'
@@ -11,6 +11,11 @@ import { SubtitleSearch } from './search'
 import { Vault } from './vault'
 import type { JobQueue } from './queue'
 import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
+import { spawn } from 'node:child_process'
+import { extname } from 'node:path'
+import { access } from 'node:fs/promises'
+import { MediaServer, nativeContainer } from './media-server'
+import { Extractor, type ClipJob } from './extractor'
 import type { Job } from '../../shared/ipc'
 
 type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
@@ -44,6 +49,12 @@ export function createMedia(
     () => settings.read().quietSeconds * 1000,
     (id) => enqueue('scan', { id }),
   )
+  const source = (id: number) => library.source(id)
+  const extractor = new Extractor(db, dataDir, tools, source)
+  const server = new MediaServer(tools, async (id) => {
+    const path = await source(id)
+    return path ? { path, ...extractor.recording(id) } : null
+  })
   const index = () => {
     if (settings.read().embedding.baseUrl) enqueue('embed')
   }
@@ -58,6 +69,10 @@ export function createMedia(
       .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
+    extract: {
+      concurrency: 1,
+      run: (job, p, s) => extractor.run(JSON.parse(job.payloadJson) as ClipJob, p, s),
+    },
     scan: { concurrency: 1, run: (job, p, s) => library.scan(JSON.parse(job.payloadJson).id, p, s) },
     model: { concurrency: 1, run: (_job, p, s) => model.download(p, s) },
     embed: { concurrency: 1, run: (_job, p, s) => search.index(p, s) },
@@ -83,6 +98,73 @@ export function createMedia(
     },
   }
   const methods: Methods = {
+    async playback(id) {
+      const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
+      const path = await source(id)
+      return {
+        title,
+        durationMs,
+        videoCodec,
+        audioCodec,
+        url: path ? server.url(id) : null,
+        remux: !!path && !nativeContainer(path),
+      }
+    },
+    clips: (id) => extractor.list(id),
+    async extract(input) {
+      const jobs = await extractor.plan(input)
+      return queue().enqueueBatch('extract', jobs, 1)
+    },
+    async attachClip({ recordingId, clipId }) {
+      const r = await dialog.showOpenDialog(window(), {
+        title: '回挂外部精剪成片',
+        properties: ['openFile'],
+        filters: [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'flv', 'ts', 'avi', 'webm', 'm4v'] }],
+      })
+      if (r.canceled) return false
+      if (!/\.(mp4|mov|mkv|flv|ts|avi|webm|m4v)$/i.test(r.filePaths[0])) throw new Error('请选择视频文件')
+      await extractor.attach(recordingId, clipId ?? null, r.filePaths[0])
+      return true
+    },
+    async assetAction({ id, action }) {
+      if (action === 'remove') return extractor.remove(id)
+      const { path } = extractor.asset(id)
+      if (action === 'copy') return clipboard.writeText(path)
+      await access(path)
+      if (action === 'reveal') return shell.showItemInFolder(path)
+      const { editor } = extractor.settings()
+      if (!editor) {
+        const error = await shell.openPath(path)
+        if (error) throw new Error(error)
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const app = spawn(editor, [path], { detached: true, stdio: 'ignore', shell: false })
+          app.once('error', reject)
+          app.once('spawn', () => {
+            app.unref()
+            resolve()
+          })
+        })
+      }
+    },
+    clipSettings: () => extractor.settings(),
+    async clipPreference({ key, reset }) {
+      if (reset) return extractor.preference(key, '')
+      const r = await dialog.showOpenDialog(
+        window(),
+        key === 'editor'
+          ? {
+              title: '选择外部剪辑软件',
+              properties: ['openFile'],
+              filters: [{ name: '应用程序', extensions: ['exe'] }],
+            }
+          : { title: '选择默认片段导出目录', properties: ['openDirectory', 'createDirectory'] },
+      )
+      if (r.canceled) return extractor.settings()
+      if (key === 'editor' && extname(r.filePaths[0]).toLowerCase() !== '.exe')
+        throw new Error('请选择可执行程序')
+      return extractor.preference(key, r.filePaths[0])
+    },
     directories: () => library.directories(),
     async chooseFolder() {
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
@@ -176,12 +258,13 @@ export function createMedia(
     handlers,
     methods,
     start: () =>
-      Promise.all(
-        library
+      Promise.all([
+        server.start(),
+        ...library
           .directories()
           .filter((d) => d.watchEnabled && d.enabled)
           .map((d) => library.watchDirectory(d.id)),
-      ),
-    stop: () => library.stop(),
+      ]),
+    stop: () => Promise.all([server.stop(), library.stop()]),
   }
 }

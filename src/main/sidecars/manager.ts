@@ -1,4 +1,4 @@
-import { execFile, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
@@ -52,6 +52,41 @@ export class SidecarManager {
 
   run(name: BinaryName, args: readonly string[], timeout = 15_000, signal?: AbortSignal) {
     return this.invoke(binaries[name].file, args, timeout, signal)
+  }
+
+  streamFFmpeg(args: string[], signal: AbortSignal) {
+    signal.throwIfAborted()
+    if (this.closing) throw new Error('引擎管理器正在退出')
+    const child = spawn(
+      join(this.directory, binaries.ffmpeg.file),
+      ['-nostdin', '-hide_banner', '-loglevel', 'error', ...args],
+      {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+    let errorText = ''
+    child.stderr.setEncoding('utf8').on('data', (text) => {
+      errorText = (errorText + text).slice(-8192)
+    })
+    const closed = new Promise<void>((resolve) => child.once('close', resolve))
+    this.children.set(child, closed)
+    const abort = () => {
+      child.kill()
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    const done = new Promise<void>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', (code) => {
+        if (signal.aborted) reject(signal.reason)
+        else if (code !== 0) reject(new Error(errorText.trim() || 'FFmpeg 退出码 ' + code))
+        else resolve()
+      })
+    }).finally(() => {
+      signal.removeEventListener('abort', abort)
+      this.children.delete(child)
+    })
+    return { stdout: child.stdout, done }
   }
 
   async inspect(): Promise<BinaryStatus[]> {

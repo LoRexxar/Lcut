@@ -30,6 +30,7 @@ import type { Desktop, Job, Overview, Settings } from '../../shared/ipc'
 import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
+import { Clips, ClipPreferences } from './media/Clips'
 import { MediaSettingsPage } from './media/Settings'
 import './media/style.css'
 
@@ -63,6 +64,7 @@ const jobNames: Record<string, string> = {
   asr: '语音转字幕',
   model: '下载离线模型',
   embed: '建立语义索引',
+  extract: '片段提取',
 }
 const engineLabels = {
   ffmpeg: '音视频处理',
@@ -223,6 +225,12 @@ function Tasks({
 
 function App() {
   const [page, setPage] = useState<Page>('系统状态概览')
+  const [clip, setClip] = useState<{ id: number; ms: number; visit: number }>()
+  function viewClip(id: number, ms = 0) {
+    setClip((previous) => ({ id, ms, visit: (previous?.visit ?? 0) + 1 }))
+    setNotice('')
+    setPage('片段提取')
+  }
   const [info, setInfo] = useState<Overview>()
   const [settings, setSettings] = useState<Settings>()
   const [jobs, setJobs] = useState<Job[]>([])
@@ -355,8 +363,30 @@ function App() {
               cancel={(id) => void action(() => api.media('cancel', id))}
             />
           )}
-          {page === '录像库' && <LibraryPage jobs={jobs} />}
-          {page === '字幕搜索' && <SearchPage />}
+          {page === '录像库' && <LibraryPage jobs={jobs} viewClip={viewClip} />}
+          {page === '字幕搜索' && <SearchPage viewClip={viewClip} />}
+          {clip && (
+            <div hidden={page !== '片段提取'}>
+              <Clips
+                key={clip.visit}
+                active={page === '片段提取'}
+                recordingId={clip.id}
+                startMs={clip.ms}
+                jobs={jobs}
+                choose={() => setPage('录像库')}
+              />
+            </div>
+          )}
+          {page === '片段提取' && !clip && (
+            <section className="panel empty">
+              <Scissors />
+              <h3>选择要提取的录像</h3>
+              <p>从录像库打开原片，或从字幕命中位置开始。</p>
+              <button className="primary" onClick={() => setPage('录像库')}>
+                选择录像
+              </button>
+            </section>
+          )}
           {page === '设置' && settings && (
             <section className="panel settings">
               <header>
@@ -430,7 +460,8 @@ function App() {
             </section>
           )}
           {page === '设置' && <MediaSettingsPage jobs={jobs} />}
-          {!['录像库', '字幕搜索', '设置', '任务中心', '系统状态概览'].includes(page) && (
+          {page === '设置' && <ClipPreferences />}
+          {!['录像库', '字幕搜索', '片段提取', '设置', '任务中心', '系统状态概览'].includes(page) && (
             <section className="panel empty">
               <CircleDashed />
               <h3>{page}将在后续阶段开放</h3>
