@@ -1,3 +1,6 @@
+import { libraryPolicies } from './policies'
+import { localPath } from '../sync/storage'
+import { sourceInput, type Source, type RemoteSource } from '../source'
 import { createHash } from 'node:crypto'
 import { open, readdir, stat, realpath, mkdir, readFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -92,7 +95,8 @@ export class Library {
     private nas?: {
       ready: (recording: number, dir: number, state: AsrReadiness) => void
       match: (size: number, hash: string, signal: AbortSignal) => Promise<number | undefined>
-      source: (id: number, hydrate: boolean) => Promise<string | null>
+      source: (id: number, hydrate: boolean, locationId?: number) => Promise<string | null>
+      stream?: (id: number, locationId: number, hydrate: boolean) => Promise<RemoteSource | null>
     },
   ) {}
 
@@ -100,7 +104,7 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT id,name,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,
-      watch_enabled watchEnabled,enabled FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY id`,
+      watch_enabled watchEnabled,enabled,priority FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
       )
       .all() as Directory[]
     return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled }))
@@ -419,10 +423,10 @@ export class Library {
       v.work = undefined
     }
   }
-  private async probe(path: string, hash: string, signal: AbortSignal) {
+  private async probe(path: Source, hash: string, signal: AbortSignal) {
     const raw = await this.tools.run(
       'ffprobe',
-      ['-v', 'error', '-of', 'json', '-show_streams', '-show_format', path],
+      ['-v', 'error', '-of', 'json', '-show_streams', '-show_format', ...sourceInput(path)],
       60000,
       signal,
     )
@@ -452,8 +456,9 @@ export class Library {
         '-v',
         'error',
         '-y',
+        ...(typeof path === 'string' ? [] : sourceInput(path).slice(0, 2)),
         '-i',
-        path,
+        typeof path === 'string' ? path : path.url,
         '-frames:v',
         '1',
         '-vf',
@@ -475,7 +480,13 @@ export class Library {
       thumb,
     }
   }
-  list(f: Params<'recordings'>): Recording[] {
+  list(f: Params<'recordings'>, limit = 50): Recording[] {
+    const order = {
+      newest: 'recorded_at DESC,r.id DESC',
+      oldest: 'recorded_at ASC,r.id ASC',
+      largest: 'file_size DESC,r.id DESC',
+      title: 'title COLLATE NOCASE,r.id DESC',
+    }[f.sort ?? 'newest']
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
@@ -484,7 +495,8 @@ export class Library {
       FROM recordings r WHERE (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations l WHERE l.recording_id=r.id AND l.directory_id=@dir))
       AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)
       AND (@q='' OR instr(lower(title||' '||coalesce(tags_json,'')||' '||coalesce(category,'')||' '||coalesce(streamer_name,'')),lower(@q))>0)
-      ORDER BY recorded_at DESC,r.id DESC LIMIT 50 OFFSET @offset`,
+      AND (@category='' OR category=@category) AND (@from IS NULL OR recorded_at>=@from) AND (@until IS NULL OR recorded_at<@until)
+      ORDER BY ${order} LIMIT @limit OFFSET @offset`,
       )
       .all({
         dir: f.directoryId ?? null,
@@ -492,6 +504,10 @@ export class Library {
         stream: f.streamer ?? '',
         status: f.status ?? '',
         q: f.keyword ?? '',
+        category: f.category ?? '',
+        from: f.from ?? null,
+        until: f.until ?? null,
+        limit,
         offset: f.offset ?? 0,
       }) as (Omit<Recording, 'tags'> & { tags: string; path: string | null })[]
     return rows.map(({ path, tags, ...r }) => ({
@@ -524,35 +540,56 @@ export class Library {
     }
   }
   async source(id: number, hydrate = true) {
+    const result = await this.pick(id, hydrate, false)
+    return typeof result === 'string' ? result : null
+  }
+  async pick(id: number, hydrate = true, stream = true): Promise<Source | null> {
     for (const v of this.residents.values()) if (v.partial === id) return v.path
+    const { readPolicy } = libraryPolicies(this.db)
     const rows = this.db
       .prepare(
-        `SELECT l.id,d.path,l.relative_path file,l.observed_size size,l.observed_mtime mtime FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.recording_id=? AND l.state='present' AND d.kind='local' ORDER BY d.enabled DESC`,
+        `SELECT l.id,d.path,d.kind,l.relative_path file,l.observed_size size,l.observed_mtime mtime
+      FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+      WHERE l.recording_id=? AND l.state='present' AND d.enabled
+      ORDER BY d.is_cache,
+      CASE WHEN ?='local_first' THEN d.kind='local' WHEN ?='zspace_first' THEN d.kind='zspace' ELSE 0 END DESC,
+      d.priority DESC,l.verified_at IS NOT NULL DESC,l.id`,
       )
-      .all(id) as { id: number; path: string; file: string; size: number | null; mtime: number | null }[]
+      .all(id, readPolicy, readPolicy) as {
+      id: number
+      path: string
+      kind: string
+      file: string
+      size: number | null
+      mtime: number | null
+    }[]
     for (const r of rows) {
-      const path = join(r.path, r.file)
-      try {
-        const s = await stat(path)
-        if (s.isFile() && (r.size === null || (s.size === r.size && s.mtimeMs === r.mtime))) return path
-        this.db
-          .prepare("UPDATE recording_locations SET state='missing' WHERE id=? AND state='present'")
-          .run(r.id)
-      } catch (error) {
-        if (missing(error))
-          this.db
-            .prepare("UPDATE recording_locations SET state='missing' WHERE id=? AND state='present'")
-            .run(r.id)
-        if (
-          !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EBUSY', 'EIO', 'ENODEV', 'ENXIO', 'UNKNOWN'].includes(
-            (error as NodeJS.ErrnoException).code ?? '',
-          )
-        )
-          throw error
+      if (r.kind === 'zspace') {
+        const path = await this.nas?.source(id, hydrate, r.id)
+        if (path) return path
+        const remote = stream && (await this.nas?.stream?.(id, r.id, hydrate))
+        if (remote) return remote
+        continue
       }
+      try {
+        const path = await localPath(r.path, r.file)
+        const handle = await open(path, 'r')
+        try {
+          const st = await handle.stat()
+          if (st.isFile() && (r.size === null || (st.size === r.size && st.mtimeMs === r.mtime))) return path
+        } finally {
+          await handle.close()
+        }
+      } catch (error) {
+        if (!missing(error)) continue
+      }
+      this.db
+        .prepare(
+          "UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=? AND state='present'",
+        )
+        .run(r.id)
     }
-    return this.nas?.source(id, hydrate) ?? null
+    return null
   }
   private saveProbe(id: number, hash: string, meta: Awaited<ReturnType<Library['probe']>>) {
     this.db
@@ -561,7 +598,7 @@ export class Library {
       )
       .run(hash, meta.duration, meta.video, meta.audio, meta.width, meta.height, meta.fps, meta.thumb, id)
   }
-  async hydrate(id: number, path: string, hash: string, s: AbortSignal) {
+  async hydrate(id: number, path: Source, hash: string, s: AbortSignal) {
     this.saveProbe(id, hash, await this.probe(path, hash, s))
   }
 }

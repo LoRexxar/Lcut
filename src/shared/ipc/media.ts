@@ -3,6 +3,7 @@ import { publishInputs, type PublishResults } from './publish'
 import { asrEngine, agentInputs, type AgentResults } from './agent'
 import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
+import { managementInputs, recordingFilter, type ManagementResults } from './management'
 import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
@@ -12,6 +13,7 @@ export const mediaInputs = {
   ...agentInputs,
   ...nasInputs,
   ...clipInputs,
+  ...managementInputs,
   subtitleInit: z.undefined(),
   fillSubtitles: z.undefined(),
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
@@ -29,12 +31,7 @@ export const mediaInputs = {
   removeDirectory: id,
   scan: id,
   scanLibrary: id.optional(),
-  recordings: filters.extend({
-    storage: z.enum(['local_only', 'synced', 'nas_only']).optional(),
-    keyword: short.optional(),
-    status: short.optional(),
-    offset: z.number().int().nonnegative().optional(),
-  }),
+  recordings: recordingFilter.extend({ offset: z.number().int().nonnegative().optional() }),
   metadata: z.object({
     id,
     title: short.min(1),
@@ -90,7 +87,7 @@ export type InitState = {
 }
 export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
-export type Directory = Required<Params<'saveDirectory'>>
+export type Directory = Required<Params<'saveDirectory'>> & { priority?: number }
 export type Recording = {
   syncStatus: SyncStatus
   id: number
@@ -127,7 +124,12 @@ export type MediaConfig = {
   quietSeconds: number
 }
 export type ModelStatus = { bundled: boolean; ready: boolean; bytes: number; total: number }
-export interface MediaResults extends PublishResults, AgentResults, ClipResults, NasResults {
+export interface MediaResults
+  extends PublishResults,
+    AgentResults,
+    ClipResults,
+    NasResults,
+    ManagementResults {
   subtitleInit: InitState
   fillSubtitles: void
   readWaiting: void

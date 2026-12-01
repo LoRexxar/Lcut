@@ -1,13 +1,16 @@
+import { sourceExtension, sourceInput, type Source as MediaSource } from './source'
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { open } from 'node:fs/promises'
 import { extname } from 'node:path'
+import { Readable } from 'node:stream'
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import { pipeline } from 'node:stream/promises'
 import type { AddressInfo } from 'node:net'
 import type { SidecarManager } from '../sidecars/manager'
 
-type Source = { path: string; audioCodec: string | null; durationMs: number }
-export const nativeContainer = (path: string) => ['.mp4', '.mov'].includes(extname(path).toLowerCase())
+type Source = { path: MediaSource; audioCodec: string | null; durationMs: number }
+export const nativeContainer = (path: MediaSource) => ['.mp4', '.mov'].includes(sourceExtension(path))
 
 function byteRange(value: string, size: number) {
   const m = /^bytes=(\d*)-(\d*)$/.exec(value)
@@ -77,7 +80,28 @@ export class MediaServer {
       return
     }
     if (res.destroyed) return
-    if (nativeContainer(src.path)) {
+    if (nativeContainer(src.path) && typeof src.path !== 'string') {
+      const controller = new AbortController()
+      res.once('close', () => controller.abort())
+      const remote = await fetch(src.path.url, {
+        method: req.method,
+        signal: controller.signal,
+        headers: {
+          Authorization: src.path.authorization,
+          ...(req.headers.range && { Range: req.headers.range }),
+        },
+      })
+      for (const header of ['content-length', 'content-range', 'accept-ranges']) {
+        const value = remote.headers.get(header)
+        if (value) res.setHeader(header, value)
+      }
+      res.setHeader('Content-Type', sourceExtension(src.path) === '.mov' ? 'video/quicktime' : 'video/mp4')
+      res.writeHead(remote.status)
+      if (remote.body) await pipeline(Readable.fromWeb(remote.body as NodeReadableStream), res)
+      else res.end()
+      return
+    }
+    if (typeof src.path === 'string' && nativeContainer(src.path)) {
       const file = await open(src.path, 'r')
       try {
         const { size } = await file.stat()
@@ -119,8 +143,9 @@ export class MediaServer {
     const proc = this.tools.streamFFmpeg(
       [
         ...(start > 0 ? ['-ss', String(start)] : []),
+        ...sourceInput(src.path).slice(0, -1),
         '-i',
-        src.path,
+        sourceInput(src.path).at(-1)!,
         '-copyts',
         '-start_at_zero',
         '-map',
@@ -131,7 +156,7 @@ export class MediaServer {
         'copy',
         '-c:a',
         copyAudio ? 'copy' : 'aac',
-        ...(src.audioCodec === 'aac' && extname(src.path).toLowerCase() === '.ts'
+        ...(src.audioCodec === 'aac' && sourceExtension(src.path) === '.ts'
           ? ['-bsf:a', 'aac_adtstoasc']
           : []),
         '-avoid_negative_ts',

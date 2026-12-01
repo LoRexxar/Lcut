@@ -1,3 +1,5 @@
+import { LibraryManagement } from './library/management'
+import type { Card } from '../../shared/ipc/agent'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
@@ -104,11 +106,14 @@ export function createMedia(
   const schedule = (type: 'sync' | 'pull', task: SyncTask) => enqueue(type, task, true)
   const deferredSync = new Set<number>()
   let recordingNotice: NodeJS.Timeout | undefined
-  function onReady(id: number, state: AsrReadiness) {
+  function recordingsChanged() {
     recordingNotice ??= setTimeout(() => {
       recordingNotice = undefined
       window()?.webContents.send('recordings-changed')
     }, 120)
+  }
+  function onReady(id: number, state: AsrReadiness) {
+    recordingsChanged()
     if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
 
     const engine = aiSettings.read().autoAsr
@@ -133,7 +138,8 @@ export function createMedia(
         if (!state.partial) sync.trigger('after_ready', id, dir, job)
       },
       match: (size, hash, s) => sync.matchRemote(size, hash, s),
-      source: (id, hydrate) => sync.direct(id, hydrate),
+      source: (id, hydrate, locationId) => sync.direct(id, hydrate, locationId),
+      stream: (id, locationId, hydrate) => sync.stream(id, locationId, hydrate),
     },
   )
   const sync = new Sync(
@@ -158,7 +164,7 @@ export function createMedia(
     for (const id of ids)
       queueAsr({ id, engine: engine === 'off' ? aiSettings.read().defaultAsr : engine }, !manual)
   }
-  const source = (id: number) => library.source(id)
+  const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source)
   const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
   const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
@@ -187,11 +193,32 @@ export function createMedia(
     db,
     settings,
     request,
-    async (id) => !!(await library.source(id, false)),
+    async (id) => !!(await library.pick(id, false)),
     index,
   )
-  const agentTools = new AgentTools(insights, search, storage, extractor, queue, (id) =>
-    schedule('pull', { action: 'pull', id }),
+  const subs = new Subtitles(db, index)
+  const management = new LibraryManagement(
+    db,
+    library,
+    sync,
+    dataDir,
+    {
+      asr: (id, engine) => queueAsr({ id, engine: engine ?? aiSettings.read().defaultAsr }),
+      summary: queueSummary,
+      sync: schedule,
+    },
+    (path) => shell.trashItem(path),
+    recordingsChanged,
+    subs,
+  )
+  const agentTools = new AgentTools(
+    insights,
+    search,
+    storage,
+    extractor,
+    queue,
+    (id) => schedule('pull', { action: 'pull', id }),
+    management,
   )
   const sessions = new PiSessions(dataDir, aiSettings, agentTools, (e) =>
     window()?.webContents.send('agent-changed', e),
@@ -201,7 +228,6 @@ export function createMedia(
     else sync.trigger('after_asr', id)
     if (aiSettings.read().autoSummary) queueSummary(id)
   }
-  const subs = new Subtitles(db, index)
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
   const restoreStatus = (id: number, fallback: string) =>
     db
@@ -211,6 +237,33 @@ export function createMedia(
       .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
+    library_manage: {
+      concurrency: 1,
+      async run(job, progress, signal) {
+        const { session, card, proposal, snapshot } = JSON.parse(job.payloadJson) as {
+          session: string
+          card: string
+          proposal: Card['proposal']
+          snapshot?: string
+        }
+        const previous = db
+          .prepare('SELECT result FROM agent_decisions WHERE card=? AND session=?')
+          .get(card, session) as { result: string | null } | undefined
+        if (!previous || previous.result) return
+        progress(5)
+        const result =
+          proposal.kind === 'batch_manage' || proposal.kind === 'dedupe_cleanup'
+            ? await management.runApproved(proposal, snapshot, signal)
+            : null
+        if (!result) throw new Error('未知的录像治理操作')
+        db.prepare('UPDATE agent_decisions SET result=? WHERE card=? AND session=?').run(
+          JSON.stringify(result),
+          card,
+          session,
+        )
+        window()?.webContents.send('agent-changed', { id: session })
+      },
+    },
     publish: { concurrency: 1, run: (j, p, s) => publisher.run(j, p, s) },
     ai_summary: {
       concurrency: 1,
@@ -254,13 +307,24 @@ export function createMedia(
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
         try {
-          const local = await library.source(id)
+          const src = await library.pick(id, false)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
-          const lines = local
-            ? await asr.run(local, duration, engine, p, signal)
-            : await asr.runRemote(await sync.asrRemote(id, signal), engine, p, signal, (d) =>
-                db.prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?').run(d, id),
-              )
+          if (!src) throw new Error('原片离线，请检查录像目录或极空间连接')
+          const path = typeof src === 'string' && !duration ? await library.pick(id) : src
+          const lines =
+            typeof path === 'string'
+              ? await asr.run(
+                  path,
+                  Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id)),
+                  engine,
+                  p,
+                  signal,
+                )
+              : await asr.runRemote(path ?? (await sync.asrRemote(id, signal)), engine, p, signal, (d) =>
+                  db
+                    .prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?')
+                    .run(d, id),
+                )
           signal.throwIfAborted()
           db.transaction(() => {
             subs.save(id, engine === 'offline' ? 'sensevoice' : engine, lines, job.id)
@@ -403,7 +467,7 @@ export function createMedia(
     aiList: () => sessions.list(),
     aiLoad: (id) => sessions.load(id),
     aiDelete: (id) => sessions.remove(id),
-    aiSend: (x) => sessions.send(x.id, x.text),
+    aiSend: (x) => sessions.send(x.id, x.text, x.recordingIds),
     aiAbort: (id) => sessions.abort(id),
     aiDecide: (x) => sessions.decide(x.session, x.card, x.confirm),
     nasOverview: async () => ({
@@ -557,6 +621,18 @@ export function createMedia(
         ...remote.map((d) => schedule('sync', { action: 'scan', id: d.id })),
       ]
     },
+    directoryPriorities: () => management.directories(),
+    setDirectoryPriority: ({ id, priority }) => management.priority(id, priority),
+    libraryPolicies: () => management.policies(),
+    setLibraryPolicies: (p) => management.setPolicies(p),
+    librarySelect: (q) => management.select(q),
+    libraryBatchPreview: (ids) => management.preview(ids),
+    libraryBatch: (p) =>
+      p.action.type === 'delete'
+        ? management.runApproved({ kind: 'batch_manage', input: p }, p.snapshot, AbortSignal.timeout(900000))
+        : management.batch(p, AbortSignal.timeout(900000)),
+    libraryDuplicates: () => management.duplicates(AbortSignal.timeout(180000)),
+    libraryDedupe: (p) => management.cleanup(p, AbortSignal.timeout(900000)),
     recordings: (q) => library.list(q),
     metadata: (r) => library.edit(r),
     thumbnail: (id) => library.thumbnail(id),

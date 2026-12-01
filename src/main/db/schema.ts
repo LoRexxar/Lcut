@@ -9,6 +9,7 @@ export const agentDecisions = sqliteTable('agent_decisions', {
   status: text('status').notNull(),
   jobs: text('jobs').notNull(),
   draft: text('draft'),
+  result: text('result'),
 })
 export const evictionJournal = sqliteTable('eviction_journal', {
   locationId: integer('location_id').primaryKey(),
@@ -44,6 +45,7 @@ export const storageDirectories = sqliteTable('storage_directories', {
   defaultCategory: text('default_category'),
   watchEnabled: integer('watch_enabled', { mode: 'boolean' }).notNull().default(false),
   indexOnly: integer('index_only', { mode: 'boolean' }).notNull().default(false),
+  priority: integer('priority').notNull().default(0),
   isCache: integer('is_cache', { mode: 'boolean' }).notNull().default(false),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
 })

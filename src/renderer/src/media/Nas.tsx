@@ -1,3 +1,4 @@
+import { DirectoryPriorities } from './Management'
 import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Job } from '../../../shared/ipc'
@@ -586,6 +587,10 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
           }}
         />
       )}
+      <details className="nas-browser">
+        <summary>目录优先级与策略</summary>
+        <DirectoryPriorities />
+      </details>
       <NasDirectories
         connections={overview.connections}
         directories={overview.directories}

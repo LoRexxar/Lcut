@@ -136,7 +136,7 @@ export class Storage {
     return (
       this.db
         .prepare(
-          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled FROM storage_directories WHERE kind='zspace' ORDER BY id`,
+          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,priority FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
         )
         .all() as NasDir[]
     ).map((d) => ({ ...d, indexOnly: !!d.indexOnly, enabled: !!d.enabled }))

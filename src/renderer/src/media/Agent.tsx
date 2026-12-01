@@ -1,3 +1,5 @@
+import { ResultSummary, actionLabels, sizeLabel } from './Management'
+import type { RecordingSelection } from '../../../shared/ipc/management'
 import {
   Sparkles,
   Square,
@@ -66,7 +68,23 @@ export function AgentPreferences() {
     </section>
   )
 }
-const actionName = { extract: '片段提取草案', pull: '极空间拉取草案', publish: '平台文案草案' }
+const actionName = {
+  extract: '片段提取草案',
+  pull: '极空间拉取草案',
+  publish: '平台文案草案',
+  highlights: '高光草案',
+  batch_manage: '批量治理草案',
+  dedupe_cleanup: '去重清理草案',
+}
+const confirmation = {
+  extract: '确认提取',
+  pull: '确认拉取',
+  publish: '保存文案',
+  highlights: '保存高光',
+  batch_manage: '确认执行',
+  dedupe_cleanup: '确认清理',
+}
+
 type Links = { jobStatus: (id: number) => string; tasks: () => void; clip: (id: number, ms?: number) => void }
 function ProposalCard({
   card,
@@ -80,6 +98,8 @@ function ProposalCard({
   copy: (s: string) => void
 }) {
   const p = card.proposal
+  const risk = p.kind === 'dedupe_cleanup' || (p.kind === 'batch_manage' && p.input.action.type === 'delete')
+  const recordingId = 'recordingId' in p.input ? p.input.recordingId : undefined
   return (
     <section className="ai-card">
       <header>
@@ -95,7 +115,76 @@ function ProposalCard({
           {{ pending: '待确认', confirmed: '已确认', ignored: '已忽略' }[card.status]}
         </Pill>
       </header>
-      <small>录像 #{p.input.recordingId}</small>
+      {recordingId !== undefined && <small>录像 #{recordingId}</small>}
+      {p.kind === 'highlights' && <p>{p.input.highlights.map((h) => h.title).join('、')}</p>}
+      {p.kind === 'batch_manage' && (
+        <>
+          <p>
+            {actionLabels[p.input.action.type]} · {card.batchPreview?.total ?? p.input.recordingIds.length}{' '}
+            条录像
+          </p>
+          <small>
+            {card.batchPreview?.recordings
+              .slice(0, 10)
+              .map((r) => '#' + r.id + ' ' + r.title)
+              .join('、')}
+          </small>
+          {p.input.action.type === 'metadata' && (
+            <small>
+              {[
+                p.input.action.streamerName && '主播 → ' + p.input.action.streamerName,
+                p.input.action.category && '分类 → ' + p.input.action.category,
+                p.input.action.tags &&
+                  { append: '追加标签', replace: '覆盖标签', remove: '移除标签' }[p.input.action.tags.mode] +
+                    ' ' +
+                    p.input.action.tags.values.join('、'),
+                p.input.action.addTags?.length && '追加 ' + p.input.action.addTags.join('、'),
+                p.input.action.removeTags?.length && '移除 ' + p.input.action.removeTags.join('、'),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </small>
+          )}
+          {p.input.action.type === 'asr' && (
+            <small>
+              {p.input.action.engine ?? '默认语音引擎'} ·{' '}
+              {p.input.action.force ? '重跑已有字幕' : '跳过已有字幕'}
+            </small>
+          )}
+          {p.input.action.type === 'backup' && <small>目标极空间目录 #{p.input.action.directoryId}</small>}
+          {p.input.action.type === 'delete' && (
+            <p className="form-error">
+              {p.input.action.mode === 'records'
+                ? '移除录像记录与字幕。原始文件保留。'
+                : '本地副本进入 Windows 回收站，极空间副本直接删除。'}
+              {card.batchPreview &&
+                ' 涉及 ' + card.batchPreview.local + ' 份本地、' + card.batchPreview.zspace + ' 份远端副本。'}
+            </p>
+          )}
+        </>
+      )}
+      {p.kind === 'dedupe_cleanup' && (
+        <>
+          <p className="form-error">极空间副本将直接删除。本地副本移入回收站。</p>
+          {card.dedupePreview?.map((group) => (
+            <div className="duplicate-copy" key={group.keep.id}>
+              <div>
+                <b>
+                  保留 · {group.keep.directory} / {group.keep.file}
+                </b>
+                {group.remove.map((r) => (
+                  <small key={r.id}>
+                    清理 · {r.directory} / {r.file}
+                  </small>
+                ))}
+                <small>预计移出 {sizeLabel(group.bytes)}</small>
+              </div>
+            </div>
+          ))}
+        </>
+      )}
+      {card.result && <ResultSummary result={card.result} />}
+
       {p.kind === 'extract' && (
         <>
           <p>
@@ -128,8 +217,8 @@ function ProposalCard({
       <div className="buttons">
         {card.status === 'pending' ? (
           <>
-            <button className="primary" onClick={() => decide(card, true)}>
-              {{ extract: '确认提取', pull: '确认拉取', publish: '保存文案' }[p.kind]}
+            <button className={risk ? 'danger' : 'primary'} onClick={() => decide(card, true)}>
+              {confirmation[p.kind]}
             </button>
             <button onClick={() => decide(card, false)}>忽略</button>
           </>
@@ -140,13 +229,13 @@ function ProposalCard({
             </button>
           )
         )}
-        <button
-          onClick={() =>
-            links.clip(p.input.recordingId, p.kind === 'extract' ? p.input.ranges[0].startMs : 0)
-          }
-        >
-          查看录像
-        </button>
+        {recordingId !== undefined && (
+          <button
+            onClick={() => links.clip(recordingId, p.kind === 'extract' ? p.input.ranges[0].startMs : 0)}
+          >
+            查看录像
+          </button>
+        )}
       </div>
     </section>
   )
@@ -185,7 +274,7 @@ function Message({ m }: { m: ChatItem }) {
     </div>
   )
 }
-export function AgentPage(links: Links) {
+export function AgentPage(links: Links & { selection: RecordingSelection[]; clearSelection: () => void }) {
   const [rows, setRows] = useState<SessionRow[]>([]),
     [id, select] = useState(''),
     [view, show] = useState<SessionView>(),
@@ -283,7 +372,11 @@ export function AgentPage(links: Links) {
       setText('')
       setSending(target)
       try {
-        await media('aiSend', { id: target, text: msg })
+        await media('aiSend', {
+          id: target,
+          text: msg,
+          recordingIds: links.selection.slice(0, 500).map((r) => r.id),
+        })
       } catch (e) {
         setText((current) => current || msg)
         throw e
@@ -387,6 +480,26 @@ export function AgentPage(links: Links) {
           )}
           <div ref={bottom} />
         </div>
+        {!drafts && links.selection.length > 0 && (
+          <div className="ai-selection">
+            <b>已附带 {Math.min(500, links.selection.length)} 条录像</b>
+            <small>
+              {links.selection
+                .slice(0, 5)
+                .map((r) => '#' + r.id + ' ' + r.title)
+                .join(' · ')}
+              {links.selection.length > 5 ? ' …' : ''}
+            </small>
+            <div className="buttons">
+              {['帮我按标题整理主播和分类', '检查并清理重复副本', '筛选未转写录像批量转写'].map((text) => (
+                <button key={text} onClick={() => setText(text)}>
+                  {text}
+                </button>
+              ))}
+              <button onClick={links.clearSelection}>移除已选上下文</button>
+            </div>
+          </div>
+        )}
         {!drafts && (
           <form
             className="ai-input"

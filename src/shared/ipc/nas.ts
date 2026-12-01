@@ -67,7 +67,7 @@ export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials' | 'cle
 }
 export type NasDiagnostic = { protocol: 'SMB' | 'WebDAV'; ok: boolean; message: string }
 export type NasFolder = { name: string; path: string }
-export type NasDir = Required<NasInput<'nasDirSave'>>
+export type NasDir = Required<NasInput<'nasDirSave'>> & { priority?: number }
 export type Rule = Required<NasInput<'ruleSave'>>
 export type Location = {
   id: number

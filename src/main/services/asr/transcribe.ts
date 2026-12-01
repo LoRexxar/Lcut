@@ -124,7 +124,11 @@ export class Transcriber {
     private agent?: AgentSettings,
   ) {}
   async runRemote(
-    remote: { url: string; authorization: string; cache: (dir: string) => Promise<string> },
+    remote: {
+      url: string
+      authorization: string
+      cache: (dir: string, signal?: AbortSignal) => Promise<string>
+    },
     engine: 'audio' | 'offline' | 'cloud',
     progress: (n: number) => void,
     signal: AbortSignal,
@@ -146,7 +150,7 @@ export class Transcriber {
         await extract(['-headers', 'Authorization: ' + remote.authorization + '\r\n', '-i', remote.url])
       } catch {
         signal.throwIfAborted()
-        await extract(['-i', await remote.cache(temp)])
+        await extract(['-i', await remote.cache(temp, signal)])
       }
       const duration = Math.round(
         1000 *

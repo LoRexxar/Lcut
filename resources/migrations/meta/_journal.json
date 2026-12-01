@@ -43,6 +43,13 @@
       "when": 1796112000002,
       "tag": "0005_publish_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796112000003,
+      "tag": "0006_library_management",
+      "breakpoints": true
     }
   ]
 }

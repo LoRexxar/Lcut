@@ -1,3 +1,5 @@
+import { BatchEditor, DedupePanel, DirectoryPriorities, sizeLabel } from './Management'
+import type { RecordingSelection } from '../../../shared/ipc/management'
 import { LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
@@ -385,10 +387,12 @@ export function LibraryPage({
   jobs,
   viewClip,
   openNas,
+  openAgent,
 }: {
   jobs: Job[]
   viewClip: (id: number) => void
   openNas: () => void
+  openAgent: (rows: RecordingSelection[]) => void
 }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
     [connections, setConnections] = useState<Connection[]>([]),
@@ -400,7 +404,19 @@ export function LibraryPage({
     localStorage.getItem('lcut.libraryView') === 'list' ? 'list' : 'grid',
   )
   const [manage, setManage] = useState(false)
-  const [directoryTab, setDirectoryTab] = useState<'local' | 'remote'>('local')
+  const [directoryTab, setDirectoryTab] = useState<'local' | 'remote' | 'priority'>('local')
+  const [selection, choose] = useState<Record<number, RecordingSelection>>({})
+  const [batch, setBatch] = useState(false),
+    [dedupe, setDedupe] = useState(false)
+  const chosen = Object.values(selection)
+  function toggle(row: Recording, checked: boolean) {
+    choose((prev) => {
+      const next = { ...prev }
+      if (checked) next[row.id] = row
+      else delete next[row.id]
+      return next
+    })
+  }
   const { act, busy } = useActions()
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
@@ -448,6 +464,7 @@ export function LibraryPage({
           </span>
         </div>
         <div className="buttons">
+          <button onClick={() => setDedupe(true)}>去重清理</button>
           <button onClick={() => setManage(true)}>
             <FolderOpen />
             录像目录管理
@@ -467,18 +484,62 @@ export function LibraryPage({
           </button>
         </div>
       </div>
+      <div className="library-selection media-row">
+        <div className="buttons">
+          <button
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                const { offset: _, ...filter } = query
+                const all = await media('librarySelect', filter)
+                choose((prev) => ({ ...prev, ...Object.fromEntries(all.map((r) => [r.id, r])) }))
+                notify('已选中当前筛选下的 ' + all.length + ' 条录像', 'good')
+              })
+            }
+          >
+            全选当前筛选结果
+          </button>
+          {chosen.length > 0 && <button onClick={() => choose({})}>清空选择</button>}
+        </div>
+        {chosen.length > 0 && (
+          <small>
+            {chosen.length} 条已选 · {sizeLabel(chosen.reduce((n, r) => n + (r.size ?? 0), 0))}
+          </small>
+        )}
+      </div>
+      {chosen.length > 0 && (
+        <div className="bulk-bar" aria-label="批量操作栏">
+          <div>
+            <b>已选 {chosen.length} 条</b>
+            <small>{sizeLabel(chosen.reduce((n, r) => n + (r.size ?? 0), 0))}</small>
+          </div>
+          <div className="buttons">
+            <button className="primary" onClick={() => setBatch(true)}>
+              批量管理
+            </button>
+            <button onClick={() => openAgent(chosen)}>交给 AI 批量整理</button>
+          </div>
+        </div>
+      )}
+      {batch && (
+        <BatchEditor rows={chosen} remote={remote} close={() => setBatch(false)} refresh={refreshDirs} />
+      )}
+      {dedupe && <DedupePanel close={() => setDedupe(false)} refresh={refreshDirs} />}
       {manage && (
         <Drawer title="录像目录管理" close={() => setManage(false)}>
           <Segments
             choices={[
               ['local', '本地目录'],
               ['remote', '极空间目录'],
+              ['priority', '优先策略'],
             ]}
             value={directoryTab}
             change={setDirectoryTab}
             label="录像目录类型"
           />
-          {directoryTab === 'local' ? (
+          {directoryTab === 'priority' ? (
+            <DirectoryPriorities />
+          ) : directoryTab === 'local' ? (
             <Directories rows={dirs} refresh={refreshDirs} />
           ) : (
             <NasDirectories
@@ -581,6 +642,14 @@ export function LibraryPage({
       <div className={'recordings ' + view}>
         {rows.map((r) => (
           <article className="recording" key={r.id}>
+            <label className="record-check" title={'选择 ' + r.title}>
+              <input
+                type="checkbox"
+                aria-label={'选择 ' + r.title}
+                checked={Object.hasOwn(selection, r.id)}
+                onChange={(e) => toggle(r, e.target.checked)}
+              />
+            </label>
             <button className="frame" aria-label={'打开录像 ' + r.title} onClick={() => viewClip(r.id)}>
               <Cover r={r} />
               <span className="format">{r.format.toUpperCase()}</span>

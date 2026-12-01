@@ -1,3 +1,4 @@
+import { sourceExtension, sourceInput, type Source } from '../source'
 import { randomUUID } from 'node:crypto'
 import { mkdir, stat, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join } from 'node:path'
@@ -20,7 +21,7 @@ export class Extractor {
     private db: Store['sqlite'],
     private dataDir: string,
     private tools: SidecarManager,
-    private source: (id: number) => Promise<string | null>,
+    private source: (id: number) => Promise<Source | null>,
   ) {}
 
   private overrides(): Partial<ClipSettings> {
@@ -53,12 +54,12 @@ export class Extractor {
     return row
   }
   async plan(input: ExtractInput): Promise<ClipJob[]> {
-    const { durationMs } = this.recording(input.recordingId)
     const path = await this.source(input.recordingId)
     if (!path) throw new Error('原片离线，请先恢复本地副本')
+    const { durationMs } = this.recording(input.recordingId)
     const directory = input.directory || this.settings().directory
     if (!isAbsolute(directory)) throw new Error('导出目录必须是绝对路径')
-    const original = extname(path).toLowerCase()
+    const original = sourceExtension(path)
     let ext = '.mp4'
     if (input.mode === 'lossless') {
       if (original === '.mov') ext = '.mov'
@@ -71,7 +72,7 @@ export class Extractor {
             'stream=codec_type,codec_name',
             '-of',
             'json',
-            path,
+            ...sourceInput(path),
           ]),
         ).streams as { codec_type: string; codec_name: string }[]
         const video = tracks.find((track) => track.codec_type === 'video')
@@ -151,8 +152,9 @@ export class Extractor {
         [
           '-y',
           ...(job.startMs ? ['-ss', String(job.startMs / 1000)] : []),
+          ...sourceInput(src).slice(0, -1),
           '-i',
-          src,
+          sourceInput(src).at(-1)!,
           '-t',
           String(seconds),
           '-map',

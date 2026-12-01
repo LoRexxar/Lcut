@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { clipInputs } from './clips'
 import type { PublicEndpoint } from './media'
+import { batchPlan, dedupePlan, type BatchPreview, type BatchResult } from './management'
 import { endpoint } from './endpoint'
 
 const id = z.number().int().positive()
@@ -47,6 +48,12 @@ export const proposalSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('extract'), input: extractProposal }),
   z.object({ kind: z.literal('pull'), input: pullProposal }),
   z.object({ kind: z.literal('publish'), input: publishProposal }),
+  z.object({ kind: z.literal('batch_manage'), input: batchPlan }),
+  z.object({ kind: z.literal('dedupe_cleanup'), input: dedupePlan }),
+  z.object({
+    kind: z.literal('highlights'),
+    input: z.object({ recordingId: id, highlights: z.array(highlightSchema).min(1).max(100) }),
+  }),
 ])
 export type Proposal = z.infer<typeof proposalSchema>
 export type Card = {
@@ -54,6 +61,14 @@ export type Card = {
   proposal: Proposal
   status: 'pending' | 'confirmed' | 'ignored'
   jobs: number[]
+  batchPreview?: BatchPreview
+  dedupePreview?: {
+    keep: { id: number; file: string; directory: string }
+    remove: { id: number; file: string; directory: string }[]
+    bytes: number
+  }[]
+  result?: BatchResult
+  snapshot?: string
 }
 export type Highlight = z.infer<typeof highlightSchema> & { id: number; source: string; status: string }
 export type Insights = { summary: string; highlights: Highlight[] }
@@ -119,7 +134,11 @@ export const agentInputs = {
   aiCreate: z.undefined(),
   aiDelete: session,
   aiLoad: session,
-  aiSend: z.object({ id: session, text: z.string().trim().min(1).max(32000) }),
+  aiSend: z.object({
+    id: session,
+    text: z.string().trim().min(1).max(32000),
+    recordingIds: z.array(id).max(500).optional(),
+  }),
   aiAbort: session,
   aiDecide: z.object({ session, card: z.uuid(), confirm: z.boolean() }),
   insights: id,

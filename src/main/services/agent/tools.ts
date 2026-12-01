@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
+import { batchPlan, dedupePlan, recordingQuery } from '../../../shared/ipc/management'
+import type { LibraryManagement } from '../library/management'
 import { mediaInputs } from '../../../shared/ipc/media'
 import {
   extractProposal,
@@ -45,8 +47,13 @@ export class AgentTools {
     private extractor: Pick<Extractor, 'plan'>,
     private queue: () => JobQueue,
     private pull: (id: number) => number,
+    private management: LibraryManagement,
   ) {}
+  selection(ids: number[]) {
+    return ids.length ? this.management.preview(ids).recordings : []
+  }
   private validate(proposal: Proposal) {
+    if (proposal.kind === 'batch_manage' || proposal.kind === 'dedupe_cleanup') return
     const record = this.insights.recording(proposal.input.recordingId)
     if (proposal.kind === 'pull' && record.syncStatus !== 'nas_only')
       throw new Error('此录像当前并非仅存于极空间')
@@ -65,13 +72,63 @@ export class AgentTools {
     )
       throw new Error('成片与录像不匹配')
   }
-  definitions() {
+  definitions(userText = '') {
     const insights = this.insights
     const propose = (proposal: Proposal) => {
       this.validate(proposal)
       return { id: randomUUID(), proposal, status: 'pending', jobs: [] } satisfies Card
     }
     return [
+      tool(
+        'query_recordings',
+        '按目录、存储状态、主播、分类、转写状态、关键词、时间和排序查询录像，最多 200 条',
+        recordingQuery,
+        ({ limit, ...filter }) => this.management.query(filter, limit),
+      ),
+      tool(
+        'scan_duplicates',
+        '只读扫描全库精确和疑似重复副本，返回保留建议和预计释放空间',
+        z.strictObject({}),
+        (_, signal) => this.management.duplicates(signal ?? AbortSignal.timeout(180000)),
+      ),
+      tool(
+        'propose_batch_manage',
+        '提请用户确认批量治理。只有用户明确要求删除时才可生成删除草案',
+        batchPlan,
+        (input) => {
+          if (
+            input.action.type === 'delete' &&
+            (!/删除|移除|移入回收站/.test(userText) ||
+              /不要.{0,12}(?:删|移除)|禁止删|不删除|仅检查/.test(userText))
+          )
+            throw new Error('只有用户在此轮明确要求删除时才可生成删除草案')
+          const batchPreview = this.management.preview(input.recordingIds)
+          if (!batchPreview.total) throw new Error('所选录像不存在')
+          return {
+            ...propose({ kind: 'batch_manage', input }),
+            batchPreview,
+            snapshot:
+              input.action.type === 'delete' ? this.management.snapshot(input.recordingIds) : undefined,
+          } satisfies Card
+        },
+      ),
+      tool(
+        'propose_dedupe_cleanup',
+        '用去重扫描提供的副本 ID 生成需人工确认的清理草案，每组必须明确保留副本',
+        dedupePlan,
+        (input) => {
+          if (!/清理|删除|移除/.test(userText) || /不要.*(?:删|清理)|禁止删|不删除|仅检查/.test(userText))
+            throw new Error('先向用户展示只读去重建议')
+          return {
+            ...propose({ kind: 'dedupe_cleanup', input }),
+            dedupePreview: this.management.describeDedupe(input),
+            snapshot: this.management.snapshot(
+              input.groups.flatMap((g) => [g.keepLocationId, ...g.deleteLocationIds]),
+              true,
+            ),
+          } satisfies Card
+        },
+      ),
       tool(
         'search_subtitles',
         '跨录像检索字幕，from 和 until 为 Unix 毫秒时间',
@@ -125,12 +182,9 @@ export class AgentTools {
       ),
       tool(
         'save_highlights',
-        '保存有字幕依据的高光候选，评分 0 至 100',
+        '生成高光草案，用户确认后保存，评分 0 至 100',
         z.strictObject({ recordingId: id, highlights: candidates.min(1) }),
-        (x) => {
-          insights.write(x.recordingId, 'pi_agent', x.highlights)
-          return { saved: true }
-        },
+        (input) => propose({ kind: 'highlights', input }),
       ),
       tool('propose_extract_clips', '生成需用户确认的片段提取草案，默认无损', extractProposal, (input) =>
         propose({ kind: 'extract', input }),
@@ -156,9 +210,11 @@ export class AgentTools {
   }
   decision(session: string, card: Card): Card {
     const row = this.insights.db
-      .prepare('SELECT status,jobs FROM agent_decisions WHERE session=? AND card=?')
-      .get(session, card.id) as { status: Card['status']; jobs: string } | undefined
-    return row ? { ...card, status: row.status, jobs: JSON.parse(row.jobs) } : card
+      .prepare('SELECT status,jobs,result FROM agent_decisions WHERE session=? AND card=?')
+      .get(session, card.id) as { status: Card['status']; jobs: string; result: string | null } | undefined
+    if (!row) return card
+    const result = row.result ? (JSON.parse(row.result) as Card['result']) : undefined
+    return { ...card, status: row.status, jobs: [...JSON.parse(row.jobs), ...(result?.jobs ?? [])], result }
   }
   async decide(session: string, card: Card, confirm: boolean) {
     const current = this.decision(session, card)
@@ -170,11 +226,22 @@ export class AgentTools {
       const prior = this.decision(session, card)
       if (prior.status !== 'pending') return prior
       if (confirm) this.validate(p)
-      const ids = jobs
-        ? this.queue().enqueueBatch('extract', jobs, 1)
-        : confirm && p.kind === 'pull'
-          ? [this.pull(p.input.recordingId)]
-          : []
+      if (confirm && p.kind === 'highlights')
+        this.insights.write(p.input.recordingId, 'pi_agent', p.input.highlights)
+      const ids =
+        confirm && (p.kind === 'batch_manage' || p.kind === 'dedupe_cleanup')
+          ? [
+              this.queue().enqueue(
+                'library_manage',
+                { session, card: card.id, proposal: p, snapshot: card.snapshot },
+                1,
+              ),
+            ]
+          : jobs
+            ? this.queue().enqueueBatch('extract', jobs, 1)
+            : confirm && p.kind === 'pull'
+              ? [this.pull(p.input.recordingId)]
+              : []
       const result: Card = { ...card, status: confirm ? 'confirmed' : 'ignored', jobs: ids }
       this.insights.db
         .prepare('INSERT INTO agent_decisions(card,session,status,jobs,draft) VALUES(?,?,?,?,?)')

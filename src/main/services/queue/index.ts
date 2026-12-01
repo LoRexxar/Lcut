@@ -66,7 +66,7 @@ export class JobQueue {
       this.schedule()
     }
     // 投稿在外层事务中同时写台账和队列，事务提交后再调度。
-    if (type === 'publish') queueMicrotask(notify)
+    if (type === 'publish' || type === 'library_manage' || type === 'asr') queueMicrotask(notify)
     else notify()
     return rows.map((row) => row.id)
   }
@@ -124,13 +124,15 @@ export class JobQueue {
           ),
         )
         .orderBy(
-          desc(jobs.priority),
           ...(type === 'asr'
             ? [
+                sql`coalesce((SELECT max(d.priority) FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+                  WHERE l.recording_id=json_extract(${jobs.payloadJson}, '$.id') AND l.state='present' AND d.enabled AND NOT d.is_cache),0) DESC`,
+                sql`CASE WHEN json_extract(${jobs.payloadJson}, '$.automatic')=1 THEN 0 ELSE ${jobs.priority} END DESC`,
                 sql`(SELECT recorded_at FROM recordings WHERE id=json_extract(${jobs.payloadJson}, '$.id')) DESC`,
                 sql`json_extract(${jobs.payloadJson}, '$.id') DESC`,
               ]
-            : []),
+            : [desc(jobs.priority)]),
           asc(jobs.id),
         )
         .limit(free)

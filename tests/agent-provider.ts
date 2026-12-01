@@ -64,37 +64,77 @@ export async function modelEndpoint() {
       step = 'abort'
     } else {
       const responses = messages.slice(last + 1).filter((m: { role: string }) => m.role === 'tool')
-      const turns: [string, unknown][] = prompt.includes('文案')
+      const textResult = (m: { content: unknown }) =>
+        typeof m.content === 'string'
+          ? m.content
+          : (m.content as { text: string }[]).map((c) => c.text).join('')
+      const turns: [string, unknown][] = prompt.includes('批量治理测试')
         ? [
+            ['query_recordings', { limit: 60, sort: 'newest' }],
             [
-              'propose_publish_drafts',
-              {
-                recordingId: 1,
-                drafts: [
-                  {
-                    platform: 'bilibili',
-                    title: '逆转时刻',
-                    description: '一起回看这次逆转。',
-                    tags: ['赛事'],
-                  },
-                ],
-              },
+              'propose_batch_manage',
+              { recordingIds: [1], action: { type: 'metadata', category: 'AI 验收分类', addTags: ['赛事'] } },
             ],
           ]
-        : prompt.includes('拉取')
+        : prompt.includes('清理重复副本')
           ? [
-              ['get_library_status', { recordingId: 1 }],
-              ['propose_nas_pull', { recordingId: 1 }],
-            ]
-          : [
-              ['search_subtitles', { query: '逆转', mode: 'keyword' }],
-              ['read_transcript_window', { recordingId: 1, startMs: 0, endMs: 1500 }],
-              ['save_highlights', { recordingId: 1, highlights: [highlight] }],
+              ['scan_duplicates', {}],
               [
-                'propose_extract_clips',
-                { recordingId: 1, ranges: [{ title: '逆转', startMs: 100, endMs: 900 }], subtitles: true },
+                'propose_dedupe_cleanup',
+                {
+                  groups: responses.length
+                    ? JSON.parse(textResult(responses[0]))
+                        .filter((g: { kind: string }) => g.kind === 'exact')
+                        .slice(0, 1)
+                        .map((g: { copies: { id: number; kind: string }[] }) => {
+                          const keep = g.copies.find((c) => c.kind !== 'zspace')!
+                          return {
+                            kind: 'exact',
+                            keepLocationId: keep.id,
+                            deleteLocationIds: g.copies.filter((c) => c.kind === 'zspace').map((c) => c.id),
+                          }
+                        })
+                    : [],
+                },
               ],
             ]
+          : prompt.includes('仅检查删除建议')
+            ? [['propose_batch_manage', { recordingIds: [1], action: { type: 'delete', mode: 'records' } }]]
+            : prompt.includes('文案')
+              ? [
+                  [
+                    'propose_publish_drafts',
+                    {
+                      recordingId: 1,
+                      drafts: [
+                        {
+                          platform: 'bilibili',
+                          title: '逆转时刻',
+                          description: '一起回看这次逆转。',
+                          tags: ['赛事'],
+                        },
+                      ],
+                    },
+                  ],
+                ]
+              : prompt.includes('拉取')
+                ? [
+                    ['get_library_status', { recordingId: 1 }],
+                    ['propose_nas_pull', { recordingId: 1 }],
+                  ]
+                : [
+                    ['search_subtitles', { query: '逆转', mode: 'keyword' }],
+                    ['read_transcript_window', { recordingId: 1, startMs: 0, endMs: 1500 }],
+                    ['save_highlights', { recordingId: 1, highlights: [highlight] }],
+                    [
+                      'propose_extract_clips',
+                      {
+                        recordingId: 1,
+                        ranges: [{ title: '逆转', startMs: 100, endMs: 900 }],
+                        subtitles: true,
+                      },
+                    ],
+                  ]
       if (responses.length < turns.length) {
         ;[name, args] = turns[responses.length]
         name = 'lcut_' + name

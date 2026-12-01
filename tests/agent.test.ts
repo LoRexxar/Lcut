@@ -162,9 +162,12 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     )
     assert.equal(JSON.parse(calls[0].result!)[0].recordingId, 1)
     assert.match(calls[1].result!, /星河逆转/)
+    assert.ok(!(await m.insights(1)).highlights.some((h) => h.source === 'pi_agent'))
+    const highlightCard = calls[2].card!
+    await m.aiDecide({ session: s.id, card: highlightCard.id, confirm: true })
     assert.ok((await m.insights(1)).highlights.some((h) => h.source === 'pi_agent'))
     assert.equal(queue.list().filter((j) => j.type === 'extract').length, 0)
-    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 7)
+    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 11)
     const restored = services(),
       other = restored.methods
     const card = (await other.aiLoad(s.id)).items.at(-2)!.card!
@@ -185,6 +188,37 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const draft = (await m.aiLoad(s.id)).items.findLast((i) => i.card)!.card!
     await m.aiDecide({ session: s.id, card: draft.id, confirm: true })
     assert.equal((await m.aiDrafts(undefined)).length, 1)
+    await m.aiSend({ id: s.id, text: '批量治理测试', recordingIds: [1] })
+    const batch = (await m.aiLoad(s.id)).items.findLast(
+      (i) => i.card?.proposal.kind === 'batch_manage',
+    )!.card!
+    assert.notEqual((await m.recordings({}))[0].category, 'AI 验收分类')
+    const approvedBatch = await m.aiDecide({ session: s.id, card: batch.id, confirm: true })
+    await wait(() => queue.list().some((j) => j.id === approvedBatch.jobs[0] && j.status === 'succeeded'))
+    const batchResult = await m.aiDecide({ session: s.id, card: batch.id, confirm: true })
+    assert.deepEqual(batchResult.jobs, approvedBatch.jobs)
+    assert.equal(batchResult.result?.succeeded, 1)
+    assert.equal((await m.recordings({}))[0].category, 'AI 验收分类')
+    await m.aiSend({ id: s.id, text: '仅检查删除建议' })
+    assert.equal(
+      (await m.aiLoad(s.id)).items.filter((i) => i.card?.proposal.kind === 'batch_manage').length,
+      1,
+    )
+    await m.aiSend({ id: s.id, text: '检查并清理重复副本' })
+    const refused = (await m.aiLoad(s.id)).items.findLast(
+      (i) => i.card?.proposal.kind === 'dedupe_cleanup',
+    )!.card!
+    assert.equal((await m.aiDecide({ session: s.id, card: refused.id, confirm: false })).status, 'ignored')
+    assert.equal((await m.aiDecide({ session: s.id, card: refused.id, confirm: true })).status, 'ignored')
+    assert.equal((await m.recordings({}))[0].syncStatus, 'synced')
+    await m.aiSend({ id: s.id, text: '检查并清理重复副本' })
+    const cleanup = (await m.aiLoad(s.id)).items.findLast(
+      (i) => i.card?.proposal.kind === 'dedupe_cleanup',
+    )!.card!
+    const executed = await m.aiDecide({ session: s.id, card: cleanup.id, confirm: true })
+    await wait(() => queue.list().some((j) => j.id === executed.jobs[0] && j.status === 'succeeded'))
+    assert.equal((await m.aiDecide({ session: s.id, card: cleanup.id, confirm: true })).result?.succeeded, 1)
+    assert.equal((await m.recordings({}))[0].syncStatus, 'local_only')
     const advertised = http.calls.find((c) => c.model === 'chat')!.tools
     assert.deepEqual(
       [...new Set(http.calls.filter((c) => c.step.startsWith('lcut_')).map((c) => c.step))].sort(),

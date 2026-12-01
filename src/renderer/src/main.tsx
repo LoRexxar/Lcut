@@ -1,3 +1,4 @@
+import type { RecordingSelection } from '../../shared/ipc/management'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -89,6 +90,7 @@ const jobNames: Record<string, string> = {
   embed: '建立语义索引',
   extract: '片段提取',
   sync: '极空间同步与归档',
+  library_manage: '录像库批量治理',
   pull: '拉取极空间缓存',
   ai_summary: 'AI 摘要与高光',
 }
@@ -300,6 +302,7 @@ function Tasks({
 }
 
 function App() {
+  const [agentSelection, setAgentSelection] = useState<RecordingSelection[]>([])
   const [page, setPage] = useState<Page>('系统状态概览')
   const content = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -494,6 +497,10 @@ function App() {
           {page === '录像库' && (
             <LibraryPage
               jobs={jobs}
+              openAgent={(rows) => {
+                setAgentSelection(rows)
+                setPage('AI 助手')
+              }}
               viewClip={viewClip}
               openNas={() => {
                 setCategory('极空间与同步')
@@ -621,6 +628,8 @@ function App() {
           )}
           {page === 'AI 助手' && (
             <AgentPage
+              selection={agentSelection}
+              clearSelection={() => setAgentSelection([])}
               jobStatus={(id) => {
                 const job = jobs.find((j) => j.id === id)
                 return job ? labels[job.status as keyof typeof labels] : ''

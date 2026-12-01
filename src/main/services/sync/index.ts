@@ -1,7 +1,9 @@
+import { libraryPolicies } from '../library/policies'
+import type { RemoteSource } from '../source'
 import type { WaitingFile } from '../../../shared/ipc/media'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, stat, lstat, rename, unlink } from 'node:fs/promises'
+import { mkdir, stat, lstat, open, realpath, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, posix } from 'node:path'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
@@ -134,6 +136,73 @@ export class Sync {
     return d.kind === 'zspace'
       ? (await this.storage.connect(d.connectionId!, d.path, s)).fs
       : d.path.replaceAll('\\', '/')
+  }
+  async safeReplica(l: Pick<Location, 'directoryId' | 'kind' | 'file'>, signal: AbortSignal, hash: boolean) {
+    const dir = this.dir(l.directoryId)
+    const file = relPath(l.file)
+    if (!file) throw new Error('副本路径为空')
+    if (dir.kind !== 'zspace') {
+      const path = await localPath(dir.path, file)
+      const st = await lstat(path)
+      if (!st.isFile()) throw new Error('副本不是普通文件')
+      const handle = await open(path, 'r')
+      await handle.close()
+      return {
+        identity: 'local:' + (await realpath(path)).toLowerCase(),
+        size: st.size,
+        mtime: st.mtimeMs,
+        hash: hash ? await fingerprint(path, st.size) : null,
+        path,
+        fs: null,
+        file,
+      }
+    }
+    const connected = await this.storage.connect(dir.connectionId!, dir.path, signal)
+    const fs = connected.fs
+    const item = await this.rc.stat(fs, file, signal)
+    if (!item || item.IsDir) throw new Error('远端副本不存在')
+    if (!hash) {
+      const body = await this.rc.read(fs, file, signal, { start: 0, end: 0 })
+      await body.cancel()
+    }
+    const connection = this.storage.connections().find((c) => c.id === dir.connectionId)!
+    const root =
+      connected.protocol === 'SMB'
+        ? smbRoot(connection).replaceAll('\\', '/').toLowerCase()
+        : connection.webdavUrl.replace(/\/+$/, '')
+    const full = [dir.path, file].filter(Boolean).join('/')
+    const identity = 'remote:' + root + '/' + full.normalize('NFC').toLowerCase()
+    let localIdentity: string | null = null
+    if (connected.protocol === 'SMB') {
+      try {
+        localIdentity = 'local:' + (await realpath(await localPath(smbRoot(connection), full))).toLowerCase()
+      } catch (error) {
+        if (
+          !['ENOENT', 'EACCES', 'EPERM', 'UNKNOWN', 'ENOTDIR', 'ENETUNREACH', 'EIO'].includes(
+            (error as NodeJS.ErrnoException).code ?? '',
+          )
+        )
+          throw error
+      }
+    }
+    return {
+      identity: localIdentity ?? identity,
+      size: item.Size,
+      mtime: Date.parse(item.ModTime),
+      hash: hash ? await this.hash(fs, file, item.Size, signal) : null,
+      path: null,
+      fs,
+      file,
+    }
+  }
+  async deleteReplica(
+    replica: Awaited<ReturnType<Sync['safeReplica']>>,
+    trash: (path: string) => Promise<void>,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted()
+    if (replica.path) await trash(replica.path)
+    else await this.rc.call('operations/deletefile', { fs: replica.fs, remote: replica.file }, signal)
   }
   private async hash(fs: string, file: string, size: number, s: AbortSignal) {
     const n = Math.min(1024 * 1024, size),
@@ -396,28 +465,75 @@ export class Sync {
     for (const f of files) bytes += (await inspect(join(f.path, relPath(f.file))))?.size ?? 0
     return bytes
   }
-  async asrRemote(id: number, signal: AbortSignal) {
-    const l = this.storage
+  private orderedLocations(id: number) {
+    const priorities = this.db.prepare('SELECT id,priority FROM storage_directories WHERE enabled').all() as {
+      id: number
+      priority: number
+    }[]
+    const priority = new Map(priorities.map((d) => [d.id, d.priority]))
+    const { readPolicy } = libraryPolicies(this.db)
+    const preferred = readPolicy === 'local_first' ? 'local' : readPolicy === 'zspace_first' ? 'zspace' : null
+    return this.storage
       .locations(id)
-      .find(
-        (l) =>
-          l.kind === 'zspace' &&
-          l.state === 'present' &&
-          this.storage.dirs().some((d) => d.id === l.directoryId && d.enabled),
+      .filter((l) => l.state === 'present' && priority.has(l.directoryId))
+      .sort(
+        (a, b) =>
+          Number(a.kind === 'cache') - Number(b.kind === 'cache') ||
+          Number(b.kind === preferred) - Number(a.kind === preferred) ||
+          priority.get(b.directoryId)! - priority.get(a.directoryId)! ||
+          Number(!!b.verifiedAt) - Number(!!a.verifiedAt) ||
+          a.id - b.id,
       )
-    if (!l) throw new Error('原片离线，请检查录像目录或极空间连接')
-    const fs = await this.fs(this.dir(l.directoryId), signal)
-    return {
-      ...(await this.rc.streamAddress(fs, l.file)),
-      cache: async (folder: string) => {
-        const name = 'source' + extname(l.file)
-        await this.rc.transfer(fs, l.file, folder, name, l.size ?? 0, null, () => {}, signal)
-        return join(folder, name)
-      },
+  }
+  async stream(
+    id: number,
+    locationId: number,
+    hydrate: boolean,
+    signal = AbortSignal.timeout(12000),
+  ): Promise<RemoteSource | null> {
+    const l = this.orderedLocations(id).find((l) => l.id === locationId && l.kind === 'zspace')
+    if (!l) return null
+    try {
+      const fs = await this.fs(this.dir(l.directoryId), signal)
+      const file = relPath(l.file)
+      const item = await this.rc.stat(fs, file, signal)
+      if (!item || item.IsDir || (l.size !== null && item.Size !== l.size)) return null
+      const stream = await this.rc.read(fs, file, signal, { start: 0, end: 0 })
+      await stream.cancel()
+      const source: RemoteSource = {
+        ...(await this.rc.streamAddress(fs, file)),
+        file,
+        cache: async (folder, cacheSignal = signal) => {
+          const name = 'source' + extname(file)
+          await this.rc.transfer(fs, file, folder, name, item.Size, null, () => {}, cacheSignal)
+          return join(folder, name)
+        },
+      }
+      if (hydrate && !this.record(id).duration)
+        await this.library.hydrate(
+          id,
+          source,
+          this.record(id).hash ?? (await this.hash(fs, file, item.Size, signal)),
+          signal,
+        )
+      return source
+    } catch (error) {
+      console.warn('远端副本不可读', l.dirName, (error as Error).message)
+      return null
     }
   }
-  async direct(id: number, hydrate = true) {
-    for (const l of this.storage.locations(id).filter((l) => l.kind === 'zspace' && l.state === 'present')) {
+  async asrRemote(id: number, signal: AbortSignal) {
+    for (const l of this.orderedLocations(id)) {
+      signal.throwIfAborted()
+      const source = await this.stream(id, l.id, false, signal)
+      if (source) return source
+    }
+    throw new Error('原片离线，请检查录像目录或极空间连接')
+  }
+  async direct(id: number, hydrate = true, locationId?: number) {
+    for (const l of this.orderedLocations(id).filter(
+      (l) => l.kind === 'zspace' && (locationId === undefined || l.id === locationId),
+    )) {
       const d = this.storage.dirs().find((d) => d.id === l.directoryId && d.enabled),
         c = d && this.storage.connections().find((c) => c.id === d.connectionId)
       if (!d || !c || c.preferProtocol === 'webdav_only') continue
@@ -435,14 +551,10 @@ export class Sync {
           if (r.hash && r.hash !== hash) continue
           if (hydrate && !r.duration) await this.library.hydrate(id, path, hash, alive)
         }
+        await (await open(path, 'r')).close()
         return path
       } catch (e) {
-        if (
-          !['ENOENT', 'EPERM', 'EACCES', 'EBUSY', 'ENOTDIR', 'UNKNOWN', 'EIO', 'ENODEV', 'ENXIO'].includes(
-            (e as NodeJS.ErrnoException).code ?? '',
-          )
-        )
-          throw e
+        console.warn('极空间直连副本不可读', l.dirName, (e as Error).message)
       }
     }
     return null
@@ -712,7 +824,7 @@ export class Sync {
         }
         return
       }
-      const locs = this.storage.locations(id).filter((l) => l.state === 'present')
+      const locs = this.orderedLocations(id)
       if (task.action === 'evict') {
         for (const l of locs.filter((l) => l.kind !== 'zspace')) await this.evict(l, s)
         return
