@@ -255,6 +255,7 @@ export function createMedia(
       })
       return r.canceled ? null : assets.import(r.filePaths[0])
     },
+    pubCoverPreview: (id) => assets.preview(id),
     async pubCover({ asset, ms }) {
       if (ms !== undefined) return assets.cover(asset, ms)
       const r = await dialog.showOpenDialog(window(), {

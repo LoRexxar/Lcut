@@ -20,6 +20,7 @@ export type Copy = z.infer<typeof copySchema>
 export type BiliOptions = z.infer<typeof biliOptions>
 export const publishInputs = {
   pubOverview: z.undefined(),
+  pubCoverPreview: id,
   pubImport: z.undefined(),
   pubCover: z.object({ asset: id, ms: z.number().int().nonnegative().optional() }),
   pubCreate: z.object({
@@ -87,6 +88,7 @@ export type Ledger = Copy & {
 export type LoginState = { state: 'idle' | 'waiting' | 'ready' | 'failed'; qr?: string; message?: string }
 export interface PublishResults {
   pubOverview: { assets: PubAsset[]; accounts: Account[]; tasks: Ledger[]; held: number[] }
+  pubCoverPreview: string | null
   pubImport: number | null
   pubCover: string | null
   pubCreate: number[]

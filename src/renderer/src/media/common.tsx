@@ -1,3 +1,4 @@
+import { notify } from '../ui'
 import { useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 export const media = window.lcut.media
@@ -13,20 +14,18 @@ export const time = (n: number) =>
     .map((value) => String(value).padStart(2, '0'))
     .join(':')
 export function useActions() {
-  const [notice, setNotice] = useState(''),
-    [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(false)
   async function act(fn: () => Promise<void>) {
     setBusy(true)
-    setNotice('')
     try {
       await fn()
     } catch (e) {
-      setNotice(String(e))
+      notify(String(e), 'bad')
     } finally {
       setBusy(false)
     }
   }
-  return { notice, setNotice, busy, act }
+  return { setNotice: (s: string) => notify(s, /^(Error|错误)|失败/.test(s) ? 'bad' : 'good'), busy, act }
 }
 export function changedJobs(jobs: Job[], types: string[]) {
   return jobs

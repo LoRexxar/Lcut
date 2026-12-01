@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Pause, Play, RotateCcw, RotateCw } from 'lucide-react'
 import type { Interval, Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
@@ -124,6 +124,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
         <input
           type="range"
           className="scrub"
+          style={{ '--played': ((drag ?? now) / info.durationMs) * 100 + '%' } as CSSProperties}
           aria-label="播放位置"
           min={0}
           max={info.durationMs}

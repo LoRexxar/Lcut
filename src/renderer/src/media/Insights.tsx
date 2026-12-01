@@ -39,7 +39,7 @@ export function Highlights({
   const {
     data,
     refresh,
-    actions: { act, busy, notice, setNotice },
+    actions: { act, busy, setNotice },
   } = state
   return (
     <section className="panel media-box ai-highlights">
@@ -52,7 +52,6 @@ export function Highlights({
           AI 生成摘要与高光
         </button>
       </div>
-      {notice && <p role="status">{notice}</p>}
       <p className="ai-summary">{data.summary || '暂无录像摘要。'}</p>
       {data.highlights.map((h) => (
         <article key={h.id}>
@@ -72,6 +71,7 @@ export function Highlights({
               .map((status) => (
                 <button
                   key={status}
+                  className={status === 'dismissed' ? 'danger sm' : 'sm'}
                   onClick={() =>
                     void act(async () => {
                       await media('markHighlight', { id: h.id, status })

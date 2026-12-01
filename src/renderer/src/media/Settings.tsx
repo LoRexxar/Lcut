@@ -8,7 +8,7 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
     [config, setConfig] = useState<MediaConfig>(),
     [draft, set] = useState<Params<'saveConfig'>>()
   const [refresh, bump] = useState(0),
-    { act, notice, setNotice, busy } = useActions()
+    { act, setNotice, busy } = useActions()
   const revision = changedJobs(jobs, ['model'])
   useEffect(() => {
     let live = true
@@ -46,6 +46,7 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
     <div className="media-stack settings-extra">
       <section className="panel media-box">
         <h2>离线语音模型</h2>
+        <small>优先从国内镜像下载，支持断点续传与完整性校验。</small>
         <div className="media-row">
           <div>
             <b>SenseVoice-Small INT8</b>
@@ -87,6 +88,7 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
               </button>
             )}
             <button
+              className="danger"
               disabled={!!task || busy || !model?.bytes}
               onClick={() =>
                 void act(async () => {
@@ -101,6 +103,13 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
             </button>
           </div>
         </div>
+        {model && (
+          <progress
+            aria-label="离线模型下载进度"
+            max={100}
+            value={task?.progress ?? (model.ready ? 100 : (100 * model.bytes) / model.total)}
+          />
+        )}
       </section>
       {draft && config && (
         <form
@@ -202,11 +211,6 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
             </button>
           </div>
         </form>
-      )}
-      {notice && (
-        <p className="notice" role="status">
-          {notice}
-        </p>
       )}
     </div>
   )

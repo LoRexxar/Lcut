@@ -1,3 +1,4 @@
+import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Directory } from '../../../shared/ipc/media'
@@ -56,17 +57,19 @@ function Form({
   busy: boolean
 }) {
   return (
-    <form className="media-form nas-form" onSubmit={save}>
-      {children}
-      <div className="buttons wide">
-        <button className="primary" disabled={busy}>
-          保存
-        </button>
-        <button type="button" onClick={close}>
-          取消
-        </button>
-      </div>
-    </form>
+    <Drawer title="极空间配置" close={close}>
+      <form className="media-form nas-form" onSubmit={save}>
+        {children}
+        <div className="buttons wide">
+          <button className="primary" disabled={busy}>
+            保存
+          </button>
+          <button type="button" onClick={close}>
+            取消
+          </button>
+        </div>
+      </form>
+    </Drawer>
   )
 }
 const connections = (): NasInput<'nasSave'> => ({
@@ -92,7 +95,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
     [local, setLocal] = useState<Directory[]>([]),
     [draft, edit] = useState<Draft>(),
     [rev, bump] = useState(0)
-  const { act, busy, notice, setNotice } = useActions(),
+  const { act, busy, setNotice } = useActions(),
     revision = changedJobs(jobs, ['sync', 'pull'])
   useEffect(() => {
     let live = true
@@ -111,7 +114,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
       live = false
     }
   }, [rev, revision])
-  if (!overview) return <p>{notice}</p>
+  if (!overview) return <p>正在读取极空间配置…</p>
   const all = [...local, ...overview.directories],
     dirName = (id: number) => all.find((d) => d.id === id)?.name
   const connection = (c?: Connection) => edit({ type: 'nas', v: c ? { ...c } : connections() })
@@ -177,11 +180,6 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
   return (
     <section className="panel media-box settings-extra">
       <h2>极空间与同步</h2>
-      {notice && (
-        <p role="status" className="notice">
-          {notice}
-        </p>
-      )}
       <div className="media-row">
         <h3>极空间实例</h3>
         <button onClick={() => connection()}>添加实例</button>
@@ -202,7 +200,9 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
               测试连接
             </button>
             <button onClick={() => connection(n)}>编辑实例</button>
-            <button onClick={() => remove('nasDelete', n.id)}>移除实例</button>
+            <button className="danger" onClick={() => remove('nasDelete', n.id)}>
+              移除实例
+            </button>
           </div>
         </div>
       ))}
@@ -337,7 +337,9 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
               立即执行
             </button>
             <button onClick={() => rule(n)}>编辑规则</button>
-            <button onClick={() => remove('ruleDelete', n.id)}>移除规则</button>
+            <button className="danger" onClick={() => remove('ruleDelete', n.id)}>
+              移除规则
+            </button>
           </div>
         </div>
       ))}
@@ -440,6 +442,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
           <small>{(overview.cacheBytes / 1048576).toFixed(2)} MiB</small>
         </div>
         <button
+          className="danger"
           disabled={!overview.cacheBytes}
           onClick={() =>
             void act(async () => {
@@ -459,7 +462,7 @@ export function ReplicaPanel({ id, revision }: { id: number; revision: string })
   const [locs, set] = useState<Location[]>([]),
     [dirs, options] = useState<NasDir[]>([]),
     [dir, choose] = useState(0),
-    { notice, setNotice, act, busy } = useActions()
+    { setNotice, act, busy } = useActions()
   useEffect(() => {
     let live = true
     Promise.all([media('locations', id), media('nasDirs', undefined)]).then(
@@ -521,6 +524,7 @@ export function ReplicaPanel({ id, revision }: { id: number; revision: string })
           拉取到本地缓存
         </button>
         <button
+          className="danger"
           disabled={busy || !local || !nas.some((n) => n.verifiedAt)}
           onClick={() =>
             void act(async () => {
@@ -532,7 +536,6 @@ export function ReplicaPanel({ id, revision }: { id: number; revision: string })
           释放本地原片
         </button>
       </div>
-      {notice && <p role="status">{notice}</p>}
     </section>
   )
 }

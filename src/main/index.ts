@@ -148,19 +148,22 @@ async function start() {
 
   window = new BrowserWindow({
     title: 'Lcut 录像工作台',
-    width: 1180,
+    width: 1360,
     height: 800,
     minWidth: 850,
     minHeight: 580,
     icon,
     autoHideMenuBar: true,
-    backgroundColor: '#f4f5ef',
+    backgroundColor: '#F7F8FA',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
     },
+  })
+  window.webContents.on('did-change-theme-color', (_event, color) => {
+    if (color) window?.setBackgroundColor(color)
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())

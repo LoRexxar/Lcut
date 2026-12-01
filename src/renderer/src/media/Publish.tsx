@@ -1,3 +1,5 @@
+import { Image, Film, Plug, Sparkles, FileText } from 'lucide-react'
+import { Segments, Pill, PlatformBadge, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Card } from '../../../shared/ipc/agent'
@@ -62,6 +64,7 @@ function Fields({ value, change }: { value: FormText; change: (x: FormText) => v
       <label className="wide">
         简介
         <textarea
+          aria-label="简介"
           value={value.description}
           onChange={(e) => change({ ...value, description: e.target.value })}
         />
@@ -69,17 +72,89 @@ function Fields({ value, change }: { value: FormText; change: (x: FormText) => v
     </>
   )
 }
+function CoverPreview({ id, cover }: { id: number; cover?: string | null }) {
+  const [src, set] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    set(null)
+    if (cover)
+      void media('pubCoverPreview', id).then(
+        (v) => {
+          if (live) set(v)
+        },
+        () => {},
+      )
+    return () => {
+      live = false
+    }
+  }, [id, cover])
+  return (
+    <div className="pub-cover">
+      {src ? (
+        <img src={src} alt="成片封面" />
+      ) : (
+        <div>
+          <Image size={24} />
+          <small>暂无封面</small>
+        </div>
+      )}
+    </div>
+  )
+}
+export function Plugins() {
+  const [plugins, set] = useState<Partial<Record<Platform, string>>>({})
+  const { act, busy } = useActions()
+  const refresh = async () => set(await media('pubPlugins', undefined))
+  useEffect(() => {
+    void act(refresh)
+  }, [])
+  return (
+    <section className="panel media-box plugins">
+      <h2>
+        <Plug size={17} />
+        外部 CLI 上传插件
+      </h2>
+      {keys.map((k) => (
+        <div className="media-row" key={k}>
+          <PlatformBadge platform={k} />
+          <code className="grow">{plugins[k] || '使用内置适配器'}</code>
+          <button
+            className="sm"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                await media('pubPlugin', { platform: k, clear: false })
+                await refresh()
+              })
+            }
+          >
+            选择可执行文件
+          </button>
+          {plugins[k] && (
+            <button
+              className="sm ghost"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  await media('pubPlugin', { platform: k, clear: true })
+                  await refresh()
+                })
+              }
+            >
+              恢复内置
+            </button>
+          )}
+        </div>
+      ))}
+    </section>
+  )
+}
 function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () => Promise<void> }) {
   const [platform, setPlatform] = useState<Platform>('bilibili'),
     [login, setLogin] = useState(0),
     [alias, setAlias] = useState(''),
-    [plugins, setPlugins] = useState<Partial<Record<Platform, string>>>({}),
     [state, setState] = useState<LoginState>({ state: 'idle' }),
-    { act, notice, busy, setNotice } = useActions()
-  const reloadPlugins = async () => setPlugins(await media('pubPlugins', undefined))
-  useEffect(() => {
-    void reloadPlugins().catch((e) => setNotice(String(e)))
-  }, [])
+    { act, busy, setNotice } = useActions()
   useEffect(() => {
     if (!login) return
     let active = true,
@@ -119,21 +194,13 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
     <section className="panel media-box">
       <div className="media-row">
         <h2>发布账号</h2>
-        <label>
-          平台{' '}
-          <select
-            aria-label="账号平台"
-            disabled={!!login}
-            value={platform}
-            onChange={(e) => setPlatform(e.target.value as Platform)}
-          >
-            {keys.map((k) => (
-              <option key={k} value={k}>
-                {platforms[k]}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="platform-tabs" aria-label="账号平台">
+          {keys.map((k) => (
+            <button key={k} disabled={!!login} aria-pressed={platform === k} onClick={() => setPlatform(k)}>
+              <PlatformBadge platform={k} />
+            </button>
+          ))}
+        </div>
       </div>
       <>
         <button
@@ -180,6 +247,7 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
                   检查登录态
                 </button>
                 <button
+                  className="danger"
                   disabled={busy || !!login}
                   onClick={() =>
                     void act(async () => {
@@ -240,37 +308,6 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
           </div>
         )}
       </>
-      <details className="media-box">
-        <summary>外部 CLI 上传插件</summary>
-        <p>
-          {platforms[platform]} · {plugins[platform] ?? '使用内置适配器'}
-        </p>
-        <div className="buttons">
-          <button
-            onClick={() =>
-              void act(async () => {
-                await media('pubPlugin', { platform, clear: false })
-                await reloadPlugins()
-              })
-            }
-          >
-            选择可执行文件
-          </button>
-          {plugins[platform] && (
-            <button
-              onClick={() =>
-                void act(async () => {
-                  await media('pubPlugin', { platform, clear: true })
-                  await reloadPlugins()
-                })
-              }
-            >
-              恢复内置适配器
-            </button>
-          )}
-        </div>
-      </details>
-      {notice && <p role="status">{notice}</p>}
     </section>
   )
 }
@@ -283,6 +320,8 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
       held: [],
     }),
     [cards, setCards] = useState<Card[]>([])
+  const [filter, setFilter] = useState('all'),
+    [copyTab, setCopyTab] = useState<Platform | 'common'>('common')
   const [record, setRecord] = useState(0),
     [remoteId, setRemoteId] = useState(''),
     [remoteUrl, setRemoteUrl] = useState('')
@@ -294,7 +333,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     [accounts, setAccounts] = useState<number[]>([]),
     [bili, setBili] = useState(defaults),
     [seconds, setSeconds] = useState('0')
-  const { act, notice, busy, setNotice } = useActions()
+  const { act, busy, setNotice } = useActions()
   const refresh = async () => setData(await media('pubOverview', undefined))
   const signature = changedJobs(jobs, ['publish'])
   useEffect(() => {
@@ -312,6 +351,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
   }, [])
   const a = data.assets.find((x) => x.id === asset)
   function select(id: number, title: string) {
+    setCopyTab('common')
     setAsset(id)
     setEdit(0)
     setCommon(formText({ ...blank, title }))
@@ -329,6 +369,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
   }
   function apply(ds: PlatformCopy[]) {
     setSpecific(Object.fromEntries(ds.map((d) => [d.platform, formText(d)])))
+    setCopyTab(ds[0]?.platform ?? 'common')
     setTargets(ds.map((d) => d.platform))
   }
   async function save(submit: boolean) {
@@ -357,237 +398,311 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
   }
   return (
     <div className="media-stack">
-      <div className="buttons">
-        {['创建发布', '作品台账', '账号管理'].map((n) => (
-          <button
-            key={n}
-            aria-pressed={n === tab}
-            className={n === tab ? 'primary' : ''}
-            onClick={() => {
-              setTab(n)
-              setNotice('')
-            }}
-          >
-            {n}
-          </button>
-        ))}
-      </div>
-      {notice && (
-        <div className="notice" role="status">
-          {notice}
-        </div>
+      <Segments
+        label="发布视图"
+        value={tab}
+        change={setTab}
+        choices={[
+          ['创建发布', '创建发布'],
+          ['作品台账', '作品台账'],
+          ['账号管理', '账号与插件'],
+        ]}
+      />
+      {tab === '账号管理' && (
+        <>
+          <AccountView accounts={data.accounts} refresh={refresh} />
+          <Plugins />
+        </>
       )}
-      {tab === '账号管理' && <AccountView accounts={data.accounts} refresh={refresh} />}
       {tab === '作品台账' && (
         <section className="panel media-box">
-          <h2>作品台账 · {data.tasks.length}</h2>
+          <h2>
+            作品台账 <span className="count">{data.tasks.length}</span>
+          </h2>
+          <div className="filter-strip">
+            <Segments
+              label="台账状态"
+              value={filter}
+              change={setFilter}
+              choices={[['all', '全部'], ...Object.entries(status)] as [string, string][]}
+            />
+          </div>
           {!data.tasks.length && <p>保存草稿或提交发布后，作品将显示在这里。</p>}
-          {data.tasks.map((t) => {
-            const job = jobs.find((j) => j.id === t.jobId)
-            const state = t.status === 'queued' && job?.status === 'running' ? 'uploading' : t.status
-            const percent = job?.progress ?? t.progress
-            return (
-              <div className="media-row" key={t.id}>
-                <div className="grow">
-                  <b>{t.title}</b>
-                  <small>
-                    {platforms[t.platform]} · {t.nickname || '未绑定账号'} · {t.assetTitle} · {status[state]}
-                    {t.published ? ' · ' + new Date(t.published).toLocaleString() : ''}
-                  </small>
-                  {t.error && <p className="errorText">{t.error}</p>}
-                  {state === 'uploading' && (
-                    <div>
-                      <progress aria-label="投稿进度" max={100} value={percent} /> {percent}%
+          {filter !== 'all' && !data.tasks.some((t) => t.status === filter) && (
+            <Empty icon={<FileText />} title="当前状态下没有作品" />
+          )}
+          {data.tasks
+            .filter((t) => filter === 'all' || t.status === filter)
+            .map((t) => {
+              const job = jobs.find((j) => j.id === t.jobId)
+              const state = t.status === 'queued' && job?.status === 'running' ? 'uploading' : t.status
+              const percent = job?.progress ?? t.progress
+              return (
+                <div className="media-row ledger-row" key={t.id}>
+                  <CoverPreview id={t.asset} cover={data.assets.find((a) => a.id === t.asset)?.cover} />
+                  <div className="grow">
+                    <div className="tags">
+                      <PlatformBadge platform={t.platform} />
+                      <Pill
+                        tone={
+                          state === 'published'
+                            ? 'good'
+                            : state === 'failed'
+                              ? 'bad'
+                              : state === 'needs_user_action'
+                                ? 'warn'
+                                : state === 'draft'
+                                  ? 'neutral'
+                                  : 'info'
+                        }
+                      >
+                        {status[state]}
+                      </Pill>
                     </div>
-                  )}
-                </div>
-                <div className="buttons">
-                  {t.status === 'needs_user_action' && (
-                    <>
-                      {data.held.includes(t.id) && (
-                        <button onClick={() => void act(() => media('pubVerify', t.id))}>打开验证窗口</button>
-                      )}
+                    <b>{t.title}</b>
+                    <small>
+                      {t.nickname || '未绑定账号'} · {t.assetTitle}
+                      {t.published ? ' · ' + new Date(t.published).toLocaleString() : ''}
+                    </small>
+                    {t.error && (
+                      <p className={state === 'needs_user_action' ? 'action-required' : 'errorText'}>
+                        {t.error}
+                      </p>
+                    )}
+                    {state === 'uploading' && (
+                      <div>
+                        <progress aria-label="投稿进度" max={100} value={percent} /> {percent}%
+                      </div>
+                    )}
+                  </div>
+                  <div className="buttons">
+                    {t.status === 'needs_user_action' && (
+                      <>
+                        {data.held.includes(t.id) && (
+                          <button onClick={() => void act(() => media('pubVerify', t.id))}>
+                            打开验证窗口
+                          </button>
+                        )}
+                        <button
+                          onClick={() => {
+                            setRecord(t.id)
+                            setRemoteId('')
+                            setRemoteUrl('')
+                          }}
+                        >
+                          登记已核对作品
+                        </button>
+                        {record === t.id && (
+                          <div className="media-form">
+                            <label>
+                              作品编号
+                              <input value={remoteId} onChange={(e) => setRemoteId(e.target.value)} />
+                            </label>
+                            <label>
+                              作品链接
+                              <input value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
+                            </label>
+                            <button
+                              disabled={!remoteId || !remoteUrl}
+                              onClick={() =>
+                                void act(async () => {
+                                  await media('pubRecord', { id: t.id, remoteId, url: remoteUrl })
+                                  setRecord(0)
+                                  await refresh()
+                                })
+                              }
+                            >
+                              确认已发布
+                            </button>
+                            <button onClick={() => setRecord(0)}>取消登记</button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {t.status === 'needs_user_action' && (
                       <button
                         onClick={() => {
-                          setRecord(t.id)
-                          setRemoteId('')
-                          setRemoteUrl('')
+                          if (confirm('已核对创作中心，此作品尚未收稿，继续编辑？')) load(t)
                         }}
                       >
-                        登记已核对作品
+                        核对后编辑
                       </button>
-                      {record === t.id && (
-                        <div className="media-form">
-                          <label>
-                            作品编号
-                            <input value={remoteId} onChange={(e) => setRemoteId(e.target.value)} />
-                          </label>
-                          <label>
-                            作品链接
-                            <input value={remoteUrl} onChange={(e) => setRemoteUrl(e.target.value)} />
-                          </label>
-                          <button
-                            disabled={!remoteId || !remoteUrl}
-                            onClick={() =>
-                              void act(async () => {
-                                await media('pubRecord', { id: t.id, remoteId, url: remoteUrl })
-                                setRecord(0)
-                                await refresh()
-                              })
-                            }
-                          >
-                            确认已发布
-                          </button>
-                          <button onClick={() => setRecord(0)}>取消登记</button>
-                        </div>
-                      )}
-                    </>
-                  )}
-                  {t.status === 'needs_user_action' && (
-                    <button
-                      onClick={() => {
-                        if (confirm('已核对创作中心，此作品尚未收稿，继续编辑？')) load(t)
-                      }}
-                    >
-                      核对后编辑
-                    </button>
-                  )}
-                  {['draft', 'failed'].includes(t.status) && <button onClick={() => load(t)}>编辑</button>}
-                  {['draft', 'failed', 'needs_user_action'].includes(t.status) && (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        void act(async () => {
-                          const reviewed = t.status === 'needs_user_action'
-                          if (
-                            !confirm(
-                              reviewed
-                                ? '请先核对创作中心，确认没有已收稿作品并重新投稿？'
-                                : '确认向此账号投稿？',
+                    )}
+                    {['draft', 'failed'].includes(t.status) && <button onClick={() => load(t)}>编辑</button>}
+                    {['draft', 'failed', 'needs_user_action'].includes(t.status) && (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async () => {
+                            const reviewed = t.status === 'needs_user_action'
+                            if (
+                              !confirm(
+                                reviewed
+                                  ? '请先核对创作中心，确认没有已收稿作品并重新投稿？'
+                                  : '确认向此账号投稿？',
+                              )
                             )
-                          )
-                            return
-                          await media('pubSubmit', { id: t.id, reviewed })
-                          await refresh()
-                        })
-                      }
-                    >
-                      {t.status === 'draft' ? '提交发布' : t.status === 'failed' ? '重试投稿' : '核对后重投'}
-                    </button>
-                  )}
-                  {['queued', 'uploading'].includes(t.status) && t.jobId && (
-                    <button
-                      onClick={() =>
-                        void act(async () => {
-                          await media('cancel', t.jobId!)
-                          await refresh()
-                        })
-                      }
-                    >
-                      取消
-                    </button>
-                  )}
-                  {t.url && <button onClick={() => void act(() => media('pubOpen', t.id))}>打开作品</button>}
-                  {t.recordingId && <button onClick={() => viewClip(t.recordingId!)}>原录像</button>}
+                              return
+                            await media('pubSubmit', { id: t.id, reviewed })
+                            await refresh()
+                          })
+                        }
+                      >
+                        {t.status === 'draft'
+                          ? '提交发布'
+                          : t.status === 'failed'
+                            ? '重试投稿'
+                            : '核对后重投'}
+                      </button>
+                    )}
+                    {['queued', 'uploading'].includes(t.status) && t.jobId && (
+                      <button
+                        onClick={() =>
+                          void act(async () => {
+                            await media('cancel', t.jobId!)
+                            await refresh()
+                          })
+                        }
+                      >
+                        取消
+                      </button>
+                    )}
+                    {t.url && (
+                      <button onClick={() => void act(() => media('pubOpen', t.id))}>打开作品</button>
+                    )}
+                    {t.recordingId && <button onClick={() => viewClip(t.recordingId!)}>原录像</button>}
+                  </div>
                 </div>
-              </div>
-            )
-          })}
+              )
+            })}
         </section>
       )}
       {tab === '创建发布' && (
-        <>
-          <section className="panel media-box media-form">
-            <h2 className="wide">{edit ? '编辑发布草稿' : '发布资产'}</h2>
-            <label>
-              选择成片
-              <select
+        <div className="publish-grid">
+          <div className="media-stack">
+            <section className="panel media-box media-form">
+              <h2 className="wide">{edit ? '编辑发布草稿' : '发布资产'}</h2>
+              <label>
+                选择成片
+                <select
+                  disabled={busy}
+                  value={asset}
+                  onChange={(e) => {
+                    const x = data.assets.find((x) => x.id === Number(e.target.value))
+                    if (x) select(x.id, x.title)
+                  }}
+                >
+                  <option value={0}>选择待发布资产</option>
+                  {data.assets.map((x) => (
+                    <option key={x.id} value={x.id}>
+                      {x.title} · {sources[x.source]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
                 disabled={busy}
-                value={asset}
-                onChange={(e) => {
-                  const x = data.assets.find((x) => x.id === Number(e.target.value))
-                  if (x) select(x.id, x.title)
-                }}
+                onClick={() =>
+                  void act(async () => {
+                    const id = await media('pubImport', undefined)
+                    if (id) {
+                      const next = await media('pubOverview', undefined)
+                      setData(next)
+                      select(id, next.assets.find((x) => x.id === id)!.title)
+                    }
+                  })
+                }
               >
-                <option value={0}>选择待发布资产</option>
-                {data.assets.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    {x.title} · {sources[x.source]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  const id = await media('pubImport', undefined)
-                  if (id) {
-                    const next = await media('pubOverview', undefined)
-                    setData(next)
-                    select(id, next.assets.find((x) => x.id === id)!.title)
-                  }
-                })
-              }
-            >
-              导入独立成片
-            </button>
-            {a && (
-              <>
-                <small className="wide">
-                  {time(a.durationMs ?? 0)} · {a.path}
-                </small>
-                <label>
-                  封面时间（秒）
-                  <input
-                    type="number"
-                    min="0"
-                    step=".1"
-                    value={seconds}
-                    onChange={(e) => setSeconds(e.target.value)}
-                  />
-                </label>
-                <div className="buttons">
-                  {(['截帧作封面', '选择封面图片'] as const).map((n, i) => (
-                    <button
-                      disabled={busy}
-                      key={n}
-                      onClick={() =>
-                        void act(async () => {
-                          await media('pubCover', {
-                            asset,
-                            ms: i ? undefined : Math.round(Number(seconds) * 1000),
+                导入独立成片
+              </button>
+              <div className="wide">
+                <CoverPreview id={asset} cover={a?.cover} />
+              </div>
+              {a && (
+                <>
+                  <small className="wide">
+                    {sources[a.source]} · {time(a.durationMs ?? 0)}
+                  </small>
+                  <label>
+                    封面时间（秒）
+                    <input
+                      type="number"
+                      min="0"
+                      step=".1"
+                      value={seconds}
+                      onChange={(e) => setSeconds(e.target.value)}
+                    />
+                  </label>
+                  <div className="buttons">
+                    {(['截帧作封面', '选择封面图片'] as const).map((n, i) => (
+                      <button
+                        disabled={busy}
+                        key={n}
+                        onClick={() =>
+                          void act(async () => {
+                            await media('pubCover', {
+                              asset,
+                              ms: i ? undefined : Math.round(Number(seconds) * 1000),
+                            })
+                            await refresh()
                           })
-                          await refresh()
-                        })
-                      }
-                    >
-                      {n}
-                    </button>
+                        }
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </section>
+            {a && (
+              <section className="panel media-box">
+                <h2>发布目标</h2>{' '}
+                <div className="target-platforms wide">
+                  {keys.map((k) => (
+                    <label key={k}>
+                      <input
+                        type="checkbox"
+                        checked={targets.includes(k)}
+                        onChange={(e) =>
+                          setTargets(e.target.checked ? [...targets, k] : targets.filter((v) => v !== k))
+                        }
+                      />
+                      <PlatformBadge platform={k} />
+                    </label>
                   ))}
                 </div>
-                {a.cover && <small className="wide">已设置封面 · {a.cover}</small>}
-              </>
+                <fieldset className="wide">
+                  <legend>投稿账号</legend>
+                  <div className="account-picker">
+                    {data.accounts
+                      .filter((a) => targets.includes(a.platform))
+                      .map((ac) => (
+                        <label key={ac.id}>
+                          <input
+                            type="checkbox"
+                            checked={accounts.includes(ac.id)}
+                            onChange={(e) =>
+                              setAccounts(
+                                e.target.checked ? [...accounts, ac.id] : accounts.filter((v) => v !== ac.id),
+                              )
+                            }
+                          />
+                          <PlatformBadge platform={ac.platform} />
+                          <span>{ac.nickname}</span>
+                          <small>{auth[ac.auth ?? 'new']}</small>
+                        </label>
+                      ))}
+                    <button onClick={() => setTab('账号管理')}>管理投稿账号</button>
+                  </div>
+                </fieldset>
+              </section>
             )}
-          </section>
-          {a && (
+          </div>
+          {a ? (
             <section className="panel media-box media-form">
               <h2 className="wide">投稿信息</h2>
-              <Fields value={common} change={setCommon} />
-              <div className="buttons wide">
-                {keys.map((k) => (
-                  <label key={k}>
-                    <input
-                      type="checkbox"
-                      checked={targets.includes(k)}
-                      onChange={(e) =>
-                        setTargets(e.target.checked ? [...targets, k] : targets.filter((v) => v !== k))
-                      }
-                    />
-                    {platforms[k]}
-                  </label>
-                ))}
-              </div>
+
               <div className="buttons wide">
                 <button
                   disabled={busy || !targets.length}
@@ -595,7 +710,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                     void act(async () => apply(await media('pubGenerate', { asset, platforms: targets })))
                   }
                 >
-                  用 pi 生成文案
+                  <Sparkles size={14} />用 pi 生成文案
                 </button>
                 <select
                   aria-label="套用已保存文案"
@@ -621,120 +736,115 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                     ))}
                 </select>
               </div>
+              <div className="wide">
+                <Segments
+                  label="平台文案"
+                  value={copyTab === 'common' || targets.includes(copyTab) ? copyTab : 'common'}
+                  change={setCopyTab}
+                  choices={[['common', '公共文案'], ...targets.map((k) => [k, platforms[k]] as const)]}
+                />
+              </div>
+              {(copyTab === 'common' || !targets.includes(copyTab)) && (
+                <Fields value={common} change={setCommon} />
+              )}
               {targets.map(
                 (k) =>
-                  specific[k] && (
+                  k === copyTab && (
                     <fieldset className="wide" key={k}>
                       <legend>{platforms[k]}专属文案</legend>
-                      <Fields value={specific[k]!} change={(v) => setSpecific({ ...specific, [k]: v })} />
+                      <Fields
+                        value={specific[k] ?? common}
+                        change={(v) => setSpecific({ ...specific, [k]: v })}
+                      />
                       <button onClick={() => setSpecific({ ...specific, [k]: undefined })}>
                         改用公共文案
                       </button>
                     </fieldset>
                   ),
               )}
-              <fieldset className="wide">
-                <legend>投稿账号</legend>
-                <div className="buttons">
-                  {data.accounts
-                    .filter((a) => targets.includes(a.platform))
-                    .map((ac) => (
-                      <label key={ac.id}>
+
+              {targets.includes('bilibili') &&
+                (copyTab === 'common' || copyTab === 'bilibili' || !targets.includes(copyTab)) && (
+                  <details className="advanced wide">
+                    <summary>B站高级投稿选项</summary>
+                    <div className="media-form">
+                      <label>
+                        分区 tid
                         <input
-                          type="checkbox"
-                          checked={accounts.includes(ac.id)}
+                          type="number"
+                          min="1"
+                          value={bili.tid}
+                          onChange={(e) => setBili({ ...bili, tid: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label>
+                        版权
+                        <select
+                          value={bili.copyright}
+                          onChange={(e) => setBili({ ...bili, copyright: Number(e.target.value) as 1 | 2 })}
+                        >
+                          <option value={1}>自制</option>
+                          <option value={2}>转载</option>
+                        </select>
+                      </label>
+                      {bili.copyright === 2 && (
+                        <label className="wide">
+                          转载来源
+                          <input
+                            value={bili.source}
+                            onChange={(e) => setBili({ ...bili, source: e.target.value })}
+                          />
+                        </label>
+                      )}
+                      <label>
+                        上传线路
+                        <select
+                          value={bili.line}
+                          onChange={(e) => setBili({ ...bili, line: e.target.value as BiliOptions['line'] })}
+                        >
+                          <option value="">自动选择</option>
+                          {lines.map((l) => (
+                            <option key={l}>{l}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        分片并发
+                        <input
+                          type="number"
+                          min={1}
+                          max={32}
+                          value={bili.limit}
+                          onChange={(e) => setBili({ ...bili, limit: Number(e.target.value) })}
+                        />
+                      </label>
+                      <label>
+                        定时发布（可选，至少四小时后）
+                        <input
+                          type="datetime-local"
+                          value={
+                            bili.dtime
+                              ? new Date(
+                                  (bili.dtime - new Date(bili.dtime * 1000).getTimezoneOffset() * 60) * 1000,
+                                )
+                                  .toISOString()
+                                  .slice(0, 16)
+                              : ''
+                          }
                           onChange={(e) =>
-                            setAccounts(
-                              e.target.checked ? [...accounts, ac.id] : accounts.filter((v) => v !== ac.id),
-                            )
+                            setBili({
+                              ...bili,
+                              dtime: e.target.value
+                                ? Math.floor(new Date(e.target.value).getTime() / 1000)
+                                : null,
+                            })
                           }
                         />
-                        {platforms[ac.platform]} · {ac.nickname} · {auth[ac.auth ?? 'new']}
                       </label>
-                    ))}
-                  <button onClick={() => setTab('账号管理')}>管理投稿账号</button>
-                </div>
-              </fieldset>
-              {targets.includes('bilibili') && (
-                <fieldset className="wide">
-                  <legend>B站投稿参数</legend>
-
-                  <label>
-                    分区 tid
-                    <input
-                      type="number"
-                      min="1"
-                      value={bili.tid}
-                      onChange={(e) => setBili({ ...bili, tid: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label>
-                    版权
-                    <select
-                      value={bili.copyright}
-                      onChange={(e) => setBili({ ...bili, copyright: Number(e.target.value) as 1 | 2 })}
-                    >
-                      <option value={1}>自制</option>
-                      <option value={2}>转载</option>
-                    </select>
-                  </label>
-                  {bili.copyright === 2 && (
-                    <label className="wide">
-                      转载来源
-                      <input
-                        value={bili.source}
-                        onChange={(e) => setBili({ ...bili, source: e.target.value })}
-                      />
-                    </label>
-                  )}
-                  <label>
-                    上传线路
-                    <select
-                      value={bili.line}
-                      onChange={(e) => setBili({ ...bili, line: e.target.value as BiliOptions['line'] })}
-                    >
-                      <option value="">自动选择</option>
-                      {lines.map((l) => (
-                        <option key={l}>{l}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    分片并发
-                    <input
-                      type="number"
-                      min={1}
-                      max={32}
-                      value={bili.limit}
-                      onChange={(e) => setBili({ ...bili, limit: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label>
-                    定时发布（可选，至少四小时后）
-                    <input
-                      type="datetime-local"
-                      value={
-                        bili.dtime
-                          ? new Date(
-                              (bili.dtime - new Date(bili.dtime * 1000).getTimezoneOffset() * 60) * 1000,
-                            )
-                              .toISOString()
-                              .slice(0, 16)
-                          : ''
-                      }
-                      onChange={(e) =>
-                        setBili({
-                          ...bili,
-                          dtime: e.target.value
-                            ? Math.floor(new Date(e.target.value).getTime() / 1000)
-                            : null,
-                        })
-                      }
-                    />
-                  </label>
-                </fieldset>
-              )}
-              <div className="buttons wide">
+                    </div>
+                  </details>
+                )}
+              <div className="buttons wide submit-bar">
                 <button disabled={busy || !targets.length} onClick={() => void act(() => save(false))}>
                   保存草稿
                 </button>
@@ -753,8 +863,14 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                 ) && <small>未勾选账号的平台将保存为草稿</small>}
               </div>
             </section>
+          ) : (
+            <section className="panel">
+              <Empty icon={<Film />} title="选择待发布成片">
+                选择已有资产或导入视频，即可编辑文案与投稿目标。
+              </Empty>
+            </section>
           )}
-        </>
+        </div>
       )}
     </div>
   )

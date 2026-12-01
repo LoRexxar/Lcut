@@ -1,3 +1,5 @@
+import { Segments, Pill } from '../ui'
+import { FolderOpen, Copy, Trash2, ExternalLink } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
@@ -8,7 +10,7 @@ import { ClipPlayer, preciseTime } from './ClipPlayer'
 
 export function ClipPreferences() {
   const [prefs, show] = useState<ClipSettings>(),
-    { act, notice, busy } = useActions()
+    { act, busy } = useActions()
   useEffect(() => {
     void act(async () => show(await media('clipSettings', undefined)))
   }, [])
@@ -37,7 +39,6 @@ export function ClipPreferences() {
             </div>
           </div>
         ))}
-      {notice && <p role="alert">{notice}</p>}
     </section>
   )
 }
@@ -76,7 +77,7 @@ function Transcript({
   return (
     <section className="panel clip-cues">
       <header>
-        <h2>联动字幕</h2>
+        <span>按时间排列</span>
         <small>{cues.length} 句</small>
       </header>
       <div ref={list} className="clip-cue-scroll">
@@ -87,8 +88,12 @@ function Transcript({
               {c.text}
             </button>
             <div className="buttons">
-              <button onClick={() => select(c, 'startMs')}>从此句开始</button>
-              <button onClick={() => select(c, 'endMs')}>至此句结束</button>
+              <button onClick={() => select(c, 'startMs')} title="从此句开始">
+                起
+              </button>
+              <button onClick={() => select(c, 'endMs')} title="至此句结束">
+                止
+              </button>
             </div>
           </div>
         ))}
@@ -133,7 +138,9 @@ export function Clips({
     [srt, setSrt] = useState(false)
   const [directory, setDirectory] = useState(''),
     [version, bump] = useState(0),
-    { act, notice, setNotice, busy } = useActions()
+    { act, setNotice, busy } = useActions()
+  const [side, setSide] = useState('字幕'),
+    [bottom, setBottom] = useState('区间')
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
   const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
@@ -199,6 +206,12 @@ export function Clips({
     <div className="media-stack workbench">
       <div className="media-row clip-title">
         <h2>{info?.title ?? '正在读取录像…'}</h2>
+        {info && (
+          <div className="tags">
+            <Pill>{info.videoCodec.toUpperCase()}</Pill>
+            <Pill>{time(info.durationMs)}</Pill>
+          </div>
+        )}
         {info?.nasOnly && (
           <div className="buttons">
             <small>仅在极空间{info.url ? ' · SMB 直读' : ''}</small>
@@ -213,11 +226,6 @@ export function Clips({
         )}
         <button onClick={choose}>选择其他录像</button>
       </div>
-      {notice && (
-        <p role="status" className="notice">
-          {notice}
-        </p>
-      )}
       {info && (
         <>
           <div className="clip-columns">
@@ -234,176 +242,208 @@ export function Clips({
                 mark={(edge) => setDraft({ ...draft, [edge]: now })}
               />
             )}
-            <Transcript
-              cues={cues}
-              now={now}
-              seek={jump}
-              select={(c, edge) => {
-                jump(edge === 'startMs' ? c.startMs : c.endMs)
-                setDraft({
-                  ...draft,
-                  [edge]: c[edge],
-                  ...(edge === 'startMs' ? { title: c.text.slice(0, 160) } : {}),
-                })
-              }}
-            />
-          </div>
-          <Highlights
-            id={recordingId}
-            state={insights}
-            jump={jump}
-            add={(h) =>
-              setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
-            }
-          />
-          <section className="panel media-box">
-            <h2>待提取区间</h2>
-            <div className="clip-fields media-form">
-              <label>
-                片段标题
-                <input
-                  maxLength={160}
-                  value={draft.title}
-                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+            <div className="side-editor">
+              <Segments
+                label="片段辅助"
+                value={side}
+                change={setSide}
+                choices={[
+                  ['字幕', '联动字幕'],
+                  ['高光', 'AI 高光与摘要'],
+                ]}
+              />
+              {side === '字幕' ? (
+                <Transcript
+                  cues={cues}
+                  now={now}
+                  seek={jump}
+                  select={(c, edge) => {
+                    jump(edge === 'startMs' ? c.startMs : c.endMs)
+                    setDraft({
+                      ...draft,
+                      [edge]: c[edge],
+                      ...(edge === 'startMs' ? { title: c.text.slice(0, 160) } : {}),
+                    })
+                  }}
                 />
-              </label>
-              {(['startMs', 'endMs'] as const).map((edge) => (
-                <label key={edge}>
-                  {edge === 'startMs' ? '入点（秒）' : '出点（秒）'}
-                  <input
-                    type="number"
-                    min="0"
-                    step=".001"
-                    max={info.durationMs / 1000}
-                    value={draft[edge] / 1000}
-                    onChange={(e) =>
-                      setDraft({ ...draft, [edge]: Math.round(Number(e.target.value) * 1000) })
-                    }
-                  />
-                </label>
-              ))}
-              <button
-                disabled={
-                  !draft.title.trim() ||
-                  draft.startMs < 0 ||
-                  draft.endMs <= draft.startMs ||
-                  draft.endMs > info.durationMs
-                }
-                onClick={() => setRanges([...ranges, { ...draft }])}
-              >
-                添加区间
-              </button>
-            </div>
-            {ranges.map((r, i) => (
-              <div className="media-row" key={i}>
-                <b>{r.title}</b>
-                <time>
-                  {preciseTime(r.startMs)} — {preciseTime(r.endMs)}
-                </time>
-                <button onClick={() => setRanges(ranges.filter((_, j) => j !== i))}>移除</button>
-              </div>
-            ))}
-            <div className="clip-options">
-              <label>
-                提取模式{' '}
-                <select value={mode} onChange={(e) => setMode(e.target.value as ExtractInput['mode'])}>
-                  <option value="lossless">无损快剪</option>
-                  <option value="accurate">精确提取</option>
-                </select>
-              </label>
-              <label>
-                <input type="checkbox" checked={srt} onChange={(e) => setSrt(e.target.checked)} /> 导出对应
-                .srt
-              </label>
-              <small>
-                {mode === 'lossless'
-                  ? '原始编码与音轨，起点可能提前至关键帧。'
-                  : '重新编码此区间，按视频帧对齐。'}
-              </small>
-            </div>
-            <div className="media-row">
-              <div>
-                <small>本次导出目录</small>
-                <code>{directory || defaultDir}</code>
-              </div>
-              <div className="buttons">
-                <button
-                  onClick={() =>
-                    void act(async () => {
-                      const path = await media('chooseFolder', undefined)
-                      if (path) setDirectory(path)
-                    })
+              ) : (
+                <Highlights
+                  id={recordingId}
+                  state={insights}
+                  jump={jump}
+                  add={(h) =>
+                    setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
                   }
-                >
-                  临时选择目录
-                </button>
-                {directory && <button onClick={() => setDirectory('')}>使用默认目录</button>}
-                <button
-                  className="primary"
-                  disabled={busy || !ranges.length || !info.url}
-                  onClick={() =>
-                    void act(async () => {
-                      const ids = await media('extract', {
-                        recordingId,
-                        ranges,
-                        mode,
-                        subtitles: srt,
-                        directory,
-                      })
-                      setRanges([])
-                      setNotice('已加入 ' + ids.length + ' 个独立提取任务')
-                    })
-                  }
-                >
-                  提交提取{ranges.length ? '（' + ranges.length + '）' : ''}
-                </button>
-              </div>
-            </div>
-          </section>
-        </>
-      )}
-      <section className="panel media-box">
-        <div className="media-row">
-          <h2>片段与精剪成片</h2>
-          <button onClick={() => attach()}>回挂到原录像</button>
-        </div>
-        {!assets.length && <p>此录像暂无导出或回挂成片。</p>}
-        {assets.map((a) => (
-          <div className="media-row asset-row" key={a.id}>
-            <div>
-              <b>{a.title}</b>
-              <small>
-                {a.source === 'external_refined'
-                  ? '外部精剪' + (a.clipId ? ' · 片段 #' + a.clipId : ' · 原录像')
-                  : a.mode === 'accurate'
-                    ? '精确提取'
-                    : '无损快剪'}{' '}
-                · {preciseTime(a.durationMs)}
-              </small>
-              <code>{a.path}</code>
-            </div>
-            <div className="buttons">
-              {(['reveal', 'open', 'copy', 'remove'] as const).map((action, i) => (
-                <button
-                  key={action}
-                  onClick={() =>
-                    void act(async () => {
-                      if (action === 'remove' && !window.confirm('删除此资产记录？磁盘文件会保留。')) return
-                      await media('assetAction', { id: a.id, action })
-                      if (action === 'remove') bump((n) => n + 1)
-                    })
-                  }
-                >
-                  {['打开目录', '外部软件打开', '复制路径', '删除记录'][i]}
-                </button>
-              ))}
-              {a.source === 'extracted_clip' && (
-                <button onClick={() => attach(a.clipId!)}>回挂精剪成片</button>
+                />
               )}
             </div>
           </div>
-        ))}
-      </section>
+          <Segments
+            label="提取项目"
+            value={bottom}
+            change={setBottom}
+            choices={[
+              ['区间', '待提取区间 · ' + ranges.length],
+              ['成片', '已提取与精剪 · ' + assets.length],
+            ]}
+          />
+          {bottom === '区间' && (
+            <section className="panel media-box clip-bottom">
+              <div className="clip-fields media-form">
+                <label>
+                  片段标题
+                  <input
+                    maxLength={160}
+                    value={draft.title}
+                    onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                  />
+                </label>
+                {(['startMs', 'endMs'] as const).map((edge) => (
+                  <label key={edge}>
+                    {edge === 'startMs' ? '入点（秒）' : '出点（秒）'}
+                    <input
+                      type="number"
+                      min="0"
+                      step=".001"
+                      max={info.durationMs / 1000}
+                      value={draft[edge] / 1000}
+                      onChange={(e) =>
+                        setDraft({ ...draft, [edge]: Math.round(Number(e.target.value) * 1000) })
+                      }
+                    />
+                  </label>
+                ))}
+                <button
+                  disabled={
+                    !draft.title.trim() ||
+                    draft.startMs < 0 ||
+                    draft.endMs <= draft.startMs ||
+                    draft.endMs > info.durationMs
+                  }
+                  onClick={() => setRanges([...ranges, { ...draft }])}
+                >
+                  添加区间
+                </button>
+              </div>
+              {ranges.map((r, i) => (
+                <div className="media-row" key={i}>
+                  <b>{r.title}</b>
+                  <time>
+                    {preciseTime(r.startMs)} — {preciseTime(r.endMs)}
+                  </time>
+                  <button className="danger" onClick={() => setRanges(ranges.filter((_, j) => j !== i))}>
+                    移除
+                  </button>
+                </div>
+              ))}
+              <div className="clip-options">
+                <Segments
+                  label="提取模式"
+                  value={mode}
+                  change={setMode}
+                  choices={[
+                    ['lossless', '无损快剪'],
+                    ['accurate', '精确提取'],
+                  ]}
+                />
+                <label>
+                  <input type="checkbox" checked={srt} onChange={(e) => setSrt(e.target.checked)} /> 导出对应
+                  .srt
+                </label>
+                <small>
+                  {mode === 'lossless'
+                    ? '原始编码与音轨，起点可能提前至关键帧。'
+                    : '重新编码此区间，按视频帧对齐。'}
+                </small>
+              </div>
+              <div className="media-row">
+                <div>
+                  <small>本次导出目录</small>
+                  <code>{directory || defaultDir}</code>
+                </div>
+                <div className="buttons">
+                  <button
+                    onClick={() =>
+                      void act(async () => {
+                        const path = await media('chooseFolder', undefined)
+                        if (path) setDirectory(path)
+                      })
+                    }
+                  >
+                    临时选择目录
+                  </button>
+                  {directory && <button onClick={() => setDirectory('')}>使用默认目录</button>}
+                  <button
+                    className="primary"
+                    disabled={busy || !ranges.length || !info.url}
+                    onClick={() =>
+                      void act(async () => {
+                        const ids = await media('extract', {
+                          recordingId,
+                          ranges,
+                          mode,
+                          subtitles: srt,
+                          directory,
+                        })
+                        setRanges([])
+                        setNotice('已加入 ' + ids.length + ' 个独立提取任务')
+                      })
+                    }
+                  >
+                    提交提取{ranges.length ? '（' + ranges.length + '）' : ''}
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+      {bottom === '成片' && (
+        <section className="panel media-box clip-bottom">
+          <div className="media-row">
+            <h2>片段与精剪成片</h2>
+            <button onClick={() => attach()}>回挂到原录像</button>
+          </div>
+          {!assets.length && <p>此录像暂无导出或回挂成片。</p>}
+          {assets.map((a) => (
+            <div className="media-row asset-row" key={a.id}>
+              <div>
+                <b>{a.title}</b>
+                <small>
+                  {a.source === 'external_refined'
+                    ? '外部精剪' + (a.clipId ? ' · 片段 #' + a.clipId : ' · 原录像')
+                    : a.mode === 'accurate'
+                      ? '精确提取'
+                      : '无损快剪'}{' '}
+                  · {preciseTime(a.durationMs)}
+                </small>
+                <code>{a.path}</code>
+              </div>
+              <div className="buttons">
+                {(['reveal', 'open', 'copy', 'remove'] as const).map((action, i) => (
+                  <button
+                    key={action}
+                    className={'sm icon ' + (action === 'remove' ? 'danger' : 'ghost')}
+                    title={['打开目录', '外部软件打开', '复制路径', '删除记录'][i]}
+                    onClick={() =>
+                      void act(async () => {
+                        if (action === 'remove' && !window.confirm('删除此资产记录？磁盘文件会保留。')) return
+                        await media('assetAction', { id: a.id, action })
+                        if (action === 'remove') bump((n) => n + 1)
+                      })
+                    }
+                  >
+                    {[<FolderOpen />, <ExternalLink />, <Copy />, <Trash2 />][i]}
+                  </button>
+                ))}
+                {a.source === 'extracted_clip' && (
+                  <button onClick={() => attach(a.clipId!)}>回挂精剪成片</button>
+                )}
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
     </div>
   )
 }

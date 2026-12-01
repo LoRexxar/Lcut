@@ -27,6 +27,19 @@ export class PublishAssets {
     if (!a) throw new Error('发布资产不存在')
     return a
   }
+  async preview(id: number) {
+    const file = this.get(id).cover
+    if (!file) return null
+    const { nativeImage } = await import('electron')
+    try {
+      await access(file)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+    const image = await nativeImage.createThumbnailFromPath(file, { width: 640, height: 360 })
+    return 'data:image/jpeg;base64,' + image.toJPEG(84).toString('base64')
+  }
   async import(file: string) {
     const duration = await this.extractor.inspect(file)
     const found = this.db

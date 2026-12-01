@@ -1,10 +1,9 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
   ArrowDownToLine,
   ArrowRight,
-  AudioLines,
   ChevronRight,
   Clapperboard,
   Cpu,
@@ -16,7 +15,12 @@ import {
   LoaderCircle,
   Monitor,
   Network,
-  Radio,
+  Moon,
+  Sun,
+  Copy,
+  PanelLeft,
+  Plug,
+  Languages,
   RefreshCw,
   Search,
   Settings2,
@@ -30,7 +34,8 @@ import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
-import { PublishPage } from './media/Publish'
+import { notify, Pill, Segments, Toasts } from './ui'
+import { PublishPage, Plugins } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
 import { MediaSettingsPage } from './media/Settings'
@@ -41,6 +46,18 @@ declare global {
     lcut: Desktop
   }
 }
+function applyTheme(dark: boolean) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0C0E12' : '#F7F8FA')
+}
+applyTheme(localStorage.getItem('lcut.theme') === 'dark')
+const categories = [
+  ['常规与存储', HardDrive],
+  ['语音转写与检索', Languages],
+  ['极空间与同步', Network],
+  ['AI 模型与自动化', Sparkles],
+  ['上传插件', Plug],
+] as const
 const api = window.lcut
 const nav = [
   ['系统状态概览', LayoutDashboard],
@@ -53,6 +70,10 @@ const nav = [
   ['设置', Settings2],
 ] as const
 type Page = (typeof nav)[number][0]
+const navGroups = [
+  ['工作流', nav.slice(1, 6)],
+  ['系统', [nav[0], ...nav.slice(6)]],
+] as const
 const labels = {
   pending: '等待中',
   running: '执行中',
@@ -162,7 +183,21 @@ function Status({ info }: { info: Overview }) {
               <h2>存储信息</h2>
             </header>
             <div className="storage">
-              <code>{info.database.path}</code>
+              <div className="path-line">
+                <code>{info.database.path}</code>
+                <button
+                  className="ghost icon"
+                  aria-label="复制数据库路径"
+                  onClick={() =>
+                    void navigator.clipboard.writeText(info.database.path).then(
+                      () => notify('数据库路径已复制', 'good'),
+                      (e) => notify(String(e), 'bad'),
+                    )
+                  }
+                >
+                  <Copy size={15} />
+                </button>
+              </div>
               <small>
                 {info.database.journal.toUpperCase()} 日志模式 · sqlite-vec {info.database.vector}
               </small>
@@ -183,6 +218,9 @@ function Tasks({
   retry: (id: number) => void
   cancel: (id: number) => void
 }) {
+  const [filter, setFilter] = useState('all'),
+    [kind, setKind] = useState('')
+  const shown = jobs.filter((j) => (filter === 'all' || j.status === filter) && (!kind || kind === j.type))
   return (
     <section className="panel">
       <header>
@@ -190,7 +228,28 @@ function Tasks({
         <h2>任务记录</h2>
         <span className="count">{jobs.length}</span>
       </header>
-      {!jobs.length ? (
+      <div className="filter-strip">
+        <Segments
+          label="任务状态"
+          value={filter}
+          change={setFilter}
+          choices={[
+            ['all', '全部 ' + jobs.length],
+            ...Object.entries(labels).map(
+              ([k, v]) => [k, v + ' ' + jobs.filter((j) => j.status === k).length] as const,
+            ),
+          ]}
+        />
+        <select aria-label="任务类型" value={kind} onChange={(e) => setKind(e.target.value)}>
+          <option value="">全部类型</option>
+          {Object.entries(jobNames).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+      </div>
+      {!shown.length ? (
         <div className="empty">
           <ListChecks />
           <h3>暂无任务</h3>
@@ -198,7 +257,7 @@ function Tasks({
         </div>
       ) : (
         <div className="tasks">
-          {jobs.map((job) => (
+          {shown.map((job) => (
             <div className="task" key={job.id}>
               <div>
                 <small>
@@ -215,7 +274,19 @@ function Tasks({
                 <small>{job.progress}%</small>
               </div>
               <div>
-                <Badge ok={job.status === 'succeeded'}>{labels[job.status]}</Badge>
+                <Pill
+                  tone={
+                    job.status === 'succeeded'
+                      ? 'good'
+                      : job.status === 'failed'
+                        ? 'bad'
+                        : job.status === 'running'
+                          ? 'info'
+                          : 'neutral'
+                  }
+                >
+                  {labels[job.status]}
+                </Pill>
                 {(job.status === 'running' || job.status === 'pending') && job.type !== 'health' && (
                   <button onClick={() => cancel(job.id)}>取消</button>
                 )}
@@ -231,24 +302,43 @@ function Tasks({
 
 function App() {
   const [page, setPage] = useState<Page>('系统状态概览')
+  const content = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    content.current?.scrollTo(0, 0)
+  }, [page])
   const [clip, setClip] = useState<{ id: number; ms: number; visit: number }>()
   function viewClip(id: number, ms = 0) {
     setClip((previous) => ({ id, ms, visit: (previous?.visit ?? 0) + 1 }))
-    setNotice('')
     setPage('片段提取')
   }
   const [info, setInfo] = useState<Overview>()
   const [settings, setSettings] = useState<Settings>()
   const [jobs, setJobs] = useState<Job[]>([])
   const [busy, setBusy] = useState(false)
-  const [notice, setNotice] = useState('')
+  const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
+  const [category, setCategory] = useState<string>('常规与存储')
+  const toggleTheme = () => {
+    applyTheme(!dark)
+    localStorage.setItem('lcut.theme', dark ? 'light' : 'dark')
+    setDark(!dark)
+  }
+  const themeButton = (
+    <button
+      className="ghost icon"
+      title={dark ? '切换浅色' : '切换深色'}
+      aria-label={dark ? '切换浅色' : '切换深色'}
+      onClick={toggleTheme}
+    >
+      {dark ? <Sun size={16} /> : <Moon size={16} />}
+    </button>
+  )
+  const running = jobs.filter((j) => j.status === 'running').length
   async function action(fn: () => Promise<void>) {
     setBusy(true)
-    setNotice('')
     try {
       await fn()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : String(error))
+      notify(error instanceof Error ? error.message : String(error), 'bad')
     } finally {
       setBusy(false)
     }
@@ -287,53 +377,53 @@ function App() {
   }
   return (
     <div className="shell">
-      <aside>
+      <aside className="sidebar">
         <div className="brand">
           <span className="brandmark">
-            <AudioLines />
+            <Clapperboard size={22} />
           </span>
           <strong>Lcut</strong>
         </div>
         <nav aria-label="主导航">
-          {nav.map(([name, Icon]) => (
-            <button
-              key={name}
-              className={name === page ? 'selected' : ''}
-              aria-current={name === page ? 'page' : undefined}
-              onClick={() => {
-                setPage(name)
-                setNotice('')
-              }}
-            >
-              <Icon size={18} />
-              {name}
-              {name === page && <ChevronRight size={14} />}
-            </button>
+          {navGroups.map(([group, items]) => (
+            <div className="nav-group" key={group}>
+              <small>{group}</small>
+              {items.map(([name, Icon]) => (
+                <button
+                  key={name}
+                  aria-label={name}
+                  aria-current={name === page ? 'page' : undefined}
+                  onClick={() => setPage(name)}
+                >
+                  <Icon size={17} />
+                  {name}
+                  {name === '任务中心' && running > 0 && <span className="count">{running}</span>}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         <div className="foot">
-          <Monitor size={17} />
-          <span>本地工作台</span>
+          <span className="machine">
+            <Monitor size={17} />
+          </span>
+          <div>
+            <b>本地工作台</b>
+            <small>
+              <i className="dot" /> {info ? '已连接' : '连接中'}
+            </small>
+          </div>
+          {themeButton}
         </div>
       </aside>
       <main>
         <div className="bar">
+          <PanelLeft size={15} />
           <span>工作台</span>
           <ChevronRight size={13} />
-          {page}
-          <span className="bar-end">
-            <Radio size={15} /> 本机
-          </span>
-        </div>
-        <div className="content">
-          <div className="heading">
-            <div>
-              <h1>{page === '设置' ? '基础设置' : page}</h1>
-              {page === '系统状态概览' && (
-                <p>{info ? '上次检测 ' + displayTime(info.checkedAt) : '正在读取本机状态…'}</p>
-              )}
-              {page === '任务中心' && <p>查看后台任务的进度、重试次数与执行结果。</p>}
-            </div>
+          <b>{page}</b>
+          <div className="bar-actions">
+            {' '}
             {page === '系统状态概览' && (
               <button className="primary" disabled={busy} onClick={() => void action(refresh)}>
                 <RefreshCw size={16} />
@@ -355,11 +445,26 @@ function App() {
               </button>
             )}
           </div>
-          {notice && (
-            <div className="notice" role="status">
-              {notice}
+          <div className="bar-end">
+            <i className="dot" />
+            {info ? '本机在线' : '连接中'}
+            {themeButton}
+          </div>
+        </div>
+        <div
+          ref={content}
+          className={'content ' + (page === 'AI 助手' || page === '片段提取' ? 'studio' : '')}
+        >
+          <div className="heading">
+            <div>
+              <h1>{page === '设置' ? '基础设置' : page}</h1>
+              {page === '系统状态概览' && (
+                <p>{info ? '上次检测 ' + displayTime(info.checkedAt) : '正在读取本机状态…'}</p>
+              )}
+              {page === '任务中心' && <p>查看后台任务的进度、重试次数与执行结果。</p>}
             </div>
-          )}
+          </div>
+
           {page === '系统状态概览' &&
             (info ? <Status info={info} /> : busy && <LoaderCircle className="spin" />)}
           {page === '任务中心' && (
@@ -372,7 +477,7 @@ function App() {
           {page === '录像库' && <LibraryPage jobs={jobs} viewClip={viewClip} />}
           {page === '字幕搜索' && <SearchPage viewClip={viewClip} />}
           {clip && (
-            <div hidden={page !== '片段提取'}>
+            <div className="clip-host" hidden={page !== '片段提取'}>
               <Clips
                 key={clip.visit}
                 active={page === '片段提取'}
@@ -393,80 +498,101 @@ function App() {
               </button>
             </section>
           )}
-          {page === '设置' && settings && (
-            <section className="panel settings">
-              <header>
-                <SlidersHorizontal size={18} />
-                <h2>工作台偏好</h2>
-              </header>
-              <div className="row">
-                <div>
-                  <b>数据目录</b>
-                  <code>{settings.dataDir}</code>
-                  <small>选择其他目录后，下次启动时打开该目录中的数据库。现有数据保留在原目录。</small>
-                  {settings.nextDataDir !== settings.dataDir && (
-                    <small>下次启动使用 {settings.nextDataDir}</small>
-                  )}
-                </div>
-                <button
-                  disabled={busy}
-                  onClick={() => void action(async () => setSettings(await api.selectDirectory()))}
-                >
-                  <FolderOpen size={15} />
-                  选择目录
-                </button>
-              </div>
-              {(
-                [
-                  ['tray', '托盘常驻', '关闭窗口后继续处理任务，可从托盘菜单退出。'],
-                  ['autoCheck', '自动检查更新', '安装版启动时检查新版本。'],
-                ] as const
-              ).map(([key, title, description]) => (
-                <div className="row" key={key}>
-                  <div>
-                    <b>{title}</b>
-                    <small>{description}</small>
-                  </div>
+          {page === '设置' && (
+            <div className="settings-layout">
+              <nav className="settings-nav" aria-label="设置分类">
+                {categories.map(([n, I]) => (
                   <button
-                    className={'switch ' + (settings[key] ? 'on' : '')}
-                    aria-label={title}
-                    role="switch"
-                    aria-checked={settings[key]}
-                    disabled={busy}
-                    onClick={() => preference(key)}
+                    key={n}
+                    aria-current={category === n ? 'page' : undefined}
+                    onClick={() => setCategory(n)}
                   >
-                    <i />
+                    <I size={16} />
+                    {n}
                   </button>
-                </div>
-              ))}
-              <div className="row">
-                <b>应用更新</b>
-                <button
-                  disabled={busy}
-                  onClick={() => void action(async () => setNotice(await api.checkUpdate()))}
-                >
-                  <ArrowDownToLine size={15} />
-                  检查更新
-                </button>
+                ))}
+              </nav>
+              <div className="settings-body">
+                {category === '常规与存储' && settings && (
+                  <section className="panel settings">
+                    <header>
+                      <SlidersHorizontal size={18} />
+                      <h2>工作台偏好</h2>
+                    </header>
+                    <div className="row">
+                      <div>
+                        <b>数据目录</b>
+                        <code>{settings.dataDir}</code>
+                        <small>选择其他目录后，下次启动时打开该目录中的数据库。现有数据保留在原目录。</small>
+                        {settings.nextDataDir !== settings.dataDir && (
+                          <small>下次启动使用 {settings.nextDataDir}</small>
+                        )}
+                      </div>
+                      <button
+                        disabled={busy}
+                        onClick={() => void action(async () => setSettings(await api.selectDirectory()))}
+                      >
+                        <FolderOpen size={15} />
+                        选择目录
+                      </button>
+                    </div>
+                    {(
+                      [
+                        ['tray', '托盘常驻', '关闭窗口后继续处理任务，可从托盘菜单退出。'],
+                        ['autoCheck', '自动检查更新', '安装版启动时检查新版本。'],
+                      ] as const
+                    ).map(([key, title, description]) => (
+                      <div className="row" key={key}>
+                        <div>
+                          <b>{title}</b>
+                          <small>{description}</small>
+                        </div>
+                        <button
+                          className={'switch ' + (settings[key] ? 'on' : '')}
+                          aria-label={title}
+                          role="switch"
+                          aria-checked={settings[key]}
+                          disabled={busy}
+                          onClick={() => preference(key)}
+                        >
+                          <i />
+                        </button>
+                      </div>
+                    ))}
+                    <div className="row">
+                      <b>应用更新</b>
+                      <button
+                        disabled={busy}
+                        onClick={() => void action(async () => notify(await api.checkUpdate()))}
+                      >
+                        <ArrowDownToLine size={15} />
+                        检查更新
+                      </button>
+                    </div>
+                    <div className="row">
+                      <b>Sidecar 与硬件编码器</b>
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void action(async () => {
+                            setPage('系统状态概览')
+                            await refresh()
+                          })
+                        }
+                      >
+                        检查引擎 <ArrowRight size={15} />
+                      </button>
+                    </div>
+                  </section>
+                )}
+                {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} />}
+                {category === '常规与存储' && <ClipPreferences />}
+                {category === 'AI 模型与自动化' && <AgentPreferences />}
+                {category === '极空间与同步' && <NasSettings jobs={jobs} />}
+                {category === '上传插件' && <Plugins />}
               </div>
-              <div className="row">
-                <b>Sidecar 与硬件编码器</b>
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    void action(async () => {
-                      setPage('系统状态概览')
-                      await refresh()
-                    })
-                  }
-                >
-                  检查引擎 <ArrowRight size={15} />
-                </button>
-              </div>
-            </section>
+            </div>
           )}
-          {page === '设置' && <MediaSettingsPage jobs={jobs} />}
-          {page === '设置' && <ClipPreferences />}
           {page === 'AI 助手' && (
             <AgentPage
               jobStatus={(id) => {
@@ -477,11 +603,10 @@ function App() {
               clip={viewClip}
             />
           )}
-          {page === '设置' && <AgentPreferences />}
-          {page === '设置' && <NasSettings jobs={jobs} />}
           {page === '多平台发布' && <PublishPage jobs={jobs} viewClip={viewClip} />}
         </div>
       </main>
+      <Toasts />
     </div>
   )
 }

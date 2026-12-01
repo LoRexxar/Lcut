@@ -1,3 +1,17 @@
+import {
+  Sparkles,
+  Square,
+  ArrowUp,
+  Plus,
+  Trash2,
+  Bookmark,
+  MessageSquare,
+  Workflow,
+  Scissors,
+  Download,
+  FileText,
+} from 'lucide-react'
+import { Pill, Empty } from '../ui'
 import { useEffect, useRef, useState } from 'react'
 import type { AiSettings, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
 import { platforms } from '../../../shared/platforms'
@@ -9,7 +23,7 @@ import './agent.css'
 export function AgentPreferences() {
   const [cfg, set] = useState<Params<'aiSaveSettings'>>(),
     [saved, show] = useState<AiSettings>()
-  const { act, notice, setNotice, busy } = useActions()
+  const { act, setNotice, busy } = useActions()
   const refresh = async () => {
     const v = await media('aiSettings', undefined)
     set(v)
@@ -89,7 +103,6 @@ export function AgentPreferences() {
           </div>
         </form>
       )}
-      {notice && <p role="status">{notice}</p>}
     </section>
   )
 }
@@ -111,8 +124,17 @@ function ProposalCard({
   return (
     <section className="ai-card">
       <header>
+        {p.kind === 'extract' ? (
+          <Scissors size={17} />
+        ) : p.kind === 'pull' ? (
+          <Download size={17} />
+        ) : (
+          <FileText size={17} />
+        )}
         <b>{actionName[p.kind]}</b>
-        <small>{{ pending: '待确认', confirmed: '已确认', ignored: '已忽略' }[card.status]}</small>
+        <Pill tone={card.status === 'pending' ? 'warn' : card.status === 'confirmed' ? 'good' : 'neutral'}>
+          {{ pending: '待确认', confirmed: '已确认', ignored: '已忽略' }[card.status]}
+        </Pill>
       </header>
       <small>录像 #{p.input.recordingId}</small>
       {p.kind === 'extract' && (
@@ -174,7 +196,10 @@ function Message({ m }: { m: ChatItem }) {
   if (m.kind === 'tool')
     return (
       <details className="ai-tool">
-        <summary>{m.name}</summary>
+        <summary>
+          <Workflow size={14} />
+          工具调用 · {m.name}
+        </summary>
         <b>入参</b>
         <pre>{JSON.stringify(m.args, null, 2)}</pre>
         <b>结果</b>
@@ -183,8 +208,21 @@ function Message({ m }: { m: ChatItem }) {
     )
   return (
     <div className={'ai-message ' + m.kind}>
-      <small>{m.kind === 'user' ? '你' : m.kind === 'assistant' ? 'Lcut 助手' : '运行提示'}</small>
-      <p>{m.text}</p>
+      <small>
+        {m.kind === 'assistant' && <Sparkles size={14} />}{' '}
+        {m.kind === 'user' ? '你' : m.kind === 'assistant' ? 'Lcut 助手' : '运行提示'}
+      </small>
+      <div className="message-text">
+        {m.text.split(/(```[\s\S]*?```)/g).map((part, i) =>
+          part.startsWith('```') ? (
+            <pre key={i}>
+              <code>{part.slice(3, -3).replace(/^\w*\n/, '')}</code>
+            </pre>
+          ) : (
+            <p key={i}>{part}</p>
+          ),
+        )}
+      </div>
     </div>
   )
 }
@@ -195,7 +233,7 @@ export function AgentPage(links: Links) {
     [text, setText] = useState(''),
     [sending, setSending] = useState('')
   const [drafts, setDrafts] = useState<Card[]>(),
-    { act, notice, setNotice } = useActions()
+    { act, setNotice } = useActions()
   const bottom = useRef<HTMLDivElement>(null),
     follow = useRef(true)
   const list = async () => {
@@ -298,49 +336,57 @@ export function AgentPage(links: Links) {
   return (
     <div className="ai-workbench">
       <section aria-label="对话会话" className="panel ai-sessions">
-        <h2>会话</h2>
         <button
+          className="primary"
           onClick={() =>
             void act(async () => {
               await create()
             })
           }
         >
+          <Plus size={15} />
           新建会话
         </button>
-        {rows.map((r) => (
-          <button
-            aria-current={id === r.id && !drafts}
-            key={r.id}
-            onClick={() => {
-              select(r.id)
-              setDrafts(undefined)
-            }}
-          >
-            {r.title}
-          </button>
-        ))}
+        <div className="session-list">
+          {rows.map((r) => (
+            <div key={r.id} className="session-item">
+              <button
+                aria-current={id === r.id && !drafts}
+                key={r.id}
+                onClick={() => {
+                  select(r.id)
+                  setDrafts(undefined)
+                }}
+              >
+                <MessageSquare size={14} />
+                <span>{r.title}</span>
+              </button>
+              <button
+                className="icon ghost danger"
+                aria-label={'删除会话 ' + r.title}
+                disabled={r.id === id && busy}
+                onClick={() =>
+                  void act(async () => {
+                    if (!confirm('删除这段对话？已保存文案及已提交任务将保留。')) return
+                    await media('aiDelete', r.id)
+                    const remaining = await list()
+                    if (r.id === id) select(remaining[0]?.id || '')
+                  })
+                }
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
         <button onClick={() => void act(async () => setDrafts(await media('aiDrafts', undefined)))}>
+          <Bookmark size={14} />
           已保存文案
         </button>
       </section>
       <section className="panel ai-chat">
         <header>
           <h2>{drafts ? '已保存文案' : view?.title || '新会话'}</h2>
-          {id && !drafts && (
-            <button
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  if (!window.confirm('删除这段对话？已保存文案及已提交任务将保留。')) return
-                  await media('aiDelete', id)
-                  select((await list())[0]?.id || '')
-                })
-              }
-            >
-              删除会话
-            </button>
-          )}
         </header>
         <div
           className="ai-thread"
@@ -360,7 +406,9 @@ export function AgentPage(links: Links) {
           ) : (
             <>
               {!view?.items.length && !view?.partial && (
-                <p>输入录像或台词线索，查找字幕、高光或起草提取方案。</p>
+                <Empty icon={<Sparkles />} title="想从哪段录像开始？">
+                  输入台词线索，或让助手为一场录像起草提取方案。
+                </Empty>
               )}
               {view?.items.map((m, i) => (
                 <div key={i}>
@@ -389,12 +437,18 @@ export function AgentPage(links: Links) {
           >
             <textarea
               aria-label="对话内容"
-              placeholder="输入消息…"
+              placeholder="输入消息，Shift + Enter 换行"
               maxLength={32000}
               value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !busy) {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.keyCode !== 229 &&
+                  !busy
+                ) {
                   e.preventDefault()
                   send()
                 }
@@ -402,16 +456,17 @@ export function AgentPage(links: Links) {
             />
             {busy ? (
               <button type="button" onClick={() => void act(() => media('aiAbort', id))}>
+                <Square size={14} />
                 停止生成
               </button>
             ) : (
               <button className="primary" disabled={!text.trim()}>
+                <ArrowUp size={15} />
                 发送
               </button>
             )}
           </form>
         )}
-        {notice && <p role="status">{notice}</p>}
       </section>
     </div>
   )

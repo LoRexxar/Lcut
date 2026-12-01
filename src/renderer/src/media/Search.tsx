@@ -1,3 +1,5 @@
+import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
+import { Segments, Pill, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Directory, Params, SearchHit } from '../../../shared/ipc/media'
 import { media, time, useActions } from './common'
@@ -18,7 +20,7 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
     [from, start] = useState(''),
     [to, end] = useState('')
   const [hits, show] = useState<SearchHit[]>(),
-    { busy, act, notice, setNotice } = useActions()
+    { busy, act, setNotice } = useActions()
   useEffect(() => {
     void Promise.all([media('directories', undefined), media('nasDirs', undefined)]).then(
       ([l, n]) => setDirs([...l, ...n]),
@@ -40,28 +42,34 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
           })
         }}
       >
-        <label>
-          搜索字幕
+        <label className="search-input">
+          <Search size={19} />
           <input
+            aria-label="搜索字幕"
             required
             value={q.query}
-            placeholder="输入台词、关键词或话题"
+            placeholder="搜索台词、关键词或话题"
             onChange={(e) => set({ ...q, query: e.target.value })}
           />
         </label>
-        <label>
-          检索模式
-          <select value={q.mode} onChange={(e) => set({ ...q, mode: e.target.value as typeof q.mode })}>
-            <option value="hybrid">混合检索</option>
-            <option value="keyword">仅关键词</option>
-            <option value="semantic">语义检索</option>
-          </select>
-        </label>
+        <Segments
+          label="检索模式"
+          value={q.mode}
+          change={(mode) => set({ ...q, mode })}
+          choices={[
+            ['hybrid', '混合'],
+            ['keyword', '关键词'],
+            ['semantic', '语义'],
+          ]}
+        />
         <button className="primary" disabled={busy}>
           搜索
         </button>
         <details className="search-filters">
-          <summary>筛选条件</summary>
+          <summary>
+            <SlidersHorizontal size={14} />
+            高级筛选
+          </summary>
           <div>
             {' '}
             <label>
@@ -93,16 +101,26 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
           </div>
         </details>
       </form>
-      {notice && <p role="alert">{notice}</p>}
+      {(!hits || !hits.length) && (
+        <Empty icon={<Captions />} title={hits ? '没有匹配的字幕' : '跨录像检索字幕'}>
+          {hits ? '尝试缩短关键词，或放宽日期与目录范围。' : '输入一句台词，定位到对应的录像和时间点。'}
+        </Empty>
+      )}
       {hits && <h2>命中 {hits.length} 个片段</h2>}
       {hits?.map((h) => (
         <article className="panel media-box search-hit" key={h.cue.id}>
           <div className="media-row">
             <b>{h.title}</b>
-            <small>
-              {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '原片在线' : '原片离线'} ·{' '}
-              {h.sources.join(' + ')}
-            </small>
+            <div className="tags">
+              <Pill tone={h.online ? 'good' : 'neutral'}>
+                {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '原片在线' : '原片离线'}
+              </Pill>
+              {h.sources.map((source) => (
+                <Pill tone="info" key={source}>
+                  {source}
+                </Pill>
+              ))}
+            </div>
           </div>
           <p>
             <time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}
@@ -115,7 +133,10 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
               </div>
             ))}
           </details>
-          <button onClick={() => viewClip(h.recordingId, h.cue.startMs)}>查看与提取</button>
+          <button onClick={() => viewClip(h.recordingId, h.cue.startMs)} className="hit-action">
+            从此处提取
+            <ArrowUpRight size={14} />
+          </button>
           {h.syncStatus === 'nas_only' && (
             <button
               onClick={() =>

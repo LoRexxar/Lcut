@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
+import { Segments, Pill, Empty, Drawer, notify } from '../ui'
+import { useEffect, useState } from 'react'
 import { ReplicaPanel } from './Nas'
 import type { NasDir, SyncStatus } from '../../../shared/ipc/nas'
 import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
@@ -20,10 +22,9 @@ const syncNames: Record<SyncStatus, string> = {
 }
 function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void }) {
   const [draft, set] = useState<Params<'saveDirectory'>>(),
-    { act, notice, busy, setNotice } = useActions()
+    { act, busy, setNotice } = useActions()
   return (
-    <details className="panel media-box">
-      <summary>录像目录（{rows.length}）</summary>
+    <section className="directory-panel">
       {rows.map((d) => (
         <div className="media-row" key={d.id}>
           <div>
@@ -56,6 +57,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
               {d.enabled ? '停用' : '启用'}
             </button>
             <button
+              className="danger"
               disabled={busy}
               onClick={() =>
                 void act(async () => {
@@ -135,8 +137,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
           </div>
         </form>
       )}
-      {notice && <p role="alert">{notice}</p>}
-    </details>
+    </section>
   )
 }
 function Cover({ r }: { r: Recording }) {
@@ -156,7 +157,13 @@ function Cover({ r }: { r: Recording }) {
       live = false
     }
   }, [r.id, r.hasThumb])
-  return src ? <img className="cover" alt="" src={src} /> : <span className="cover">{r.format}</span>
+  return src ? (
+    <img className="cover" alt="" src={src} />
+  ) : (
+    <span className="cover placeholder">
+      <Film size={34} />
+    </span>
+  )
 }
 import { Highlights, useInsights } from './Insights'
 function Detail({
@@ -176,7 +183,7 @@ function Detail({
     [cuePage, setCuePage] = useState(0),
     [editing, edit] = useState<Cue>(),
     [rev, reload] = useState(0)
-  const { act, notice, setNotice, busy } = useActions()
+  const { act, setNotice, busy } = useActions()
   useEffect(() => {
     let live = true
     void media('transcript', record.id).then(
@@ -194,149 +201,158 @@ function Detail({
       live = false
     }
   }, [record.id, rev, revision])
-  const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    dialog.current?.showModal()
-  }, [])
+  const [tab, setTab] = useState('info')
   return (
-    <dialog ref={dialog} onCancel={close} aria-label="录像详情" className="panel media-box detail">
-      <div className="media-row">
-        <h2>录像详情</h2>
-        <button onClick={close}>关闭详情</button>
-      </div>
-      <form
-        className="media-form"
-        onSubmit={(e) => {
-          e.preventDefault()
-          void act(async () => {
-            await media('metadata', {
-              id: record.id,
-              title: draft.title,
-              category: draft.category,
-              streamerName: draft.streamerName,
-              tags: draft.tags
-                .split(/[,，]/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            })
-            refresh()
-            setNotice('录像信息已保存')
-          })
-        }}
-      >
-        {(
-          [
-            ['title', '标题'],
-            ['streamerName', '主播'],
-            ['category', '分类'],
-            ['tags', '标签（逗号分隔）'],
-          ] as const
-        ).map(([k, l]) => (
-          <label key={k}>
-            {l}
-            <input
-              required={k === 'title'}
-              value={draft[k]}
-              onChange={(e) => set({ ...draft, [k]: e.target.value })}
-            />
-          </label>
-        ))}
-        <button disabled={busy}>保存录像信息</button>
-      </form>
-      <h3>字幕（{cues.length} 句）</h3>
-      <div className="buttons">
-        {(['offline', 'cloud'] as const).map((engine) => (
-          <button
-            disabled={busy}
-            key={engine}
-            onClick={() =>
+    <Drawer title={record.title} close={close}>
+      <Segments
+        label="录像详情"
+        value={tab}
+        change={setTab}
+        choices={[
+          ['info', '信息与副本'],
+          ['subs', '字幕校对'],
+          ['ai', '摘要与高光'],
+        ]}
+      />
+      {tab === 'info' && (
+        <>
+          <form
+            className="media-form"
+            onSubmit={(e) => {
+              e.preventDefault()
               void act(async () => {
-                const id = await media('asr', { id: record.id, engine })
-                setNotice('转写任务 #' + id + ' 已加入队列')
-              })
-            }
-          >
-            {engine === 'offline' ? '离线转字幕' : '云端转字幕'}
-          </button>
-        ))}
-        <button
-          disabled={busy}
-          onClick={() =>
-            void act(async () => {
-              if (await media('importSubs', record.id)) {
-                reload((n) => n + 1)
+                await media('metadata', {
+                  id: record.id,
+                  title: draft.title,
+                  category: draft.category,
+                  streamerName: draft.streamerName,
+                  tags: draft.tags
+                    .split(/[,，]/)
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                })
                 refresh()
-              }
-            })
-          }
-        >
-          导入 SRT / VTT
-        </button>
-        {(['srt', 'txt'] as const).map((format) => (
-          <button
-            disabled={!cues.length || busy}
-            key={format}
-            onClick={() =>
-              void act(async () => {
-                if (await media('exportSubs', { id: record.id, format })) setNotice('字幕已导出')
+                setNotice('录像信息已保存')
               })
-            }
+            }}
           >
-            导出 {format.toUpperCase()}
-          </button>
-        ))}
-      </div>
-      {notice && (
-        <p className="notice" role="status">
-          {notice}
-        </p>
+            {(
+              [
+                ['title', '标题'],
+                ['streamerName', '主播'],
+                ['category', '分类'],
+                ['tags', '标签（逗号分隔）'],
+              ] as const
+            ).map(([k, l]) => (
+              <label key={k}>
+                {l}
+                <input
+                  required={k === 'title'}
+                  value={draft[k]}
+                  onChange={(e) => set({ ...draft, [k]: e.target.value })}
+                />
+              </label>
+            ))}
+            <button disabled={busy}>保存录像信息</button>
+          </form>
+          <ReplicaPanel id={record.id} revision={revision} />
+        </>
       )}
-      {cues.length > 80 && (
-        <div className="buttons">
-          <button disabled={cuePage === 0} onClick={() => setCuePage((n) => n - 1)}>
-            上一组字幕
-          </button>
-          <span>
-            第 {cuePage + 1} / {Math.ceil(cues.length / 80)} 页
-          </span>
-          <button disabled={(cuePage + 1) * 80 >= cues.length} onClick={() => setCuePage((n) => n + 1)}>
-            下一组字幕
-          </button>
-        </div>
-      )}
-      <div className="cue-list">
-        {cues.slice(cuePage * 80, (cuePage + 1) * 80).map((c) => (
-          <div className="media-row" key={c.id}>
-            <small>{time(c.startMs)}</small>
-            {editing?.id === c.id ? (
-              <>
-                <textarea value={editing.text} onChange={(e) => edit({ ...editing, text: e.target.value })} />
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    void act(async () => {
-                      await media('editCue', { id: c.id, text: editing.text })
-                      edit(undefined)
-                      reload((n) => n + 1)
-                    })
+      {tab === 'subs' && (
+        <>
+          <h3>字幕（{cues.length} 句）</h3>
+          <div className="buttons">
+            {(['offline', 'cloud'] as const).map((engine) => (
+              <button
+                disabled={busy}
+                key={engine}
+                onClick={() =>
+                  void act(async () => {
+                    const id = await media('asr', { id: record.id, engine })
+                    setNotice('转写任务 #' + id + ' 已加入队列')
+                  })
+                }
+              >
+                {engine === 'offline' ? '离线转字幕' : '云端转字幕'}
+              </button>
+            ))}
+            <button
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  if (await media('importSubs', record.id)) {
+                    reload((n) => n + 1)
+                    refresh()
                   }
-                >
-                  保存校对
-                </button>
-                <button onClick={() => edit(undefined)}>取消</button>
-              </>
-            ) : (
-              <>
-                <span>{c.text}</span>
-                <button onClick={() => edit(c)}>校对</button>
-              </>
-            )}
+                })
+              }
+            >
+              导入 SRT / VTT
+            </button>
+            {(['srt', 'txt'] as const).map((format) => (
+              <button
+                disabled={!cues.length || busy}
+                key={format}
+                onClick={() =>
+                  void act(async () => {
+                    if (await media('exportSubs', { id: record.id, format })) setNotice('字幕已导出')
+                  })
+                }
+              >
+                导出 {format.toUpperCase()}
+              </button>
+            ))}
           </div>
-        ))}
-      </div>
-      <Highlights id={record.id} state={insights} />
-      <ReplicaPanel id={record.id} revision={revision} />
-    </dialog>
+          {cues.length > 80 && (
+            <div className="buttons">
+              <button disabled={cuePage === 0} onClick={() => setCuePage((n) => n - 1)}>
+                上一组字幕
+              </button>
+              <span>
+                第 {cuePage + 1} / {Math.ceil(cues.length / 80)} 页
+              </span>
+              <button disabled={(cuePage + 1) * 80 >= cues.length} onClick={() => setCuePage((n) => n + 1)}>
+                下一组字幕
+              </button>
+            </div>
+          )}
+          <div className="cue-list">
+            {cues.slice(cuePage * 80, (cuePage + 1) * 80).map((c) => (
+              <div className="media-row" key={c.id}>
+                <small>{time(c.startMs)}</small>
+                {editing?.id === c.id ? (
+                  <>
+                    <textarea
+                      value={editing.text}
+                      onChange={(e) => edit({ ...editing, text: e.target.value })}
+                    />
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act(async () => {
+                          await media('editCue', { id: c.id, text: editing.text })
+                          edit(undefined)
+                          reload((n) => n + 1)
+                        })
+                      }
+                    >
+                      保存校对
+                    </button>
+                    <button onClick={() => edit(undefined)}>取消</button>
+                  </>
+                ) : (
+                  <>
+                    <span>{c.text}</span>
+                    <button onClick={() => edit(c)}>校对</button>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      {tab === 'ai' && <Highlights id={record.id} state={insights} />}
+    </Drawer>
   )
 }
 export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
@@ -345,6 +361,11 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     [rows, setRows] = useState<Recording[]>([]),
     [selected, select] = useState<Recording>(),
     [rev, bump] = useState(0)
+  const [view, setView] = useState<'grid' | 'list'>(() =>
+    localStorage.getItem('lcut.libraryView') === 'list' ? 'list' : 'grid',
+  )
+  const [manage, setManage] = useState(false)
+  const { act, busy } = useActions()
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
   const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
@@ -374,14 +395,57 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
   const update = (v: Partial<typeof query>) => set({ ...query, offset: 0, ...v })
   return (
     <div className="media-stack">
-      <Directories rows={dirs} refresh={() => bump((n) => n + 1)} />
+      <div className="collection-bar">
+        <div className="inline">
+          <Film size={17} />
+          <h2>全部录像</h2>
+          <span className="count">
+            {rows.length}
+            {rows.length === 50 ? '＋' : ''}
+          </span>
+        </div>
+        <div className="buttons">
+          <button onClick={() => setManage(true)}>
+            <FolderOpen />
+            本地目录管理
+          </button>
+          <button
+            className="primary"
+            disabled={busy || !dirs.some((d) => d.enabled)}
+            onClick={() =>
+              void act(async () => {
+                const enabled = dirs.filter(
+                  (d) => d.enabled && (!query.directoryId || query.directoryId === d.id),
+                )
+                if (!enabled.length) {
+                  setManage(true)
+                  return
+                }
+                for (const d of enabled) await media('scan', d.id)
+                notify('扫描任务已加入队列', 'good')
+              })
+            }
+          >
+            <ScanLine />
+            扫描目录
+          </button>
+        </div>
+      </div>
+      {manage && (
+        <Drawer title="本地目录管理" close={() => setManage(false)}>
+          <Directories rows={dirs} refresh={() => bump((n) => n + 1)} />
+        </Drawer>
+      )}
       <div className="media-filters">
-        <input
-          aria-label="搜索录像"
-          placeholder="搜索标题、分类或标签"
-          value={query.keyword ?? ''}
-          onChange={(e) => update({ keyword: e.target.value })}
-        />
+        <label className="search-input">
+          <Search size={16} />
+          <input
+            aria-label="搜索录像"
+            placeholder="搜索标题、分类或标签"
+            value={query.keyword ?? ''}
+            onChange={(e) => update({ keyword: e.target.value })}
+          />
+        </label>
         <select
           aria-label="录像目录"
           value={query.directoryId ?? ''}
@@ -433,6 +497,18 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
             </option>
           ))}
         </select>
+        <Segments
+          label="录像视图"
+          value={view}
+          change={(v) => {
+            setView(v)
+            localStorage.setItem('lcut.libraryView', v)
+          }}
+          choices={[
+            ['grid', <LayoutGrid aria-label="网格视图" size={16} />],
+            ['list', <List aria-label="列表视图" size={16} />],
+          ]}
+        />
       </div>
       {error && <p role="alert">{error}</p>}
       {selected && (
@@ -444,40 +520,54 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
           refresh={() => bump((n) => n + 1)}
         />
       )}
-      <section className="panel media-box">
+      <div className={'recordings ' + view}>
         {rows.map((r) => (
-          <div className="media-row" key={r.id}>
-            <Cover r={r} />
-            <div className="grow">
-              <b>{r.title}</b>
+          <article className="recording" key={r.id}>
+            <button className="frame" aria-label={'打开录像 ' + r.title} onClick={() => viewClip(r.id)}>
+              <Cover r={r} />
+              <span className="format">{r.format.toUpperCase()}</span>
+              <time>{time(r.durationMs)}</time>
+            </button>
+            <div className="record-body">
+              <h3 title={r.title}>{r.title}</h3>
               <small>
-                {[
-                  r.streamerName,
-                  r.category,
-                  r.format,
-                  r.durationMs ? time(r.durationMs) : '时长待探测',
-                  statusName[r.asrStatus],
-                  syncNames[r.syncStatus],
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
+                {r.streamerName || '未指定主播'} · {new Date(r.recordedAt).toLocaleDateString('zh-CN')}
               </small>
+              <div className="tags">
+                <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>
+                  {statusName[r.asrStatus] || r.asrStatus}
+                </Pill>
+                <Pill tone={r.syncStatus === 'local_only' ? 'neutral' : 'info'}>
+                  {syncNames[r.syncStatus]}
+                </Pill>
+              </div>
             </div>
-            <button onClick={() => select(r)}>详情与字幕</button>
-            <button onClick={() => viewClip(r.id)}>查看与提取</button>
-          </div>
+            <footer>
+              <button className="sm ghost" onClick={() => select(r)}>
+                详情
+              </button>
+              <button className="sm" onClick={() => viewClip(r.id)}>
+                查看与提取
+                <ArrowUpRight size={13} />
+              </button>
+            </footer>
+          </article>
         ))}
-        {!rows.length && <p>当前筛选下没有录像。可在上方添加目录并扫描。</p>}
-        <div className="buttons">
-          <button disabled={!query.offset} onClick={() => update({ offset: (query.offset ?? 0) - 50 })}>
-            上一页
-          </button>
-          <span>第 {1 + (query.offset ?? 0) / 50} 页</span>
-          <button disabled={rows.length < 50} onClick={() => update({ offset: (query.offset ?? 0) + 50 })}>
-            下一页
-          </button>
-        </div>
-      </section>
+      </div>
+      {!rows.length && (
+        <Empty icon={<Film />} title="没有匹配的录像">
+          调整筛选条件，或在本地目录管理中添加录像目录。
+        </Empty>
+      )}
+      <div className="buttons">
+        <button disabled={!query.offset} onClick={() => update({ offset: (query.offset ?? 0) - 50 })}>
+          上一页
+        </button>
+        <span>第 {1 + (query.offset ?? 0) / 50} 页</span>
+        <button disabled={rows.length < 50} onClick={() => update({ offset: (query.offset ?? 0) + 50 })}>
+          下一页
+        </button>
+      </div>
     </div>
   )
 }
