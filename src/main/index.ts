@@ -132,7 +132,7 @@ async function start() {
   handle('check-update', checkUpdate)
   handle('list-jobs', () => queue.list())
   handle('enqueue-health', () => queue.enqueue('health'))
-  handle('retry-job', (id) => queue.retry(id))
+  handle('retry-job', (id) => media.retryJob(id))
   function registerMedia<K extends MediaChannel>(channel: K) {
     ipcMain.handle('media:' + channel, (event, raw: unknown) => {
       if (

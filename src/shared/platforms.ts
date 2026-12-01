@@ -1,3 +1,21 @@
+export const lines = [
+  'bldsa',
+  'cnbldsa',
+  'andsa',
+  'atdsa',
+  'bda2',
+  'cnbd',
+  'anbd',
+  'atbd',
+  'tx',
+  'cntx',
+  'antx',
+  'attx',
+  'txa',
+  'alia',
+  'estx',
+  'akbd',
+] as const
 export const platforms = {
   bilibili: 'B站',
   douyin: '抖音',

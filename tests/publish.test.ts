@@ -1,0 +1,16 @@
+import test from 'node:test'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { resolve, join } from 'node:path'
+test('桌面 DPAPI 多账号隔离、真实截帧、批量投稿回执、重试与取消清理', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-publish-')),
+    env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  await promisify(execFile)(
+    process.execPath,
+    ['--user-data-dir=' + root, resolve('tests/fixtures/publish-electron.cjs')],
+    { env, windowsHide: true, timeout: 100000 },
+  )
+})

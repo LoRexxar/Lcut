@@ -36,6 +36,13 @@
       "when": 1796112000001,
       "tag": "0004_agent_decisions",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796112000002,
+      "tag": "0005_publish_ledger",
+      "breakpoints": true
     }
   ]
 }

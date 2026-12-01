@@ -227,6 +227,7 @@ export const publishAccounts = sqliteTable('publish_accounts', {
   authStoreRef: text('auth_store_ref'),
   authStatus: text('auth_status'),
   lastCheckedAt: integer('last_checked_at'),
+  remoteUid: text('remote_uid'),
 })
 
 export const publishTasks = sqliteTable('publish_tasks', {
@@ -234,9 +235,9 @@ export const publishTasks = sqliteTable('publish_tasks', {
   assetId: integer('asset_id')
     .notNull()
     .references(() => publishAssets.id, { onDelete: 'cascade' }),
-  accountId: integer('account_id')
-    .notNull()
-    .references(() => publishAccounts.id, { onDelete: 'restrict' }),
+  accountId: integer('account_id').references(() => publishAccounts.id, { onDelete: 'set null' }),
+  accountName: text('account_name'),
+  jobId: integer('job_id'),
   platform: text('platform').notNull(),
   title: text('title').notNull(),
   description: text('description'),

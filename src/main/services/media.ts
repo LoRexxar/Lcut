@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 import type { Store } from '../db'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -19,7 +21,12 @@ import { Sync, type SyncTask } from './sync'
 import type { JobQueue } from './queue'
 import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
 import { spawn } from 'node:child_process'
-import { extname } from 'node:path'
+import { Accounts } from './publish/accounts'
+import { Bilibili } from './publish/adapters/bilibili'
+import { Biliup } from '../sidecars/biliup'
+import { Publishing } from './publish'
+import { PublishAssets } from './publish/assets'
+import { join, extname } from 'node:path'
 import { access } from 'node:fs/promises'
 import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
@@ -97,6 +104,13 @@ export function createMedia(
   const sync = new Sync(storage, dataDir, library, schedule)
   const source = (id: number) => library.source(id)
   const extractor = new Extractor(db, dataDir, tools, source)
+  const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
+  const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
+  const vault = new Vault(store.orm)
+  const adapter: Bilibili = new Bilibili(cli, vault, (id, uid, raw) => accounts.storeCredential(id, uid, raw))
+  const accounts = new Accounts(db, vault, adapter)
+  const assets = new PublishAssets(db, dataDir, tools, extractor, aiSettings)
+  const publisher = new Publishing(db, assets, accounts, adapter, queue)
   const server = new MediaServer(tools, async (id) => {
     const path = await source(id)
     return path ? { path, ...extractor.recording(id) } : null
@@ -131,6 +145,7 @@ export function createMedia(
       .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
+    publish: { concurrency: 1, run: (j, p, s) => publisher.run(j, p, s) },
     ai_summary: {
       concurrency: 1,
       async run(job, progress, signal) {
@@ -180,6 +195,42 @@ export function createMedia(
     },
   }
   const methods: Methods = {
+    pubOverview: () => ({ assets: assets.list(), accounts: accounts.list(), tasks: publisher.list() }),
+    async pubImport() {
+      const r = await dialog.showOpenDialog(window(), {
+        title: '导入独立成片',
+        properties: ['openFile'],
+        filters: [{ name: '视频', extensions: ['mp4', 'mkv', 'mov', 'ts', 'flv', 'avi', 'webm', 'm4v'] }],
+      })
+      return r.canceled ? null : assets.import(r.filePaths[0])
+    },
+    async pubCover({ asset, ms }) {
+      if (ms !== undefined) return assets.cover(asset, ms)
+      const r = await dialog.showOpenDialog(window(), {
+        properties: ['openFile'],
+        filters: [{ name: '封面图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+      })
+      return r.canceled ? null : assets.cover(asset, r.filePaths[0])
+    },
+    pubCreate: (x) => publisher.create(x),
+    pubSubmit: (x) => publisher.submit(x.id, x.reviewed),
+    async pubOpen(id) {
+      const t = publisher.task(id)
+      if (
+        t.status !== 'published' ||
+        !t.url ||
+        !/^https:\/\/www\.bilibili\.com\/video\/(?:BV[a-zA-Z0-9]{10}|av\d+)$/.test(t.url)
+      )
+        throw new Error('作品链接无效')
+      await shell.openExternal(t.url)
+    },
+    pubGenerate: (x) => assets.generate(x.asset, x.platforms),
+    pubAccountAdd: () => accounts.add(),
+    pubAccountRemove: (id) => accounts.remove(id),
+    pubLogin: (id) => accounts.login(id),
+    pubLoginState: (id) => accounts.status(id),
+    pubLoginCancel: (id) => accounts.cancelLogin(id),
+    pubCheck: (id) => accounts.check(id),
     aiDrafts: () => agentTools.drafts(),
     aiSettings: () => aiSettings.public(),
     aiSaveSettings: (input) => aiSettings.save(input),
@@ -366,6 +417,7 @@ export function createMedia(
         | { type: string; status: string; payload_json: string }
         | undefined
       queue().cancel(id)
+      if (row?.type === 'publish') publisher.cancel(id)
       if (row?.type === 'asr' && row.status === 'pending')
         restoreStatus(JSON.parse(row.payload_json).id, 'pending')
     },
@@ -373,7 +425,10 @@ export function createMedia(
   return {
     handlers,
     methods,
+    retryJob: (id: number) => publisher.retry(id),
     start: async () => {
+      publisher.recover()
+      await cli.start()
       await sync.recover()
       await Promise.all([
         server.start(),
@@ -383,6 +438,7 @@ export function createMedia(
           .map((d) => library.watchDirectory(d.id)),
       ])
     },
-    stop: () => Promise.all([sessions.stop(), server.stop(), library.stop(), rc.stop()]),
+    stop: () =>
+      Promise.all([accounts.stop(), cli.stop(), sessions.stop(), server.stop(), library.stop(), rc.stop()]),
   }
 }

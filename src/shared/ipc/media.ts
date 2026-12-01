@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { publishInputs, type PublishResults } from './publish'
 import { agentInputs, type AgentResults } from './agent'
 import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
@@ -7,6 +8,7 @@ const id = z.number().int().positive()
 const short = z.string().trim().max(500)
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
 export const mediaInputs = {
+  ...publishInputs,
   ...agentInputs,
   ...nasInputs,
   ...clipInputs,
@@ -99,7 +101,7 @@ export type MediaConfig = {
   quietSeconds: number
 }
 export type ModelStatus = { ready: boolean; bytes: number; total: number }
-export interface MediaResults extends AgentResults, ClipResults, NasResults {
+export interface MediaResults extends PublishResults, AgentResults, ClipResults, NasResults {
   directories: Directory[]
   chooseFolder: string | null
   saveDirectory: void

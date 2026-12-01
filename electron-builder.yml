@@ -1,11 +1,14 @@
 appId: io.github.lorexxar.lcut
 productName: Lcut
+# node-pty 自带 Windows N-API 二进制，SQLite 在 postinstall 中单独匹配 Electron ABI。
+npmRebuild: false
 directories:
   output: release
 files:
   - out/**/*
 asarUnpack:
   - "**/*.node"
+  - "**/node-pty/**/*"
   - "**/sqlite-vec-windows-x64/**"
 extraResources:
   - from: resources/bin

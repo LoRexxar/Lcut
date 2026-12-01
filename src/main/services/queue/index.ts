@@ -8,6 +8,8 @@ type Handler = {
   run: (job: Job, progress: (percent: number) => void, signal: AbortSignal) => Promise<void>
 }
 
+export class ManualJobError extends Error {}
+
 export class JobQueue {
   private readonly active = new Map<number, Promise<void>>()
   private readonly controllers = new Map<number, AbortController>()
@@ -59,8 +61,13 @@ export class JobQueue {
       )
       .returning({ id: jobs.id })
       .all()
-    this.changed()
-    this.schedule()
+    const notify = () => {
+      this.changed()
+      this.schedule()
+    }
+    // 投稿在外层事务中同时写台账和队列，事务提交后再调度。
+    if (type === 'publish') queueMicrotask(notify)
+    else notify()
     return rows.map((row) => row.id)
   }
 
@@ -150,7 +157,8 @@ export class JobQueue {
     try {
       signal.throwIfAborted()
       await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
-      signal.throwIfAborted()
+      // 平台回执已持久化后，迟到的取消不能覆盖成功状态。
+      if (job.type !== 'publish') signal.throwIfAborted()
     } catch (error) {
       if (controller.signal.aborted) {
         this.update(job.id, { status: 'cancelled', progress: 0, lastError: null })
@@ -158,7 +166,7 @@ export class JobQueue {
         this.update(job.id, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
       } else {
         this.update(job.id, {
-          status: job.attempts < job.maxAttempts ? 'pending' : 'failed',
+          status: !(error instanceof ManualJobError) && job.attempts < job.maxAttempts ? 'pending' : 'failed',
           lastError: error instanceof Error ? error.message : String(error),
           progress: 0,
         })

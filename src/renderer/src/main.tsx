@@ -6,7 +6,6 @@ import {
   ArrowRight,
   AudioLines,
   ChevronRight,
-  CircleDashed,
   Clapperboard,
   Cpu,
   Database,
@@ -31,6 +30,7 @@ import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
+import { PublishPage } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
 import { MediaSettingsPage } from './media/Settings'
@@ -61,6 +61,7 @@ const labels = {
   cancelled: '已取消',
 }
 const jobNames: Record<string, string> = {
+  publish: '作品投稿',
   health: '系统健康检查',
   scan: '扫描录像目录',
   asr: '语音转字幕',
@@ -478,14 +479,7 @@ function App() {
           )}
           {page === '设置' && <AgentPreferences />}
           {page === '设置' && <NasSettings jobs={jobs} />}
-          {!['AI 助手', '录像库', '字幕搜索', '片段提取', '设置', '任务中心', '系统状态概览'].includes(
-            page,
-          ) && (
-            <section className="panel empty">
-              <CircleDashed />
-              <h3>{page}将在后续阶段开放</h3>
-            </section>
-          )}
+          {page === '多平台发布' && <PublishPage jobs={jobs} viewClip={viewClip} />}
         </div>
       </main>
     </div>

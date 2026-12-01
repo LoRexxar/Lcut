@@ -30,7 +30,18 @@ export async function modelEndpoint() {
       name = '',
       args: unknown,
       step = ''
-    if (!names.length) {
+    if (!names.length && JSON.parse(prompt.startsWith('{') ? prompt : '{}').platforms) {
+      const request = JSON.parse(prompt)
+      step = 'publish'
+      answer = JSON.stringify(
+        request.platforms.map((p: { platform: string; name: string }) => ({
+          platform: p.platform,
+          title: p.name + ' · ' + request.title,
+          description: '成片回顾',
+          tags: ['回顾'],
+        })),
+      )
+    } else if (!names.length) {
       const data = JSON.parse(prompt)
       step = data.cues ? 'map' : 'reduce'
       const h = data.cues

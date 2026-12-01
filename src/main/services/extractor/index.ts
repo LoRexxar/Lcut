@@ -99,7 +99,7 @@ export class Extractor {
       }
     })
   }
-  private async inspect(path: string, signal?: AbortSignal) {
+  async inspect(path: string, signal?: AbortSignal) {
     const json = JSON.parse(
       await this.tools.run(
         'ffprobe',
@@ -272,6 +272,8 @@ export class Extractor {
   }
   remove(id: number) {
     const a = this.asset(id)
+    if (this.db.prepare('SELECT 1 FROM publish_tasks WHERE asset_id=?').get(id))
+      throw new Error('该成片已关联发布台账，无法删除记录')
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM publish_assets WHERE id=?').run(id)
       if (a.source === 'extracted_clip')
