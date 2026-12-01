@@ -1,11 +1,11 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, Tray } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, shell, Tray } from 'electron'
 import { createMedia } from './services/media'
 import { mediaInputs, type MediaChannel, type Params } from '../shared/ipc/media'
 import { join } from 'node:path'
 import { openDatabase } from './db'
 import { JobQueue } from './services/queue'
 import { SettingsStore } from './services/settings'
-import { configureUpdates, checkUpdate } from './services/updates'
+import { Updates, releasesUrl } from './services/updates'
 import { resourceDirectory, SidecarManager } from './sidecars/manager'
 import { inputs, type Channel, type Input, type Overview, type Results } from '../shared/ipc'
 
@@ -13,6 +13,17 @@ let window: BrowserWindow | null = null
 let tray: Tray | null = null
 let quitting = false
 let cleanup: (() => Promise<void>) | undefined
+
+function prepareQuit(): Promise<void> {
+  quitting = true
+  return (
+    cleanup?.()
+      .catch((error) => console.error('退出清理失败', error))
+      .finally(() => {
+        cleanup = undefined
+      }) ?? Promise.resolve()
+  )
+}
 
 function showWindow() {
   if (window?.isMinimized()) window.restore()
@@ -129,7 +140,17 @@ async function start() {
     })
     return result.canceled ? settings.read() : settings.save({ dataDir: result.filePaths[0] })
   })
-  handle('check-update', checkUpdate)
+  const updates = new Updates(
+    app.getVersion(),
+    app.isPackaged,
+    (state) => window?.webContents.send('update-state', state),
+    prepareQuit,
+  )
+  handle('update-state', () => updates.read())
+  handle('check-update', () => updates.check())
+  handle('download-update', () => updates.download())
+  handle('install-update', () => updates.install())
+  handle('open-releases', () => shell.openExternal(releasesUrl))
   handle('list-jobs', () => queue.list())
   handle('enqueue-health', () => queue.enqueue('health'))
   handle('retry-job', (id) => media.retryJob(id))
@@ -177,14 +198,12 @@ async function start() {
     window = null
   })
   applyTray(settings.read().tray)
-  configureUpdates()
   await media.start()
   queue.start()
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
     await window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else await window.loadFile(join(__dirname, '../renderer/index.html'))
-  if (settings.read().autoCheck && app.isPackaged)
-    void checkUpdate().catch((error) => console.error('启动更新检查失败', error.message))
+  if (settings.read().autoCheck && app.isPackaged) void updates.check()
 }
 
 if (app.requestSingleInstanceLock()) {
@@ -194,13 +213,7 @@ if (app.requestSingleInstanceLock()) {
     if (!cleanup) return
     event.preventDefault()
     if (quitting) return
-    quitting = true
-    void cleanup()
-      .catch((error) => console.error('退出清理失败', error))
-      .finally(() => {
-        cleanup = undefined
-        app.quit()
-      })
+    void prepareQuit().then(() => app.quit())
   })
   void app
     .whenReady()

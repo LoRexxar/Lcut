@@ -37,6 +37,7 @@ import { notify, Pill, Segments, Toasts } from './ui'
 import { PublishPage } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
+import { UpdatePanel, useUpdateState } from './Updates'
 import { MediaSettingsPage } from './media/Settings'
 import './media/style.css'
 
@@ -311,10 +312,15 @@ function App() {
   }
   const [info, setInfo] = useState<Overview>()
   const [settings, setSettings] = useState<Settings>()
+  const update = useUpdateState(api)
+  const [updateVisit, setUpdateVisit] = useState(0)
   const [jobs, setJobs] = useState<Job[]>([])
   const [busy, setBusy] = useState(false)
   const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
   const [category, setCategory] = useState<string>('常规与存储')
+  useLayoutEffect(() => {
+    if (updateVisit) document.getElementById('app-update')?.scrollIntoView({ block: 'center' })
+  }, [updateVisit])
   const toggleTheme = () => {
     applyTheme(!dark)
     localStorage.setItem('lcut.theme', dark ? 'light' : 'dark')
@@ -444,6 +450,19 @@ function App() {
             )}
           </div>
           <div className="bar-end">
+            {(update?.status === 'available' || update?.status === 'downloaded') && (
+              <button
+                className="update-badge"
+                onClick={() => {
+                  setPage('设置')
+                  setCategory('常规与存储')
+                  setUpdateVisit((n) => n + 1)
+                }}
+              >
+                <ArrowDownToLine size={14} />
+                {update.status === 'downloaded' ? '重启更新' : '有新版本'}
+              </button>
+            )}
             <i className="dot" />
             {info ? '本机在线' : '连接中'}
             {themeButton}
@@ -566,16 +585,6 @@ function App() {
                       </div>
                     ))}
                     <div className="row">
-                      <b>应用更新</b>
-                      <button
-                        disabled={busy}
-                        onClick={() => void action(async () => notify(await api.checkUpdate()))}
-                      >
-                        <ArrowDownToLine size={15} />
-                        检查更新
-                      </button>
-                    </div>
-                    <div className="row">
                       <b>Sidecar 与硬件编码器</b>
                       <button
                         disabled={busy}
@@ -592,6 +601,7 @@ function App() {
                   </section>
                 )}
                 {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} />}
+                {category === '常规与存储' && <UpdatePanel api={api} state={update} />}
                 {category === '常规与存储' && <ClipPreferences />}
                 {category === 'AI 与自动化' && <AgentPreferences />}
                 {category === '极空间与同步' && <NasSettings jobs={jobs} />}

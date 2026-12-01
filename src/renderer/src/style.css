@@ -922,3 +922,12 @@ main {
     transform: translateY(4px);
   }
 }
+
+.update-summary > div:first-child { min-width: 0; }
+.update-summary .pill { margin-inline-start: 9px; }
+.update-summary small { white-space: pre-line; overflow-wrap: anywhere; }
+.update-summary .update-error { color: var(--bad); }
+.update-progress { padding: 0 16px 16px; }
+.update-progress progress { width: 100%; }
+.update-progress small { font-variant-numeric: tabular-nums; margin-top: 6px; }
+.bar-end .update-badge { min-height: 28px; height: 28px; border-radius: 99px; color: var(--accent); }

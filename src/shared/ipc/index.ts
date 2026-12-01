@@ -9,6 +9,25 @@ export type Settings = {
   tray: boolean
   autoCheck: boolean
 }
+export type UpdateState = {
+  currentVersion: string
+  status:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'downloading'
+    | 'downloaded'
+    | 'up-to-date'
+    | 'error'
+    | 'unsupported'
+  latestVersion?: string
+  percent?: number
+  transferred?: number
+  total?: number
+  bytesPerSecond?: number
+  message?: string
+  checkedAt?: number
+}
 export type BinaryStatus = { name: BinaryName; ready: boolean; detail: string }
 export type EncoderStatus = { name: (typeof encoders)[number]; available: boolean | null; detail: string }
 export type Overview = {
@@ -24,6 +43,10 @@ export const inputs = {
   'set-preferences': z.object({ tray: z.boolean(), autoCheck: z.boolean() }).strict(),
   'select-directory': z.undefined(),
   'check-update': z.undefined(),
+  'update-state': z.undefined(),
+  'download-update': z.undefined(),
+  'install-update': z.undefined(),
+  'open-releases': z.undefined(),
   'list-jobs': z.undefined(),
   'enqueue-health': z.undefined(),
   'retry-job': z.number().int().positive(),
@@ -34,7 +57,11 @@ export type Results = {
   settings: Settings
   'set-preferences': Settings
   'select-directory': Settings
-  'check-update': string
+  'check-update': UpdateState
+  'update-state': UpdateState
+  'download-update': UpdateState
+  'install-update': void
+  'open-releases': void
   'list-jobs': Job[]
   'enqueue-health': number
   'retry-job': void
@@ -47,7 +74,12 @@ export interface Desktop {
   settings(): Promise<Settings>
   preferences(input: Input<'set-preferences'>): Promise<Settings>
   selectDirectory(): Promise<Settings>
-  checkUpdate(): Promise<string>
+  updateState(): Promise<UpdateState>
+  checkUpdate(): Promise<UpdateState>
+  downloadUpdate(): Promise<UpdateState>
+  installUpdate(): Promise<void>
+  openReleases(): Promise<void>
+  onUpdate(fn: (state: UpdateState) => void): () => void
   listJobs(): Promise<Job[]>
   enqueueHealth(): Promise<number>
   retryJob(id: number): Promise<void>
