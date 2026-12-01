@@ -177,7 +177,7 @@ export class SubtitleSearch {
       }
     }
     const get = this.db.prepare(
-      `SELECT ${cueFields},s.transcript_id tid,r.id recordingId,r.title,coalesce(r.streamer_name,'') streamer FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id AND t.is_active=1 JOIN recordings r ON r.id=t.recording_id WHERE s.id=?`,
+      `SELECT ${cueFields},s.transcript_id tid,r.id recordingId,r.title,r.sync_status syncStatus,coalesce(r.streamer_name,'') streamer FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id AND t.is_active=1 JOIN recordings r ON r.id=t.recording_id WHERE s.id=?`,
     )
     const around = this.db.prepare(
       `SELECT ${cueFields} FROM transcript_segments s WHERE s.transcript_id=? AND s.end_ms>=? AND s.start_ms<=? ORDER BY s.seq`,
@@ -186,14 +186,21 @@ export class SubtitleSearch {
     const online = new Map<number, boolean>()
     for (const [id, rank] of [...ranks].sort((a, b) => b[1].score - a[1].score).slice(0, 40)) {
       const row = get.get(id) as
-        | (Cue & { tid: number; recordingId: number; title: string; streamer: string })
+        | (Cue & {
+            tid: number
+            recordingId: number
+            title: string
+            streamer: string
+            syncStatus: SearchHit['syncStatus']
+          })
         | undefined
       if (!row) continue
-      const { tid, recordingId, title, streamer, ...cue } = row
+      const { tid, recordingId, title, streamer, syncStatus, ...cue } = row
       if (!online.has(recordingId)) online.set(recordingId, await this.online(recordingId))
       result.push({
         cue,
         recordingId,
+        syncStatus,
         title,
         streamer,
         context: around.all(tid, cue.startMs - 30000, cue.endMs + 30000) as Cue[],

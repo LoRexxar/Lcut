@@ -89,7 +89,8 @@ async function start() {
     },
   )
   cleanup = async () => {
-    await Promise.all([media.stop(), queue.stop(), sidecars.stop()])
+    await queue.stop()
+    await Promise.all([media.stop(), sidecars.stop()])
     sqlite.close()
     tray?.destroy()
   }
@@ -174,8 +175,8 @@ async function start() {
   })
   applyTray(settings.read().tray)
   configureUpdates()
-  queue.start()
   await media.start()
+  queue.start()
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
     await window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else await window.loadFile(join(__dirname, '../renderer/index.html'))

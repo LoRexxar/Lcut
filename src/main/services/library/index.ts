@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { open, readdir, stat, realpath, mkdir, readFile } from 'node:fs/promises'
-import { basename, extname, isAbsolute, join, relative } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { watch, type FSWatcher } from 'chokidar'
 import type { Store } from '../../db'
@@ -47,13 +47,18 @@ export class Library {
     private tools: SidecarManager,
     private quietMs: () => number,
     private requestScan: (id: number) => void,
+    private nas?: {
+      ready: (recording: number, dir: number) => void
+      match: (size: number, hash: string, signal: AbortSignal) => Promise<number | undefined>
+      source: (id: number, hydrate: boolean) => Promise<string | null>
+    },
   ) {}
 
   directories(): Directory[] {
     const rows = this.db
       .prepare(
         `SELECT id,name,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,
-      watch_enabled watchEnabled,enabled FROM storage_directories WHERE kind='local' ORDER BY id`,
+      watch_enabled watchEnabled,enabled FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY id`,
       )
       .all() as Directory[]
     return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled }))
@@ -62,6 +67,9 @@ export class Library {
     if (!isAbsolute(input.path)) throw new Error('请选择绝对目录')
     const old = this.directories().find((d) => d.id === input.id)
     const path = input.path === old?.path ? old.path : await realpath(input.path)
+    const cacheRelative = relative(resolve(this.dataDir, 'nas-cache'), path)
+    if (cacheRelative !== '..' && !cacheRelative.startsWith('..' + sep) && !isAbsolute(cacheRelative))
+      throw new Error('拉取缓存由工作台管理，请选择其他录像目录')
     if ((!old || path !== old.path) && !(await stat(path)).isDirectory()) throw new Error('路径不是目录')
     if (this.directories().some((d) => d.id !== input.id && d.path.toLowerCase() === path.toLowerCase()))
       throw new Error('目录已存在')
@@ -98,10 +106,15 @@ export class Library {
     this.db.transaction(() => {
       this.db
         .prepare(
-          "DELETE FROM recording_locations WHERE directory_id IN (SELECT id FROM storage_directories WHERE id=? AND kind='local')",
+          "DELETE FROM recording_locations WHERE directory_id IN (SELECT id FROM storage_directories WHERE id=? AND kind='local' AND NOT is_cache)",
         )
         .run(id)
-      this.db.prepare("DELETE FROM storage_directories WHERE id=? AND kind='local'").run(id)
+      this.db
+        .prepare(
+          "DELETE FROM sync_rules WHERE (source_dir_id=? OR target_dir_id=?) AND EXISTS(SELECT 1 FROM storage_directories WHERE id=? AND kind='local' AND NOT is_cache)",
+        )
+        .run(id, id, id)
+      this.db.prepare("DELETE FROM storage_directories WHERE id=? AND kind='local' AND NOT is_cache").run(id)
     })()
     await this.unwatch(id)
   }
@@ -163,6 +176,7 @@ export class Library {
         signal.throwIfAborted()
         const path = join(folder, entry.name)
         if (entry.isDirectory()) {
+          if (relative(join(this.dataDir, 'nas-cache'), path) === '') continue
           await walk(path)
           continue
         }
@@ -182,7 +196,7 @@ export class Library {
       const mark = this.db.prepare(
         "UPDATE recording_locations SET state='missing' WHERE directory_id=? AND relative_path=?",
       )
-      for (const p of prior) if (!seen.has(p.path)) mark.run(id, p.path)
+      for (const p of prior) if (p.state === 'present' && !seen.has(p.path)) mark.run(id, p.path)
     })()
     const total = observed.size
     const errors: string[] = []
@@ -200,10 +214,11 @@ export class Library {
           }
           if (s) {
             const hash = await fingerprint(path, s.size)
-            const record = this.db.prepare('SELECT id FROM recordings WHERE fast_fingerprint=?').get(hash) as
-              | { id: number }
-              | undefined
-            const meta = record ? null : await this.probe(path, hash, signal)
+            const record = this.db
+              .prepare('SELECT id,duration_ms duration FROM recordings WHERE fast_fingerprint=?')
+              .get(hash) as { id: number; duration: number | null } | undefined
+            const existing = record?.id ?? (await this.nas?.match(s.size, hash, signal))
+            const meta = record?.duration ? null : await this.probe(path, hash, signal)
             const end = await fileStat(path)
             if (end && (s.size !== end.size || s.mtimeMs !== end.mtimeMs)) {
               observed.set(rel, end)
@@ -212,7 +227,7 @@ export class Library {
             if (end && valid())
               this.db.transaction(() => {
                 const recordingId =
-                  record?.id ??
+                  existing ??
                   this.db
                     .prepare(
                       `INSERT INTO recordings(title,streamer_name,category,recorded_at,duration_ms,file_size,fast_fingerprint,video_codec,audio_codec,width,height,fps,thumb_path)
@@ -233,12 +248,14 @@ export class Library {
                       meta!.fps,
                       meta!.thumb,
                     ).lastInsertRowid
+                if (existing && meta) this.saveProbe(existing, hash, meta)
                 this.db
                   .prepare(
                     `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
                 ON CONFLICT(directory_id,relative_path) DO UPDATE SET recording_id=excluded.recording_id,state='present',verified_at=excluded.verified_at,observed_size=excluded.observed_size,observed_mtime=excluded.observed_mtime`,
                   )
                   .run(recordingId, id, rel, Date.now(), s.size, s.mtimeMs)
+                this.nas?.ready(Number(recordingId), id)
               })()
           }
         } catch (error) {
@@ -312,15 +329,16 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
-      duration_ms durationMs,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
+      sync_status syncStatus,duration_ms durationMs,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
       (SELECT relative_path FROM recording_locations WHERE recording_id=r.id ORDER BY state='present' DESC LIMIT 1) path
       FROM recordings r WHERE (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations l WHERE l.recording_id=r.id AND l.directory_id=@dir))
-      AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)
+      AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)
       AND (@q='' OR instr(lower(title||' '||coalesce(tags_json,'')||' '||coalesce(category,'')||' '||coalesce(streamer_name,'')),lower(@q))>0)
       ORDER BY recorded_at DESC,r.id DESC LIMIT 50 OFFSET @offset`,
       )
       .all({
         dir: f.directoryId ?? null,
+        storage: f.storage ?? '',
         stream: f.streamer ?? '',
         status: f.status ?? '',
         q: f.keyword ?? '',
@@ -355,19 +373,26 @@ export class Library {
       throw e
     }
   }
-  async source(id: number) {
+  async source(id: number, hydrate = true) {
     const rows = this.db
       .prepare(
-        `SELECT d.path,l.relative_path file,l.observed_size size,l.observed_mtime mtime FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+        `SELECT l.id,d.path,l.relative_path file,l.observed_size size,l.observed_mtime mtime FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.recording_id=? AND l.state='present' AND d.kind='local' ORDER BY d.enabled DESC`,
       )
-      .all(id) as { path: string; file: string; size: number | null; mtime: number | null }[]
+      .all(id) as { id: number; path: string; file: string; size: number | null; mtime: number | null }[]
     for (const r of rows) {
       const path = join(r.path, r.file)
       try {
         const s = await stat(path)
         if (s.isFile() && (r.size === null || (s.size === r.size && s.mtimeMs === r.mtime))) return path
+        this.db
+          .prepare("UPDATE recording_locations SET state='missing' WHERE id=? AND state='present'")
+          .run(r.id)
       } catch (error) {
+        if (missing(error))
+          this.db
+            .prepare("UPDATE recording_locations SET state='missing' WHERE id=? AND state='present'")
+            .run(r.id)
         if (
           !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EBUSY', 'EIO', 'ENODEV', 'ENXIO', 'UNKNOWN'].includes(
             (error as NodeJS.ErrnoException).code ?? '',
@@ -376,6 +401,16 @@ export class Library {
           throw error
       }
     }
-    return null
+    return this.nas?.source(id, hydrate) ?? null
+  }
+  private saveProbe(id: number, hash: string, meta: Awaited<ReturnType<Library['probe']>>) {
+    this.db
+      .prepare(
+        'UPDATE recordings SET fast_fingerprint=?,duration_ms=?,video_codec=?,audio_codec=?,width=?,height=?,fps=?,thumb_path=? WHERE id=?',
+      )
+      .run(hash, meta.duration, meta.video, meta.audio, meta.width, meta.height, meta.fps, meta.thumb, id)
+  }
+  async hydrate(id: number, path: string, hash: string, s: AbortSignal) {
+    this.saveProbe(id, hash, await this.probe(path, hash, s))
   }
 }

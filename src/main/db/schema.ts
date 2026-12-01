@@ -2,6 +2,11 @@ import { sql } from 'drizzle-orm'
 import { sqliteTable, integer, text, real, blob, index, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 const id = () => integer('id').primaryKey()
+export const evictionJournal = sqliteTable('eviction_journal', {
+  locationId: integer('location_id').primaryKey(),
+  path: text('path').notNull(),
+  staged: text('staged').notNull(),
+})
 export const mediaSettings = sqliteTable('media_settings', {
   key: text('key').primaryKey(),
   value: text('value').notNull(),
@@ -31,6 +36,7 @@ export const storageDirectories = sqliteTable('storage_directories', {
   defaultCategory: text('default_category'),
   watchEnabled: integer('watch_enabled', { mode: 'boolean' }).notNull().default(false),
   indexOnly: integer('index_only', { mode: 'boolean' }).notNull().default(false),
+  isCache: integer('is_cache', { mode: 'boolean' }).notNull().default(false),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
 })
 

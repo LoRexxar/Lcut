@@ -1,0 +1,98 @@
+import { z } from 'zod'
+const id = z.number().int().positive(),
+  str = z.string().trim().max(2048),
+  name = str.min(1).max(160)
+const strategy = z.enum(['smb_first', 'webdav_only', 'smb_only'])
+export const nasInputs = {
+  nasOverview: z.undefined(),
+  nasDirs: z.undefined(),
+  nasSave: z.object({
+    id: id.optional(),
+    name,
+    smbHost: str,
+    smbShare: str,
+    webdavUrl: z.union([
+      z.literal(''),
+      z.url({ protocol: /^https?$/ }).refine((s) => {
+        const u = new URL(s)
+        return !u.username && !u.password && !u.search && !u.hash
+      }, '地址不能含凭据或查询参数'),
+    ]),
+    preferProtocol: strategy,
+    credentials: z.object({ user: str, password: z.string().max(4096) }).optional(),
+  }),
+  nasDelete: id,
+  nasTest: id,
+  nasDirSave: z.object({
+    id: id.optional(),
+    connectionId: id,
+    name,
+    path: str,
+    defaultStreamer: str,
+    defaultCategory: str,
+    indexOnly: z.boolean(),
+    enabled: z.boolean(),
+  }),
+  nasDirDelete: id,
+  nasScan: id,
+  ruleSave: z.object({
+    id: id.optional(),
+    name,
+    sourceDirId: id,
+    targetDirId: id,
+    mode: z.enum(['upload_backup', 'pull_local', 'bidirectional']),
+    trigger: z.enum(['manual', 'after_ready', 'after_asr']),
+    preserveSubdirs: z.boolean(),
+    evictLocalAfterVerify: z.boolean(),
+    bwlimitMbps: z.number().positive().max(1000000).nullable(),
+    enabled: z.boolean(),
+  }),
+  ruleDelete: id,
+  ruleRun: id,
+  locations: id,
+  backup: z.object({ id, dir: id }),
+  pull: id,
+  evict: id,
+  cacheClean: z.undefined(),
+}
+export type NasInput<K extends keyof typeof nasInputs> = z.infer<(typeof nasInputs)[K]>
+export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials'>> & { hasCredentials: boolean }
+export type NasDir = Required<NasInput<'nasDirSave'>>
+export type Rule = Required<NasInput<'ruleSave'>>
+export type Location = {
+  id: number
+  recordingId: number
+  directoryId: number
+  dirName: string
+  kind: 'local' | 'zspace' | 'cache'
+  file: string
+  state: string
+  verifiedAt: number | null
+  size: number | null
+  mtime: number | null
+}
+export type NasOverview = {
+  connections: Connection[]
+  directories: NasDir[]
+  rules: Rule[]
+  cacheBytes: number
+}
+export interface NasResults {
+  nasOverview: NasOverview
+  nasDirs: NasDir[]
+  nasSave: number
+  nasDelete: void
+  nasTest: string
+  nasDirSave: void
+  nasDirDelete: void
+  nasScan: number
+  ruleSave: void
+  ruleDelete: void
+  ruleRun: number
+  locations: Location[]
+  backup: number
+  pull: number
+  evict: number
+  cacheClean: number
+}
+export type SyncStatus = 'local_only' | 'synced' | 'nas_only'

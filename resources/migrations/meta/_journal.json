@@ -22,6 +22,13 @@
       "when": 1796101607423,
       "tag": "0002_media_library",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796112000000,
+      "tag": "0003_nas_replicas",
+      "breakpoints": true
     }
   ]
 }

@@ -13,14 +13,17 @@ function highlight(text: string, terms: string[]) {
     .map((part, i) => (words.has(part.toLocaleLowerCase()) ? <mark key={i}>{part}</mark> : part))
 }
 export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) => void }) {
-  const [dirs, setDirs] = useState<Directory[]>([]),
+  const [dirs, setDirs] = useState<Pick<Directory, 'id' | 'name'>[]>([]),
     [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
     [from, start] = useState(''),
     [to, end] = useState('')
   const [hits, show] = useState<SearchHit[]>(),
     { busy, act, notice, setNotice } = useActions()
   useEffect(() => {
-    void media('directories', undefined).then(setDirs, (e) => setNotice(String(e)))
+    void Promise.all([media('directories', undefined), media('nasDirs', undefined)]).then(
+      ([l, n]) => setDirs([...l, ...n]),
+      (e) => setNotice(String(e)),
+    )
   }, [])
   return (
     <div className="media-stack">
@@ -97,7 +100,8 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
           <div className="media-row">
             <b>{h.title}</b>
             <small>
-              {h.online ? '原片在线' : '原片离线'} · {h.sources.join(' + ')}
+              {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '原片在线' : '原片离线'} ·{' '}
+              {h.sources.join(' + ')}
             </small>
           </div>
           <p>
@@ -112,6 +116,15 @@ export function SearchPage({ viewClip }: { viewClip: (id: number, ms: number) =>
             ))}
           </details>
           <button onClick={() => viewClip(h.recordingId, h.cue.startMs)}>查看与提取</button>
+          {h.syncStatus === 'nas_only' && (
+            <button
+              onClick={() =>
+                void act(async () => setNotice('拉取任务 #' + (await media('pull', h.recordingId))))
+              }
+            >
+              拉取到本地缓存
+            </button>
+          )}
         </article>
       ))}
     </div>

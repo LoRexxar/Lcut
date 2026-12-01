@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { nasInputs, type NasResults, type SyncStatus } from './nas'
 import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
@@ -15,6 +16,7 @@ const endpoint = z.object({
 })
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
 export const mediaInputs = {
+  ...nasInputs,
   ...clipInputs,
   directories: z.undefined(),
   chooseFolder: z.undefined(),
@@ -30,6 +32,7 @@ export const mediaInputs = {
   removeDirectory: id,
   scan: id,
   recordings: filters.extend({
+    storage: z.enum(['local_only', 'synced', 'nas_only']).optional(),
     keyword: short.optional(),
     status: short.optional(),
     offset: z.number().int().nonnegative().optional(),
@@ -71,6 +74,7 @@ export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
 export type Directory = Required<Params<'saveDirectory'>>
 export type Recording = {
+  syncStatus: SyncStatus
   id: number
   title: string
   streamerName: string
@@ -84,6 +88,7 @@ export type Recording = {
 }
 export type Cue = { id: number; seq: number; startMs: number; endMs: number; text: string }
 export type SearchHit = {
+  syncStatus: SyncStatus
   cue: Cue
   recordingId: number
   title: string
@@ -102,7 +107,7 @@ export type MediaConfig = {
   quietSeconds: number
 }
 export type ModelStatus = { ready: boolean; bytes: number; total: number }
-export interface MediaResults extends ClipResults {
+export interface MediaResults extends ClipResults, NasResults {
   directories: Directory[]
   chooseFolder: string | null
   saveDirectory: void

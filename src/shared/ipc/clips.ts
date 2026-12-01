@@ -38,6 +38,7 @@ export type Asset = {
 }
 export type ClipSettings = { directory: string; editor: string }
 export type Playback = {
+  nasOnly: boolean
   title: string
   durationMs: number
   videoCodec: string

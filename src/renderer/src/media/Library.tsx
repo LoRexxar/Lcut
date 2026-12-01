@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import { ReplicaPanel } from './Nas'
+import type { NasDir, SyncStatus } from '../../../shared/ipc/nas'
 import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
 import type { Job } from '../../../shared/ipc'
 import { media, time, statusName, useActions, changedJobs } from './common'
@@ -10,6 +12,11 @@ const blank: Params<'saveDirectory'> = {
   defaultCategory: '',
   enabled: true,
   watchEnabled: true,
+}
+const syncNames: Record<SyncStatus, string> = {
+  local_only: '仅本地',
+  synced: '已同步极空间',
+  nas_only: '仅在极空间',
 }
 function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void }) {
   const [draft, set] = useState<Params<'saveDirectory'>>(),
@@ -52,7 +59,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
               disabled={busy}
               onClick={() =>
                 void act(async () => {
-                  if (window.confirm('移除此目录关联？已入库的录像与字幕会保留。')) {
+                  if (window.confirm('移除此目录关联及相关同步规则？已入库的录像与字幕会保留。')) {
                     await media('removeDirectory', d.id)
                     set(undefined)
                     refresh()
@@ -325,23 +332,30 @@ function Detail({
           </div>
         ))}
       </div>
+      <ReplicaPanel id={record.id} revision={revision} />
     </dialog>
   )
 }
 export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
+    [remote, setRemote] = useState<NasDir[]>([]),
     [rows, setRows] = useState<Recording[]>([]),
     [selected, select] = useState<Recording>(),
     [rev, bump] = useState(0)
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
-  const revision = changedJobs(jobs, ['scan', 'asr'])
+  const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull'])
   useEffect(() => {
     let live = true
-    Promise.all([media('directories', undefined), media('recordings', query)]).then(
-      ([d, r]) => {
+    Promise.all([
+      media('directories', undefined),
+      media('recordings', query),
+      media('nasDirs', undefined),
+    ]).then(
+      ([d, r, n]) => {
         if (live) {
           setDirs(d)
+          setRemote(n)
           setRows(r)
           fail('')
         }
@@ -371,11 +385,20 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
           onChange={(e) => update({ directoryId: Number(e.target.value) || undefined })}
         >
           <option value="">所有目录</option>
-          {dirs.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
+          <optgroup label="本地目录">
+            {dirs.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="极空间目录">
+            {remote.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </optgroup>
         </select>
         <input
           aria-label="主播"
@@ -383,6 +406,18 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
           value={query.streamer ?? ''}
           onChange={(e) => update({ streamer: e.target.value })}
         />
+        <select
+          aria-label="存储位置"
+          value={query.storage ?? ''}
+          onChange={(e) => update({ storage: (e.target.value || undefined) as typeof query.storage })}
+        >
+          <option value="">所有存储位置</option>
+          {Object.entries(syncNames).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
         <select
           aria-label="转写状态"
           value={query.status ?? ''}
@@ -413,7 +448,14 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
             <div className="grow">
               <b>{r.title}</b>
               <small>
-                {[r.streamerName, r.category, r.format, time(r.durationMs), statusName[r.asrStatus]]
+                {[
+                  r.streamerName,
+                  r.category,
+                  r.format,
+                  r.durationMs ? time(r.durationMs) : '时长待探测',
+                  statusName[r.asrStatus],
+                  syncNames[r.syncStatus],
+                ]
                   .filter(Boolean)
                   .join(' · ')}
               </small>

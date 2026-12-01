@@ -31,6 +31,7 @@ import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
+import { NasSettings } from './media/Nas'
 import { MediaSettingsPage } from './media/Settings'
 import './media/style.css'
 
@@ -65,6 +66,8 @@ const jobNames: Record<string, string> = {
   model: '下载离线模型',
   embed: '建立语义索引',
   extract: '片段提取',
+  sync: '极空间同步与归档',
+  pull: '拉取极空间缓存',
 }
 const engineLabels = {
   ffmpeg: '音视频处理',
@@ -461,6 +464,7 @@ function App() {
           )}
           {page === '设置' && <MediaSettingsPage jobs={jobs} />}
           {page === '设置' && <ClipPreferences />}
+          {page === '设置' && <NasSettings jobs={jobs} />}
           {!['录像库', '字幕搜索', '片段提取', '设置', '任务中心', '系统状态概览'].includes(page) && (
             <section className="panel empty">
               <CircleDashed />

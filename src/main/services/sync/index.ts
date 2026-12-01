@@ -1,0 +1,571 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { mkdir, stat, lstat, rename, unlink } from 'node:fs/promises'
+import { basename, dirname, extname, join, posix } from 'node:path'
+import type { Store } from '../../db'
+import type { Location, Rule } from '../../../shared/ipc/nas'
+import { Library, fingerprint } from '../library'
+import { Storage, relPath, localPath, smbRoot } from './storage'
+import type { Entry } from '../../sidecars/rclone'
+
+type Dir = {
+  id: number
+  kind: Location['kind']
+  path: string
+  connectionId: number | null
+  enabled: number
+  indexOnly: number
+}
+type RecordInfo = { id: number; size: number; hash: string | null; duration: number | null }
+export type SyncTask = {
+  action: 'scan' | 'rule' | 'backup' | 'pull' | 'evict' | 'clean'
+  id?: number
+  dir?: number
+  location?: number
+  recording?: number
+  event?: Rule['trigger']
+}
+const alive = new AbortController().signal
+const inspect = (p: string) =>
+  stat(p).catch((e) => {
+    if (e.code !== 'ENOENT') throw e
+    return undefined
+  })
+export class Sync {
+  private tail = Promise.resolve()
+  private readonly namespace: string
+  constructor(
+    readonly storage: Storage,
+    private dataDir: string,
+    private library: Library,
+    private enqueue: (type: 'sync' | 'pull', task: SyncTask) => number,
+  ) {
+    this.db
+      .prepare("INSERT OR IGNORE INTO media_settings(key,value) VALUES('transfer_namespace',?)")
+      .run(randomUUID())
+    this.namespace = String(
+      this.db.prepare("SELECT value FROM media_settings WHERE key='transfer_namespace'").pluck().get(),
+    )
+    this.db
+      .prepare('UPDATE storage_directories SET path=? WHERE is_cache=1 AND path<>?')
+      .run(join(dataDir, 'nas-cache'), join(dataDir, 'nas-cache'))
+  }
+  exclusive<T>(fn: () => Promise<T> | T, signal?: AbortSignal) {
+    let started = false
+    const task = this.tail.then(() => {
+      signal?.throwIfAborted()
+      started = true
+      return fn()
+    })
+    this.tail = task.then(
+      () => {},
+      () => {},
+    )
+    if (!signal) return task
+    return new Promise<T>((resolve, reject) => {
+      const cancel = () => {
+        if (!started) reject(signal.reason)
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+      task.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
+      if (signal.aborted) cancel()
+    })
+  }
+  private get db(): Store['sqlite'] {
+    return this.storage.db
+  }
+  private get rc() {
+    return this.storage.rc
+  }
+  private dir(id: number) {
+    const d = this.db
+      .prepare(
+        'SELECT id,kind,path,nas_connection_id connectionId,enabled,index_only indexOnly FROM storage_directories WHERE id=?',
+      )
+      .get(id) as Dir | undefined
+    if (!d?.enabled) throw new Error('目录已停用或移除')
+    return d
+  }
+  private record(id: number) {
+    const r = this.db
+      .prepare(
+        'SELECT id,file_size size,fast_fingerprint hash,duration_ms duration FROM recordings WHERE id=?',
+      )
+      .get(id) as RecordInfo | undefined
+    if (!r) throw new Error('录像不存在')
+    return r
+  }
+  private async fs(d: Dir, s: AbortSignal) {
+    return d.kind === 'zspace'
+      ? (await this.storage.connect(d.connectionId!, d.path, s)).fs
+      : d.path.replaceAll('\\', '/')
+  }
+  private async hash(fs: string, file: string, size: number, s: AbortSignal) {
+    const n = Math.min(1024 * 1024, size),
+      hash = createHash('sha256')
+    let prev = -1,
+      buf = Buffer.alloc(0)
+    for (const start of [0, Math.floor((size - n) / 2), size - n]) {
+      if (prev !== start && n) {
+        const body = await this.rc.read(fs, file, s, { start, end: start + n - 1 })
+        buf = Buffer.from(await new Response(body).arrayBuffer())
+        if (buf.length !== n) throw new Error('远端文件大小已改变')
+        prev = start
+      }
+      hash.update(buf)
+    }
+    return hash.update(String(size)).digest('hex')
+  }
+  private put(id: number, dir: number, file: string, size: number, mtime: number, verified: boolean) {
+    this.db
+      .prepare(
+        `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
+     ON CONFLICT(directory_id,relative_path) DO UPDATE SET recording_id=excluded.recording_id,state='present',verified_at=excluded.verified_at,observed_size=excluded.observed_size,observed_mtime=excluded.observed_mtime`,
+      )
+      .run(id, dir, file, verified ? Date.now() : null, size, mtime)
+  }
+  private present(dir: number) {
+    return this.db
+      .prepare(
+        "SELECT id,recording_id recordingId,relative_path file,observed_mtime mtime,observed_size size FROM recording_locations WHERE directory_id=? AND state='present'",
+      )
+      .all(dir) as Pick<Location, 'id' | 'recordingId' | 'file' | 'mtime' | 'size'>[]
+  }
+  async matchRemote(size: number, hash: string, s: AbortSignal, exclude = 0) {
+    const rows = this.db
+      .prepare(
+        `SELECT r.id,l.id location,d.id dir,l.relative_path file FROM recordings r JOIN recording_locations l ON l.recording_id=r.id JOIN storage_directories d ON d.id=l.directory_id WHERE r.id<>? AND r.fast_fingerprint IS NULL AND r.file_size=? AND d.kind='zspace' AND d.enabled AND l.state='present'`,
+      )
+      .all(exclude, size) as { id: number; location: number; dir: number; file: string }[]
+    for (const row of rows) {
+      try {
+        const fs = await this.fs(this.dir(row.dir), s)
+        if (
+          (await this.rc.stat(fs, row.file, s))?.Size === size &&
+          (await this.hash(fs, row.file, size, s)) === hash
+        ) {
+          this.db
+            .prepare('UPDATE recording_locations SET verified_at=? WHERE id=?')
+            .run(Date.now(), row.location)
+          return row.id
+        }
+      } catch (e) {
+        s.throwIfAborted()
+        console.warn('比对极空间副本失败', (e as Error).message)
+      }
+    }
+  }
+  private async scan(dirId: number, p: (n: number) => void, s: AbortSignal) {
+    const d = this.storage.dirs().find((d) => d.id === dirId && d.enabled)
+    if (!d) throw new Error('极空间目录已停用或移除')
+    const fs = await this.fs(this.dir(dirId), s),
+      files = (await this.rc.list(fs, true, s)).filter(
+        (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path),
+      )
+    const prior = new Map(this.present(dirId).map((l) => [l.file, l]))
+    for (const [i, e] of files.entries()) {
+      s.throwIfAborted()
+      const file = relPath(e.Path),
+        mtime = Date.parse(e.ModTime),
+        old = prior.get(file)
+      prior.delete(file)
+      const candidate = this.db
+        .prepare('SELECT id FROM recordings WHERE file_size=? AND id!=? LIMIT 1')
+        .get(e.Size, old?.recordingId ?? 0)
+      const unchanged = old?.size === e.Size && old.mtime === mtime
+      const oldHash = old && this.record(old.recordingId).hash
+      if (!unchanged || (candidate && old && !oldHash)) {
+        const hash = !d.indexOnly || candidate || oldHash ? await this.hash(fs, file, e.Size, s) : null
+        const same =
+          hash &&
+          (this.db.prepare('SELECT id FROM recordings WHERE fast_fingerprint=?').pluck().get(hash) ??
+            (await this.matchRemote(e.Size, hash, s, old?.recordingId)))
+        const id = this.db.transaction(() => {
+          const record = Number(
+            same ||
+              (unchanged && old?.recordingId) ||
+              this.db
+                .prepare(
+                  'INSERT INTO recordings(title,file_size,fast_fingerprint,recorded_at,streamer_name,category) VALUES(?,?,?,?,?,?)',
+                )
+                .run(
+                  posix.basename(file, extname(file)),
+                  e.Size,
+                  hash,
+                  mtime,
+                  d.defaultStreamer,
+                  d.defaultCategory,
+                ).lastInsertRowid,
+          )
+          if (hash)
+            this.db
+              .prepare('UPDATE recordings SET fast_fingerprint=? WHERE id=? AND fast_fingerprint IS NULL')
+              .run(hash, record)
+          this.put(record, dirId, file, e.Size, mtime, !!hash)
+          if (unchanged && old && record !== old.recordingId) this.mergePlaceholder(old.recordingId, record)
+          return record
+        })()
+        if (!d.indexOnly) this.trigger('after_ready', id, dirId)
+      }
+      p(Math.floor(((i + 1) * 98) / files.length))
+    }
+    this.db.transaction(() => {
+      for (const l of prior.values())
+        this.db
+          .prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?")
+          .run(l.id)
+    })()
+  }
+  private mergePlaceholder(old: number, id: number) {
+    // 索引目录离线期间本地入库的同一原片，在重新扫描确认指纹后合并其历史引用。
+    if (this.record(old).hash) return
+    if (this.db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
+      this.db.prepare('UPDATE transcripts SET is_active=0 WHERE recording_id=?').run(old)
+    for (const table of [
+      'transcripts',
+      'transcript_segments',
+      'transcript_chunks',
+      'highlights',
+      'extracted_clips',
+      'publish_assets',
+      'recording_locations',
+    ])
+      this.db.prepare('UPDATE ' + table + ' SET recording_id=? WHERE recording_id=?').run(id, old)
+    if (this.db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
+      this.db.prepare("UPDATE recordings SET asr_status='ready' WHERE id=?").run(id)
+    this.db.prepare('DELETE FROM recordings WHERE id=?').run(old)
+  }
+  private cacheDir() {
+    const path = join(this.dataDir, 'nas-cache')
+    let id = this.db
+      .prepare('SELECT id FROM storage_directories WHERE is_cache=1 AND path=?')
+      .pluck()
+      .get(path)
+    if (!id)
+      id = this.db
+        .prepare("INSERT INTO storage_directories(name,kind,is_cache,path) VALUES('本地缓存','local',1,?)")
+        .run(path).lastInsertRowid
+    return this.dir(Number(id))
+  }
+  async cacheBytes() {
+    const files = this.db
+      .prepare(
+        'SELECT d.path,l.relative_path file FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id WHERE d.is_cache=1',
+      )
+      .all() as { path: string; file: string }[]
+    let bytes = 0
+    for (const f of files) bytes += (await inspect(join(f.path, relPath(f.file))))?.size ?? 0
+    return bytes
+  }
+  async direct(id: number, hydrate = true) {
+    for (const l of this.storage.locations(id).filter((l) => l.kind === 'zspace' && l.state === 'present')) {
+      const d = this.storage.dirs().find((d) => d.id === l.directoryId && d.enabled),
+        c = d && this.storage.connections().find((c) => c.id === d.connectionId)
+      if (!d || !c || c.preferProtocol === 'webdav_only') continue
+      const root = smbRoot(c)
+      if (!root) continue
+      try {
+        const path = await localPath(root, [d.path, l.file].filter(Boolean).join('/')),
+          st = await stat(path)
+        if (!st.isFile() || st.size !== l.size) continue
+        const r = this.record(id)
+        const modified = l.mtime !== null && Math.abs(st.mtimeMs - l.mtime) > 1000
+        if (modified && !r.hash) continue
+        if (modified || (hydrate && !r.duration)) {
+          const hash = await fingerprint(path, st.size)
+          if (r.hash && r.hash !== hash) continue
+          if (hydrate && !r.duration) await this.library.hydrate(id, path, hash, alive)
+        }
+        return path
+      } catch (e) {
+        if (
+          !['ENOENT', 'EPERM', 'EACCES', 'EBUSY', 'ENOTDIR', 'UNKNOWN', 'EIO', 'ENODEV', 'ENXIO'].includes(
+            (e as NodeJS.ErrnoException).code ?? '',
+          )
+        )
+          throw e
+      }
+    }
+    return null
+  }
+  trigger(event: Rule['trigger'], recording: number, source?: number) {
+    const locs = this.storage
+      .locations(recording)
+      .filter((l) => l.state === 'present' && (!source || l.directoryId === source))
+    for (const r of this.storage.rules().filter((r) => r.enabled && r.trigger === event)) {
+      for (const l of locs.filter(
+        (l) =>
+          l.directoryId === r.sourceDirId || (r.mode === 'bidirectional' && l.directoryId === r.targetDirId),
+      )) {
+        const d = this.db
+          .prepare('SELECT enabled,index_only idx FROM storage_directories WHERE id=?')
+          .get(l.directoryId) as { enabled: number; idx: number }
+        if (d.enabled && !d.idx)
+          this.enqueue('sync', { action: 'rule', id: r.id, location: l.id, recording, event })
+      }
+    }
+  }
+  private async copy(
+    l: Location,
+    target: Dir,
+    file: string,
+    bw: number | null,
+    p: (n: number) => void,
+    s: AbortSignal,
+  ) {
+    const source = this.dir(l.directoryId),
+      sf = await this.fs(source, s),
+      df = await this.fs(target, s),
+      from = relPath(l.file),
+      to = relPath(file),
+      record = this.record(l.recordingId)
+    if (target.kind !== 'zspace') {
+      await mkdir(target.path, { recursive: true })
+      await localPath(target.path, to)
+    }
+    const local = source.kind !== 'zspace' ? await localPath(source.path, from) : null
+    const before = local ? await stat(local) : null
+    if (before && (before.size !== record.size || (l.mtime !== null && before.mtimeMs !== l.mtime)))
+      throw new Error('本地原片已变化，请重新扫描')
+    if (!local) {
+      const item = await this.rc.stat(sf, from, s)
+      if (!item || item.Size !== record.size || (!record.hash && Date.parse(item.ModTime) !== l.mtime))
+        throw new Error('极空间源文件已变化，请重新扫描')
+    }
+    const hash = local ? await fingerprint(local, record.size) : await this.hash(sf, from, record.size, s)
+    if (record.hash && hash !== record.hash) throw new Error('源文件指纹已变化，请重新扫描')
+    const verify = async (name: string) => {
+      const item = await this.rc.stat(df, name, s)
+      if (
+        !item ||
+        item.IsDir ||
+        item.Size !== record.size ||
+        (await this.hash(df, name, record.size, s)) !== hash
+      )
+        throw new Error('目标文件大小或指纹不同，已保留现有文件')
+      return item
+    }
+    let item: Entry
+    if (await this.rc.stat(df, to, s)) item = await verify(to)
+    else {
+      const temp = to + '.' + this.namespace + '-' + record.id + '.lcut-partial'
+      try {
+        await this.rc.transfer(sf, from, df, temp, record.size, bw, p, s)
+        await verify(temp)
+        s.throwIfAborted()
+        if (await this.rc.stat(df, to, s)) item = await verify(to)
+        else {
+          await this.rc.call(
+            'operations/movefile',
+            { srcFs: df, srcRemote: temp, dstFs: df, dstRemote: to, _config: { Immutable: true } },
+            s,
+          )
+          item = await verify(to)
+        }
+      } finally {
+        if (await this.rc.stat(df, temp))
+          await this.rc.call('operations/deletefile', { fs: df, remote: temp })
+      }
+    }
+    const dest = target.kind === 'zspace' ? null : await localPath(target.path, to)
+    const duplicate = this.db
+      .prepare('SELECT id FROM recordings WHERE fast_fingerprint=? AND id<>?')
+      .pluck()
+      .get(hash, record.id)
+    const canonical = duplicate ? Number(duplicate) : record.id
+    if (dest && !this.record(canonical).duration) await this.library.hydrate(canonical, dest, hash, s)
+    const mtime = dest ? (await stat(dest)).mtimeMs : Date.parse(item.ModTime)
+    this.db.transaction(() => {
+      if (duplicate) this.mergePlaceholder(record.id, canonical)
+      this.db.prepare('UPDATE recordings SET fast_fingerprint=? WHERE id=?').run(hash, canonical)
+      this.put(
+        canonical,
+        target.id,
+        dest ? to.replaceAll('/', process.platform === 'win32' ? '\\' : '/') : to,
+        record.size,
+        mtime,
+        true,
+      )
+      this.db.prepare('UPDATE recording_locations SET verified_at=? WHERE id=?').run(Date.now(), l.id)
+    })()
+  }
+  private async evict(l: Location, s: AbortSignal) {
+    const r = this.record(l.recordingId),
+      d = this.dir(l.directoryId),
+      file = await localPath(d.path, l.file),
+      st = await lstat(file)
+    if (l.kind === 'zspace' || !r.hash || !st.isFile() || st.size !== r.size || st.mtimeMs !== l.mtime)
+      throw new Error('本地原片已变化，无法释放')
+    const verified = this.storage
+      .locations(r.id)
+      .filter((v) => v.kind === 'zspace' && v.state === 'present' && v.verifiedAt !== null)
+    if (!verified.length) throw new Error('缺少已验证的极空间副本')
+    const digest = createHash('sha256')
+    for await (const b of createReadStream(file, { signal: s })) digest.update(b)
+    const expected = digest.digest('hex')
+    const errors: string[] = []
+    for (const v of verified) {
+      const remote = relPath(v.file)
+      let fs: string
+      try {
+        fs = await this.fs(this.dir(v.directoryId), s)
+        const item = await this.rc.stat(fs, remote, s)
+        if (!item || item.Size !== r.size) continue
+        const body = await this.rc.read(fs, remote, s),
+          hash = createHash('sha256')
+        for await (const b of body as unknown as AsyncIterable<Uint8Array>) hash.update(b)
+        if (hash.digest('hex') !== expected) continue
+      } catch (e) {
+        s.throwIfAborted()
+        errors.push((e as Error).message)
+        continue
+      }
+      const end = await lstat(file)
+      if (st.ino !== end.ino || st.mtimeMs !== end.mtimeMs || st.size !== end.size)
+        throw new Error('校验期间文件已变化')
+      const staged = file + '.' + randomUUID() + '.lcut-evict'
+      this.db.prepare('INSERT INTO eviction_journal VALUES(?,?,?)').run(l.id, file, staged)
+      try {
+        await rename(file, staged)
+        const moved = await lstat(staged)
+        if (
+          moved.ino !== st.ino ||
+          moved.mtimeMs !== st.mtimeMs ||
+          (await this.rc.stat(fs, remote, s))?.Size !== r.size ||
+          (await this.hash(fs, remote, r.size, s)) !== r.hash
+        )
+          throw new Error('归档副本不可独立访问，保留本地原片')
+        s.throwIfAborted()
+        this.db.prepare("UPDATE recording_locations SET state='evicted' WHERE id=?").run(l.id)
+        await unlink(staged)
+      } finally {
+        await this.recover(l.id)
+      }
+      return
+    }
+    throw new Error('极空间副本未通过当前校验，已保留本地文件。' + errors.join('；'))
+  }
+  async recover(location?: number) {
+    const rows = this.db
+      .prepare('SELECT location_id id,path,staged FROM eviction_journal WHERE (? IS NULL OR location_id=?)')
+      .all(location ?? null, location ?? null) as { id: number; path: string; staged: string }[]
+    for (const row of rows) {
+      if (await inspect(row.staged)) {
+        if (!(await inspect(row.path))) {
+          await rename(row.staged, row.path)
+          this.db.prepare("UPDATE recording_locations SET state='present' WHERE id=?").run(row.id)
+        } else {
+          const message = '释放恢复时原路径被占用，保留文件：' + row.staged
+          if (location) throw new Error(message)
+          console.error(message)
+          continue
+        }
+      }
+      this.db.prepare('DELETE FROM eviction_journal WHERE location_id=?').run(row.id)
+    }
+  }
+  async run(task: SyncTask, p: (n: number) => void, s: AbortSignal) {
+    return this.exclusive(async () => {
+      s.throwIfAborted()
+      const id = task.id!
+      if (task.action === 'scan') return this.scan(id, p, s)
+      if (task.action === 'clean') {
+        const retained: string[] = []
+        const rows = this.db
+          .prepare(
+            "SELECT DISTINCT recording_id id FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id WHERE is_cache=1 AND state='present'",
+          )
+          .all() as { id: number }[]
+        for (const [i, r] of rows.entries()) {
+          const locs = this.storage.locations(r.id)
+          if (locs.some((l) => l.kind === 'zspace' && l.state === 'present' && l.verifiedAt))
+            for (const l of locs.filter((l) => l.kind === 'cache' && l.state === 'present')) {
+              try {
+                await this.evict(l, s)
+              } catch (e) {
+                s.throwIfAborted()
+                retained.push(l.file + '：' + (e as Error).message)
+              }
+            }
+          p(Math.floor(((i + 1) * 99) / rows.length))
+        }
+        if (retained.length) throw new Error('已保留未能安全清理的缓存：' + retained.slice(0, 3).join('；'))
+        return
+      }
+      if (task.action === 'rule') {
+        const rule = this.storage.rules().find((r) => r.id === id && r.enabled)
+        if (task.location && (!rule || task.event !== rule.trigger)) return
+        if (!rule) throw new Error('规则已停用或移除')
+        const planned: { loc: Location; target: Dir }[] = []
+        for (const source of [
+          rule.sourceDirId,
+          ...(rule.mode === 'bidirectional' ? [rule.targetDirId] : []),
+        ]) {
+          const d = this.dir(source),
+            target = this.dir(source === rule.sourceDirId ? rule.targetDirId : rule.sourceDirId)
+          if (task.location && (d.indexOnly || !this.present(source).some((l) => l.id === task.location)))
+            continue
+          if (!task.location) {
+            if (d.kind === 'zspace') {
+              if (rule.mode === 'bidirectional')
+                await this.rc.call('operations/mkdir', { fs: await this.fs(d, s), remote: '' }, s)
+              await this.scan(d.id, () => {}, s)
+            } else await this.library.scan(d.id, () => {}, s)
+          }
+          const rows = this.present(source).filter(
+            (l) => !task.location || (task.location === l.id && task.recording === l.recordingId),
+          )
+          for (const row of rows)
+            planned.push({
+              loc: this.storage.locations(row.recordingId).find((l) => l.id === row.id)!,
+              target,
+            })
+        }
+        for (const [i, { loc, target }] of planned.entries()) {
+          const copies = this.storage.locations(loc.recordingId)
+          if (
+            rule.mode !== 'bidirectional' ||
+            !copies.some((l) => l.directoryId === target.id && l.state === 'present')
+          ) {
+            await this.copy(
+              loc,
+              target,
+              rule.preserveSubdirs ? loc.file : basename(loc.file),
+              rule.bwlimitMbps,
+              (n) => p(Math.floor(((i + n / 100) * 99) / planned.length)),
+              s,
+            )
+          }
+          if (rule.evictLocalAfterVerify && loc.kind === 'local') await this.evict(loc, s)
+          p(Math.floor(((i + 1) * 99) / planned.length))
+        }
+        return
+      }
+      const locs = this.storage.locations(id).filter((l) => l.state === 'present')
+      if (task.action === 'evict') {
+        for (const l of locs.filter((l) => l.kind !== 'zspace')) await this.evict(l, s)
+        return
+      }
+      const pull = task.action === 'pull'
+      const sources = locs.filter(
+        (l) =>
+          (pull ? l.kind === 'zspace' : l.kind !== 'zspace') &&
+          this.db.prepare('SELECT 1 FROM storage_directories WHERE id=? AND enabled').get(l.directoryId),
+      )
+      if (!sources.length) throw new Error('找不到已启用的源副本')
+      const target = pull ? this.cacheDir() : this.dir(task.dir!)
+      if (!pull && target.kind !== 'zspace') throw new Error('请指定极空间备份目录')
+      const errors: string[] = []
+      for (const loc of sources) {
+        try {
+          await this.copy(loc, target, pull ? String(id) + '/' + basename(loc.file) : loc.file, null, p, s)
+          return
+        } catch (e) {
+          s.throwIfAborted()
+          errors.push(loc.dirName + '：' + (e as Error).message)
+        }
+      }
+      throw new Error(errors.join('；'))
+    }, s)
+  }
+}

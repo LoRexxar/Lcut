@@ -136,6 +136,7 @@ export function Clips({
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
   const revision = changedJobs(jobs, ['extract'])
+  const replicaRevision = changedJobs(jobs, ['pull', 'sync'])
   useEffect(() => {
     if (!active) seek({ ms: now })
   }, [active])
@@ -169,7 +170,7 @@ export function Clips({
     return () => {
       live = false
     }
-  }, [recordingId, startMs, active])
+  }, [recordingId, startMs, active, replicaRevision])
   useEffect(() => {
     let live = true
     media('clips', recordingId).then(
@@ -196,6 +197,18 @@ export function Clips({
     <div className="media-stack workbench">
       <div className="media-row clip-title">
         <h2>{info?.title ?? '正在读取录像…'}</h2>
+        {info?.nasOnly && (
+          <div className="buttons">
+            <small>仅在极空间{info.url ? ' · SMB 直读' : ''}</small>
+            <button
+              onClick={() =>
+                void act(async () => setNotice('拉取任务 #' + (await media('pull', recordingId))))
+              }
+            >
+              拉取到本地缓存
+            </button>
+          </div>
+        )}
         <button onClick={choose}>选择其他录像</button>
       </div>
       {notice && (

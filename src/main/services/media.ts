@@ -9,6 +9,9 @@ import { ModelManager } from './asr/model'
 import { Transcriber } from './asr/transcribe'
 import { SubtitleSearch } from './search'
 import { Vault } from './vault'
+import { Rclone } from '../sidecars/rclone'
+import { Storage } from './sync/storage'
+import { Sync, type SyncTask } from './sync'
 import type { JobQueue } from './queue'
 import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
 import { spawn } from 'node:child_process'
@@ -42,13 +45,22 @@ export function createMedia(
       .get(type, json, +includeRunning)
     return existing ? Number(existing) : queue().enqueue(type, payload, type === 'asr' ? 1 : 2)
   }
-  const library = new Library(
+  const rc = new Rclone(tools.directory),
+    storage = new Storage(db, new Vault(store.orm), rc)
+  const schedule = (type: 'sync' | 'pull', task: SyncTask) => enqueue(type, task, true)
+  const library: Library = new Library(
     db,
     dataDir,
     tools,
     () => settings.read().quietSeconds * 1000,
     (id) => enqueue('scan', { id }),
+    {
+      ready: (r, d) => sync.trigger('after_ready', r, d),
+      match: (size, hash, s) => sync.matchRemote(size, hash, s),
+      source: (id, hydrate) => sync.direct(id, hydrate),
+    },
   )
+  const sync = new Sync(storage, dataDir, library, schedule)
   const source = (id: number) => library.source(id)
   const extractor = new Extractor(db, dataDir, tools, source)
   const server = new MediaServer(tools, async (id) => {
@@ -58,7 +70,13 @@ export function createMedia(
   const index = () => {
     if (settings.read().embedding.baseUrl) enqueue('embed')
   }
-  const search = new SubtitleSearch(db, settings, request, async (id) => !!(await library.source(id)), index)
+  const search = new SubtitleSearch(
+    db,
+    settings,
+    request,
+    async (id) => !!(await library.source(id, false)),
+    index,
+  )
   const subs = new Subtitles(db, index)
   const asr = new Transcriber(dataDir, tools, model, settings, request)
   const restoreStatus = (id: number, fallback: string) =>
@@ -69,11 +87,16 @@ export function createMedia(
       .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
+    sync: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
+    pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
     extract: {
       concurrency: 1,
       run: (job, p, s) => extractor.run(JSON.parse(job.payloadJson) as ClipJob, p, s),
     },
-    scan: { concurrency: 1, run: (job, p, s) => library.scan(JSON.parse(job.payloadJson).id, p, s) },
+    scan: {
+      concurrency: 1,
+      run: (job, p, s) => sync.exclusive(() => library.scan(JSON.parse(job.payloadJson).id, p, s)),
+    },
     model: { concurrency: 1, run: (_job, p, s) => model.download(p, s) },
     embed: { concurrency: 1, run: (_job, p, s) => search.index(p, s) },
     asr: {
@@ -89,7 +112,10 @@ export function createMedia(
           if (!(duration > 0)) throw new Error('录像缺少有效时长')
           const lines = await asr.run(path, duration, engine, p, signal)
           signal.throwIfAborted()
-          subs.save(id, engine === 'cloud' ? 'cloud' : 'sensevoice', lines, job.id)
+          db.transaction(() => {
+            subs.save(id, engine === 'cloud' ? 'cloud' : 'sensevoice', lines, job.id)
+            sync.trigger('after_asr', id)
+          })()
         } catch (e) {
           restoreStatus(id, signal.aborted ? 'pending' : 'failed')
           throw e
@@ -98,10 +124,35 @@ export function createMedia(
     },
   }
   const methods: Methods = {
+    nasOverview: async () => ({
+      connections: storage.connections(),
+      directories: storage.dirs(),
+      rules: storage.rules(),
+      cacheBytes: await sync.cacheBytes(),
+    }),
+    nasDirs: () => storage.dirs(),
+    nasSave: (c) => sync.exclusive(() => storage.saveConnection(c)),
+    nasDelete: (id) => sync.exclusive(() => storage.deleteConnection(id)),
+    nasTest: async (id) => (await storage.connect(id, '')).protocol + ' 连接成功，目录可读',
+    nasDirSave: (d) => sync.exclusive(() => storage.saveDir(d)),
+    nasDirDelete: (id) => sync.exclusive(() => storage.deleteDir(id)),
+    nasScan: (id) => schedule('sync', { action: 'scan', id }),
+    ruleSave: (r) => sync.exclusive(() => storage.saveRule(r)),
+    ruleDelete: (id) =>
+      sync.exclusive(() => {
+        db.prepare('DELETE FROM sync_rules WHERE id=?').run(id)
+      }),
+    ruleRun: (id) => schedule('sync', { action: 'rule', id }),
+    locations: (id) => storage.locations(id),
+    backup: ({ id, dir }) => schedule('sync', { action: 'backup', id, dir }),
+    pull: (id) => schedule('pull', { action: 'pull', id }),
+    evict: (id) => schedule('sync', { action: 'evict', id }),
+    cacheClean: () => schedule('sync', { action: 'clean' }),
     async playback(id) {
-      const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
       const path = await source(id)
+      const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
       return {
+        nasOnly: db.prepare('SELECT sync_status FROM recordings WHERE id=?').pluck().get(id) === 'nas_only',
         title,
         durationMs,
         videoCodec,
@@ -170,8 +221,8 @@ export function createMedia(
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
       return r.canceled ? null : r.filePaths[0]
     },
-    saveDirectory: (d) => library.save(d),
-    removeDirectory: (id) => library.remove(id),
+    saveDirectory: (d) => sync.exclusive(() => library.save(d)),
+    removeDirectory: (id) => sync.exclusive(() => library.remove(id)),
     scan: (id) => {
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
       return enqueue('scan', { id }, true)
@@ -201,6 +252,7 @@ export function createMedia(
       })
       if (r.canceled) return false
       subs.save(id, 'imported', parseSubtitles(await readFile(r.filePaths[0], 'utf8')))
+      sync.trigger('after_asr', id)
       return true
     },
     editCue: (c) => subs.edit(c.id, c.text),
@@ -257,14 +309,16 @@ export function createMedia(
   return {
     handlers,
     methods,
-    start: () =>
-      Promise.all([
+    start: async () => {
+      await sync.recover()
+      await Promise.all([
         server.start(),
         ...library
           .directories()
           .filter((d) => d.watchEnabled && d.enabled)
           .map((d) => library.watchDirectory(d.id)),
-      ]),
-    stop: () => Promise.all([server.stop(), library.stop()]),
+      ])
+    },
+    stop: () => Promise.all([server.stop(), library.stop(), rc.stop()]),
   }
 }
