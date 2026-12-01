@@ -2,7 +2,15 @@ import { useState, useEffect, useRef } from 'react'
 import type { Catalog, ProviderLogin } from '../../../shared/ipc/agent'
 import { media, useActions } from './common'
 
-export function ModelPicker({ role, label }: { role: keyof Catalog['selection']; label: string }) {
+export function ModelPicker({
+  role,
+  label,
+  onChoose,
+}: {
+  role: keyof Catalog['selection']
+  label: string
+  onChoose?: () => void
+}) {
   const [catalog, set] = useState<Catalog>(),
     [open, toggle] = useState(false),
     [query, search] = useState('')
@@ -48,6 +56,7 @@ export function ModelPicker({ role, label }: { role: keyof Catalog['selection'];
     act(async () => {
       await media('aiChoose', { role, model, thinking })
       await load()
+      onChoose?.()
       toggle(false)
     })
   return (

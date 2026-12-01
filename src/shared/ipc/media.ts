@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { publishInputs, type PublishResults } from './publish'
-import { agentInputs, type AgentResults } from './agent'
+import { asrEngine, agentInputs, type AgentResults } from './agent'
 import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
 import { clipInputs, type ClipResults } from './clips'
@@ -28,6 +28,7 @@ export const mediaInputs = {
   }),
   removeDirectory: id,
   scan: id,
+  scanLibrary: id.optional(),
   recordings: filters.extend({
     storage: z.enum(['local_only', 'synced', 'nas_only']).optional(),
     keyword: short.optional(),
@@ -42,7 +43,7 @@ export const mediaInputs = {
     tags: z.array(short).max(100),
   }),
   thumbnail: id,
-  asr: z.object({ id, engine: z.enum(['offline', 'audio', 'cloud']) }),
+  asr: z.object({ id, engine: asrEngine }),
   transcript: id,
   importSubs: id,
   editCue: z.object({ id, text: z.string().trim().min(1).max(20000) }),
@@ -53,9 +54,13 @@ export const mediaInputs = {
     from: z.number().optional(),
     until: z.number().optional(),
   }),
+  setAsrEngine: asrEngine,
+  asrModel: z.undefined(),
+  testAsr: z.enum(['offline', 'llm', 'cloud']).optional(),
   config: z.undefined(),
   saveConfig: z.object({
     cloud: endpoint,
+    audio: z.object({ mode: z.enum(['pi', 'custom']), endpoint }).optional(),
     embedding: endpoint,
     hotwords: z.string().max(64000),
     quietSeconds: z.number().int().min(1).max(3600),
@@ -93,7 +98,8 @@ export type Recording = {
   streamerName: string
   category: string
   tags: string[]
-  durationMs: number
+  durationMs: number | null
+  size: number | null
   format: string
   asrStatus: string
   recordedAt: number
@@ -114,6 +120,7 @@ export type SearchHit = {
 }
 export type PublicEndpoint = { baseUrl: string; model: string; hasKey: boolean }
 export type MediaConfig = {
+  audio: { mode: 'pi' | 'custom'; endpoint: PublicEndpoint }
   cloud: PublicEndpoint
   embedding: PublicEndpoint
   hotwords: string
@@ -129,6 +136,7 @@ export interface MediaResults extends PublishResults, AgentResults, ClipResults,
   saveDirectory: void
   removeDirectory: void
   scan: number
+  scanLibrary: number[]
   recordings: Recording[]
   metadata: void
   thumbnail: string | null
@@ -138,6 +146,9 @@ export interface MediaResults extends PublishResults, AgentResults, ClipResults,
   exportSubs: boolean
   editCue: void
   search: SearchHit[]
+  setAsrEngine: void
+  asrModel: { label: string; ready: boolean } | null
+  testAsr: { engine: 'offline' | 'llm' | 'cloud'; modelLabel: string; durationMs: number; text: string }
   config: MediaConfig
   saveConfig: void
   model: ModelStatus

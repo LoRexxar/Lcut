@@ -2,7 +2,16 @@ import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Directory } from '../../../shared/ipc/media'
-import type { Connection, NasDir, Rule, NasOverview, NasInput, Location } from '../../../shared/ipc/nas'
+import type {
+  Connection,
+  NasDir,
+  Rule,
+  NasOverview,
+  NasInput,
+  Location,
+  NasDiagnostic,
+  NasFolder,
+} from '../../../shared/ipc/nas'
 import { media, useActions, changedJobs } from './common'
 
 function Field({
@@ -10,22 +19,28 @@ function Field({
   value,
   onChange,
   type = 'text',
+  placeholder,
+  hint,
 }: {
   name: string
   value: string
   onChange: (s: string) => void
   type?: string
+  placeholder?: string
+  hint?: string
 }) {
   return (
     <label>
       {name}
       <input
         type={type}
+        placeholder={placeholder}
         step={type === 'number' ? 'any' : undefined}
         value={value}
         autoComplete="off"
         onChange={(e) => onChange(e.target.value)}
       />
+      {hint && <small>{hint}</small>}
     </label>
   )
 }
@@ -50,25 +65,32 @@ function Form({
   close,
   children,
   busy,
+  inline = false,
 }: {
   save: (e: FormEvent) => void
   close: () => void
   children: ReactNode
   busy: boolean
+  inline?: boolean
 }) {
-  return (
+  const form = (
+    <form className="media-form nas-form" onSubmit={save}>
+      {children}
+      <div className="buttons wide">
+        <button className="primary" disabled={busy}>
+          保存
+        </button>
+        <button type="button" onClick={close}>
+          取消
+        </button>
+      </div>
+    </form>
+  )
+  return inline ? (
+    form
+  ) : (
     <Drawer title="极空间配置" close={close}>
-      <form className="media-form nas-form" onSubmit={save}>
-        {children}
-        <div className="buttons wide">
-          <button className="primary" disabled={busy}>
-            保存
-          </button>
-          <button type="button" onClick={close}>
-            取消
-          </button>
-        </div>
-      </form>
+      {form}
     </Drawer>
   )
 }
@@ -86,14 +108,382 @@ const modes = {
   bidirectional: '双向补齐副本',
 }
 const triggers = { manual: '手动', after_ready: '录像入库后', after_asr: '字幕完成后' }
-type Draft =
-  | { type: 'nas'; v: NasInput<'nasSave'> }
-  | { type: 'dir'; v: NasInput<'nasDirSave'> }
-  | { type: 'rule'; v: NasInput<'ruleSave'> }
+
+function ConnectionEditor({
+  initial,
+  passwordSaved,
+  close,
+  saved,
+}: {
+  initial: NasInput<'nasSave'>
+  passwordSaved: boolean
+  close: () => void
+  saved: () => void
+}) {
+  const [draft, set] = useState(initial)
+  const [result, show] = useState<NasDiagnostic[]>()
+  const [failure, fail] = useState('')
+  const [testing, test] = useState(false)
+  const { act, busy } = useActions()
+  const change = (patch: Partial<typeof draft>) => {
+    set({ ...draft, ...patch })
+    show(undefined)
+    fail('')
+  }
+  async function diagnose() {
+    test(true)
+    show(undefined)
+    fail('')
+    try {
+      show(await media('nasTestDraft', draft))
+    } catch (e) {
+      fail((e as Error).message)
+    } finally {
+      test(false)
+    }
+  }
+  const fields = [
+    ['name', '实例名称', '极空间 Z4', '用于在录像库区分多台设备。'],
+    [
+      'smbHost',
+      'SMB 主机、UNC 根路径或映射盘',
+      '192.168.1.100 或 Z:\\',
+      '填写局域网 IP，或 Windows 中已可访问的路径。',
+    ],
+    ['smbShare', 'SMB 共享目录', '个人空间', '填写 SMB 共享名。已在上一栏填写完整共享路径时留空。'],
+    [
+      'webdavUrl',
+      'WebDAV 地址',
+      'http://192.168.1.100:5005',
+      '在极空间客户端启用 WebDAV，填入局域网地址或外网 HTTPS 地址。',
+    ],
+  ] as const
+  return (
+    <Form
+      save={(e) => {
+        e.preventDefault()
+        void act(async () => {
+          await media('nasSave', draft)
+          saved()
+        })
+      }}
+      busy={busy || testing}
+      close={close}
+    >
+      <fieldset className="wide nas-fields" disabled={busy || testing}>
+        {fields.map(([key, label, placeholder, hint]) => (
+          <Field
+            key={key}
+            name={label}
+            placeholder={placeholder}
+            hint={hint}
+            value={draft[key]}
+            onChange={(v) => change({ [key]: v })}
+          />
+        ))}
+        <label>
+          协议策略
+          <select
+            aria-label="协议策略"
+            value={draft.preferProtocol}
+            onChange={(e) => change({ preferProtocol: e.target.value as Connection['preferProtocol'] })}
+          >
+            {Object.entries(protocols).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <small>优先 SMB 会在 SMB 无法读取时尝试 WebDAV。</small>
+        </label>
+        <Field
+          name="用户名"
+          placeholder="极空间用户名"
+          value={draft.credentials?.user ?? ''}
+          onChange={(user) => change({ credentials: { ...draft.credentials, user } })}
+        />
+        <Field
+          name="密码"
+          type="password"
+          placeholder={passwordSaved && !draft.clearPassword ? '已加密保存，留空保持不变' : '输入密码或留空'}
+          value={draft.credentials?.password ?? ''}
+          onChange={(password) =>
+            change({ clearPassword: false, credentials: { user: draft.credentials?.user ?? '', password } })
+          }
+        />
+        {passwordSaved && (
+          <Toggle
+            name="清除已存密码"
+            checked={!!draft.clearPassword}
+            onChange={(clearPassword) =>
+              change({ clearPassword, credentials: { user: draft.credentials?.user ?? '' } })
+            }
+          />
+        )}
+      </fieldset>
+      <div className="wide media-stack">
+        <button type="button" disabled={testing || busy} onClick={() => void diagnose()}>
+          {testing ? '正在测试当前配置…' : '测试当前配置'}
+        </button>
+        <div aria-live="polite">
+          {failure && <p className="form-error">{failure}</p>}
+          {result?.map((r) => (
+            <p key={r.protocol} className={r.ok ? '' : 'form-error'}>
+              {r.protocol} {r.ok ? r.message : '失败：' + r.message}
+            </p>
+          ))}
+        </div>
+      </div>
+    </Form>
+  )
+}
+
+function BrowseFolders({
+  connectionId,
+  selected,
+  select,
+}: {
+  connectionId: number
+  selected: string
+  select: (p: string) => void
+}) {
+  const [path, enter] = useState(selected.replaceAll('\\', '/').replace(/\/$/, ''))
+  const [rows, set] = useState<NasFolder[]>()
+  const [error, fail] = useState('')
+  useEffect(() => {
+    let live = true
+    media('nasBrowse', { connectionId, path }).then(
+      (r) => {
+        if (live) set(r)
+      },
+      (e) => {
+        if (live) fail((e as Error).message)
+      },
+    )
+    return () => {
+      live = false
+    }
+  }, [connectionId, path])
+  const visit = (p: string) => {
+    set(undefined)
+    fail('')
+    enter(p)
+  }
+  return (
+    <section className="wide nas-browser" aria-label="浏览极空间文件夹">
+      <div className="media-row">
+        <div>
+          <b>远端文件夹</b>
+          <small>{path || '根目录'}</small>
+        </div>
+        <div className="buttons">
+          <button
+            type="button"
+            disabled={!path}
+            onClick={() => visit(path.split('/').slice(0, -1).join('/'))}
+          >
+            返回上级
+          </button>
+          <button type="button" disabled={!rows} onClick={() => select(path)}>
+            选择当前路径
+          </button>
+        </div>
+      </div>
+      {error ? (
+        <p className="form-error">{error}</p>
+      ) : rows ? (
+        rows.length ? (
+          <div className="nas-folders">
+            {rows.map((folder) => (
+              <button type="button" key={folder.path} onClick={() => visit(folder.path)}>
+                {folder.name} ›
+              </button>
+            ))}
+          </div>
+        ) : (
+          <p>没有子文件夹</p>
+        )
+      ) : (
+        <p>正在列出文件夹…</p>
+      )}
+    </section>
+  )
+}
+
+export function NasDirectories({
+  connections: servers,
+  directories,
+  refresh,
+  openSettings,
+  inline = false,
+}: {
+  connections: Connection[]
+  directories: NasDir[]
+  refresh: () => void
+  openSettings?: () => void
+  inline?: boolean
+}) {
+  const [draft, set] = useState<NasInput<'nasDirSave'>>()
+  const [browser, browse] = useState(false)
+  const { act, busy, setNotice } = useActions()
+  const edit = (next?: NasDir) => {
+    browse(false)
+    set(
+      next ?? {
+        name: '',
+        path: '',
+        connectionId: servers[0].id,
+        enabled: true,
+        indexOnly: true,
+        defaultStreamer: '',
+        defaultCategory: '',
+      },
+    )
+  }
+  if (!servers.length)
+    return (
+      <div className="media-stack">
+        <p>先添加极空间实例，再挂载该设备上的录像文件夹。</p>
+        {openSettings && <button onClick={openSettings}>前往极空间与同步设置</button>}
+      </div>
+    )
+  if (draft) {
+    const close = () => set(undefined)
+    const change = (patch: Partial<typeof draft>) => set({ ...draft, ...patch })
+    return (
+      <Form
+        inline={inline}
+        busy={busy}
+        close={close}
+        save={(e) => {
+          e.preventDefault()
+          void act(async () => {
+            await media('nasDirSave', draft)
+            refresh()
+            close()
+            setNotice('极空间目录已保存')
+          })
+        }}
+      >
+        <label>
+          所属极空间
+          <select
+            aria-label="所属极空间"
+            value={draft.connectionId}
+            onChange={(e) => change({ connectionId: +e.target.value, path: '' })}
+          >
+            {servers.map((n) => (
+              <option value={n.id} key={n.id}>
+                {n.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Field
+          name="目录名称"
+          value={draft.name}
+          placeholder="例如 游戏录像"
+          onChange={(name) => change({ name })}
+        />
+        <Field
+          name="相对目录（留空为根目录）"
+          value={draft.path}
+          placeholder="个人空间/直播录像/游戏"
+          onChange={(path) => change({ path })}
+        />
+        <button type="button" onClick={() => browse(!browser)}>
+          {browser ? '收起文件夹浏览' : '浏览远端文件夹'}
+        </button>
+        {browser && (
+          <BrowseFolders
+            key={draft.connectionId}
+            connectionId={draft.connectionId}
+            selected={draft.path}
+            select={(path) => {
+              change({ path, name: draft.name || path.split('/').at(-1) || '极空间根目录' })
+              browse(false)
+            }}
+          />
+        )}
+        <Field
+          name="默认主播"
+          value={draft.defaultStreamer}
+          onChange={(defaultStreamer) => change({ defaultStreamer })}
+        />
+        <Field
+          name="默认分类"
+          value={draft.defaultCategory}
+          onChange={(defaultCategory) => change({ defaultCategory })}
+        />
+        <Toggle
+          name="仅扫描索引，手动按需拉取"
+          checked={draft.indexOnly}
+          onChange={(indexOnly) => change({ indexOnly })}
+        />
+        <Toggle name="启用目录" checked={draft.enabled} onChange={(enabled) => change({ enabled })} />
+      </Form>
+    )
+  }
+  return (
+    <div>
+      <div className="media-row">
+        <h3>极空间目录</h3>
+        <button onClick={() => edit()}>挂载目录</button>
+      </div>
+      {directories.map((d) => (
+        <div className="media-row" key={d.id}>
+          <div>
+            <b>{d.name}</b>
+            <small>
+              {servers.find((s) => s.id === d.connectionId)?.name} / {d.path || '根目录'} ·{' '}
+              {d.enabled ? '启用' : '停用'}
+            </small>
+          </div>
+          <div className="buttons">
+            <button
+              disabled={!d.enabled || busy}
+              onClick={() =>
+                void act(async () => setNotice('已加入扫描任务 #' + (await media('nasScan', d.id))))
+              }
+            >
+              扫描极空间
+            </button>
+            <button onClick={() => edit(d)}>编辑目录</button>
+            <button
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  await media('nasDirSave', { ...d, enabled: !d.enabled })
+                  refresh()
+                })
+              }
+            >
+              {d.enabled ? '停用目录' : '启用目录'}
+            </button>
+            <button
+              className="danger"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  if (!window.confirm('卸载此目录及其关联规则？远端文件会保留。')) return
+                  await media('nasDirDelete', d.id)
+                  refresh()
+                })
+              }
+            >
+              卸载目录
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
 export function NasSettings({ jobs }: { jobs: Job[] }) {
   const [overview, setOverview] = useState<NasOverview>(),
     [local, setLocal] = useState<Directory[]>([]),
-    [draft, edit] = useState<Draft>(),
+    [editingConnection, setConnection] = useState<Connection | 'new'>(),
+    [draft, edit] = useState<NasInput<'ruleSave'>>(),
     [rev, bump] = useState(0)
   const { act, busy, setNotice } = useActions(),
     revision = changedJobs(jobs, ['sync', 'pull'])
@@ -117,24 +507,10 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
   if (!overview) return <p>正在读取极空间配置…</p>
   const all = [...local, ...overview.directories],
     dirName = (id: number) => all.find((d) => d.id === id)?.name
-  const connection = (c?: Connection) => edit({ type: 'nas', v: c ? { ...c } : connections() })
-  const directory = (d?: NasDir) =>
-    edit({
-      type: 'dir',
-      v: d ?? {
-        name: '',
-        path: '',
-        connectionId: overview.connections[0].id,
-        enabled: true,
-        indexOnly: true,
-        defaultCategory: '',
-        defaultStreamer: '',
-      },
-    })
+  const refresh = () => bump((n) => n + 1)
   const rule = (r?: Rule) =>
-    edit({
-      type: 'rule',
-      v: r ?? {
+    edit(
+      r ?? {
         name: '',
         sourceDirId: local[0].id,
         targetDirId: overview.directories[0].id,
@@ -145,7 +521,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
         bwlimitMbps: null,
         enabled: true,
       },
-    })
+    )
   const remove = (channel: 'nasDelete' | 'nasDirDelete' | 'ruleDelete', id: number) =>
     void act(async () => {
       if (!window.confirm('移除此配置及其关联规则？磁盘上的文件会保留。')) return
@@ -156,25 +532,13 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
     e.preventDefault()
     if (!draft) return
     void act(async () => {
-      switch (draft.type) {
-        case 'nas':
-          await media('nasSave', draft.v)
-          break
-        case 'dir':
-          await media('nasDirSave', draft.v)
-          break
-        case 'rule':
-          await media('ruleSave', draft.v)
-          break
-      }
+      await media('ruleSave', draft)
       edit(undefined)
       bump((n) => n + 1)
       setNotice('已保存')
     })
   }
-  const d = draft?.type === 'dir' ? draft.v : null,
-    c = draft?.type === 'nas' ? draft.v : null,
-    r = draft?.type === 'rule' ? draft.v : null
+  const r = draft
   const run = (channel: 'nasScan' | 'ruleRun', id: number) =>
     void act(async () => setNotice('已加入任务 #' + (await media(channel, id))))
   return (
@@ -182,7 +546,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
       <h2>极空间与同步</h2>
       <div className="media-row">
         <h3>极空间实例</h3>
-        <button onClick={() => connection()}>添加实例</button>
+        <button onClick={() => setConnection('new')}>添加实例</button>
       </div>
       {overview.connections.map((n) => (
         <div className="media-row" key={n.id}>
@@ -199,124 +563,34 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
             >
               测试连接
             </button>
-            <button onClick={() => connection(n)}>编辑实例</button>
+            <button onClick={() => setConnection(n)}>编辑实例</button>
             <button className="danger" onClick={() => remove('nasDelete', n.id)}>
               移除实例
             </button>
           </div>
         </div>
       ))}
-      {c && (
-        <Form save={save} close={() => edit(undefined)} busy={busy}>
-          {(['name', 'smbHost', 'smbShare', 'webdavUrl'] as const).map((key, i) => (
-            <Field
-              key={key}
-              name={['实例名称', 'SMB 主机、UNC 根路径或映射盘', 'SMB 共享目录', 'WebDAV 地址'][i]}
-              value={c[key]}
-              onChange={(v) => edit({ type: 'nas', v: { ...c, [key]: v } })}
-            />
-          ))}
-          <label>
-            协议策略
-            <select
-              aria-label="协议策略"
-              value={c.preferProtocol}
-              onChange={(e) =>
-                edit({
-                  type: 'nas',
-                  v: { ...c, preferProtocol: e.target.value as Connection['preferProtocol'] },
-                })
-              }
-            >
-              {Object.entries(protocols).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Toggle
-            name="设置或替换凭据"
-            checked={!!c.credentials}
-            onChange={(on) =>
-              edit({ type: 'nas', v: { ...c, credentials: on ? { user: '', password: '' } : undefined } })
-            }
-          />
-          {c.credentials &&
-            (['user', 'password'] as const).map((k) => (
-              <Field
-                key={k}
-                name={k === 'user' ? '账号' : '密码'}
-                type={k === 'user' ? 'text' : 'password'}
-                value={c.credentials![k]}
-                onChange={(v) =>
-                  edit({ type: 'nas', v: { ...c, credentials: { ...c.credentials!, [k]: v } } })
-                }
-              />
-            ))}
-        </Form>
+      {editingConnection && (
+        <ConnectionEditor
+          initial={
+            editingConnection === 'new'
+              ? connections()
+              : { ...editingConnection, credentials: { user: editingConnection.username } }
+          }
+          passwordSaved={editingConnection !== 'new' && editingConnection.hasCredentials}
+          close={() => setConnection(undefined)}
+          saved={() => {
+            setConnection(undefined)
+            refresh()
+            setNotice('实例已保存')
+          }}
+        />
       )}
-      <div className="media-row">
-        <h3>极空间目录</h3>
-        <button disabled={!overview.connections.length} onClick={() => directory()}>
-          挂载目录
-        </button>
-      </div>
-      {overview.directories.map((n) => (
-        <div className="media-row" key={n.id}>
-          <div>
-            <b>{n.name}</b>
-            <small>
-              {overview.connections.find((c) => c.id === n.connectionId)?.name} / {n.path || '根目录'} ·{' '}
-              {n.enabled ? '启用' : '停用'}
-              {n.indexOnly ? ' · 仅索引' : ''}
-            </small>
-          </div>
-          <div className="buttons">
-            <button disabled={!n.enabled} onClick={() => run('nasScan', n.id)}>
-              扫描极空间
-            </button>
-            <button onClick={() => directory(n)}>编辑目录</button>
-            <button onClick={() => remove('nasDirDelete', n.id)}>卸载目录</button>
-          </div>
-        </div>
-      ))}
-      {d && (
-        <Form save={save} close={() => edit(undefined)} busy={busy}>
-          <label>
-            所属极空间
-            <select
-              aria-label="所属极空间"
-              value={d.connectionId}
-              onChange={(e) => edit({ type: 'dir', v: { ...d, connectionId: +e.target.value } })}
-            >
-              {overview.connections.map((n) => (
-                <option value={n.id} key={n.id}>
-                  {n.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {(['name', 'path', 'defaultStreamer', 'defaultCategory'] as const).map((k, i) => (
-            <Field
-              key={k}
-              name={['目录名称', '相对目录（留空为根目录）', '默认主播', '默认分类'][i]}
-              value={d[k]}
-              onChange={(v) => edit({ type: 'dir', v: { ...d, [k]: v } })}
-            />
-          ))}
-          <Toggle
-            name="仅扫描索引，手动按需拉取"
-            checked={d.indexOnly}
-            onChange={(v) => edit({ type: 'dir', v: { ...d, indexOnly: v } })}
-          />
-          <Toggle
-            name="启用目录"
-            checked={d.enabled}
-            onChange={(v) => edit({ type: 'dir', v: { ...d, enabled: v } })}
-          />
-        </Form>
-      )}
+      <NasDirectories
+        connections={overview.connections}
+        directories={overview.directories}
+        refresh={refresh}
+      />
       <div className="media-row">
         <h3>同步规则</h3>
         <button disabled={!local.length || !overview.directories.length} onClick={() => rule()}>
@@ -345,11 +619,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
       ))}
       {r && (
         <Form save={save} close={() => edit(undefined)} busy={busy}>
-          <Field
-            name="规则名称"
-            value={r.name}
-            onChange={(v) => edit({ type: 'rule', v: { ...r, name: v } })}
-          />
+          <Field name="规则名称" value={r.name} onChange={(v) => edit({ ...r, name: v })} />
           <label>
             同步模式
             <select
@@ -358,14 +628,11 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
               onChange={(e) => {
                 const mode = e.target.value as Rule['mode']
                 edit({
-                  type: 'rule',
-                  v: {
-                    ...r,
-                    mode,
-                    sourceDirId: mode === 'pull_local' ? overview.directories[0].id : local[0].id,
-                    targetDirId: mode === 'pull_local' ? local[0].id : overview.directories[0].id,
-                    evictLocalAfterVerify: false,
-                  },
+                  ...r,
+                  mode,
+                  sourceDirId: mode === 'pull_local' ? overview.directories[0].id : local[0].id,
+                  targetDirId: mode === 'pull_local' ? local[0].id : overview.directories[0].id,
+                  evictLocalAfterVerify: false,
                 })
               }}
             >
@@ -382,7 +649,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
               <select
                 aria-label={i ? '目标目录' : '源目录'}
                 value={r[k]}
-                onChange={(e) => edit({ type: 'rule', v: { ...r, [k]: +e.target.value } })}
+                onChange={(e) => edit({ ...r, [k]: +e.target.value })}
               >
                 {((k === 'sourceDirId' ? r.mode === 'pull_local' : r.mode !== 'pull_local')
                   ? overview.directories
@@ -400,9 +667,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
             <select
               aria-label="触发时机"
               value={r.trigger}
-              onChange={(e) =>
-                edit({ type: 'rule', v: { ...r, trigger: e.target.value as Rule['trigger'] } })
-              }
+              onChange={(e) => edit({ ...r, trigger: e.target.value as Rule['trigger'] })}
             >
               {Object.entries(triggers).map(([k, v]) => (
                 <option key={k} value={k}>
@@ -415,25 +680,21 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
             type="number"
             name="带宽上限（Mbps，留空不限）"
             value={r.bwlimitMbps?.toString() ?? ''}
-            onChange={(v) => edit({ type: 'rule', v: { ...r, bwlimitMbps: v ? Number(v) : null } })}
+            onChange={(v) => edit({ ...r, bwlimitMbps: v ? Number(v) : null })}
           />
           <Toggle
             name="保留子目录"
             checked={r.preserveSubdirs}
-            onChange={(v) => edit({ type: 'rule', v: { ...r, preserveSubdirs: v } })}
+            onChange={(v) => edit({ ...r, preserveSubdirs: v })}
           />
           {r.mode === 'upload_backup' && (
             <Toggle
               name="归档校验通过后释放源文件"
               checked={r.evictLocalAfterVerify}
-              onChange={(v) => edit({ type: 'rule', v: { ...r, evictLocalAfterVerify: v } })}
+              onChange={(v) => edit({ ...r, evictLocalAfterVerify: v })}
             />
           )}
-          <Toggle
-            name="启用规则"
-            checked={r.enabled}
-            onChange={(v) => edit({ type: 'rule', v: { ...r, enabled: v } })}
-          />
+          <Toggle name="启用规则" checked={r.enabled} onChange={(v) => edit({ ...r, enabled: v })} />
         </Form>
       )}
       <div className="media-row">

@@ -69,7 +69,9 @@ export type SessionRow = { id: string; title: string }
 export type SessionView = SessionRow & { items: ChatItem[]; busy: boolean; partial: string }
 export type AgentEvent = { id: string; partial?: string }
 const session = z.uuid()
-export const engineMode = z.enum(['off', 'offline', 'audio', 'cloud'])
+export const asrEngine = z.enum(['offline', 'audio', 'cloud'])
+export type AsrEngine = z.infer<typeof asrEngine>
+export const engineMode = z.enum(['off', ...asrEngine.options])
 const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().min(1).max(500) })
 export type ModelChoice = z.infer<typeof choice>
 export type Catalog = {
@@ -100,7 +102,11 @@ export const agentInputs = {
     thinking: z.enum(['off', 'low', 'medium', 'high']).optional(),
   }),
   aiProviderKey: z.object({ provider: z.string().min(1).max(160), key: z.string().trim().max(8192) }),
-  automation: z.object({ autoAsr: engineMode, autoSummary: z.boolean().optional() }),
+  automation: z.object({
+    autoAsr: engineMode,
+    defaultAsr: asrEngine.optional(),
+    autoSummary: z.boolean().optional(),
+  }),
   aiSettings: z.undefined(),
   aiSaveSettings: z.object({
     chat: endpoint,
@@ -124,6 +130,7 @@ export type AiSettings = {
   chat: PublicEndpoint
   background: PublicEndpoint
   autoAsr: z.infer<typeof engineMode>
+  defaultAsr: AsrEngine
   autoSummary: boolean
 }
 export interface AgentResults {

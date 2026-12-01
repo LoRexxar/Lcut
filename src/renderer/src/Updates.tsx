@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowDownToLine, ExternalLink, LoaderCircle, RotateCw } from 'lucide-react'
-import type { Desktop, UpdateState } from '../../shared/ipc'
+import type { Desktop, UpdateState, Settings, ProxyPreferences } from '../../shared/ipc'
 import { notify, Pill } from './ui'
 
 const labels: Record<UpdateState['status'], string> = {
@@ -36,7 +36,107 @@ export function useUpdateState(api: Desktop) {
   return state
 }
 
-export function UpdatePanel({ api, state }: { api: Desktop; state?: UpdateState }) {
+function UpdateProxy({
+  api,
+  settings,
+  onSave,
+}: {
+  api: Desktop
+  settings: Settings
+  onSave: (s: Settings) => void
+}) {
+  const [draft, set] = useState<ProxyPreferences>({
+    proxyMode: settings.proxyMode,
+    proxyUrl: settings.proxyUrl,
+  })
+  const [busy, setBusy] = useState(false)
+  const [feedback, show] = useState<{ text: string; failed: boolean }>()
+  const changed = draft.proxyMode !== settings.proxyMode || draft.proxyUrl !== settings.proxyUrl
+  async function act(test: boolean) {
+    setBusy(true)
+    show(undefined)
+    try {
+      if (test) {
+        const result = await api.testUpdateConnection()
+        show({ text: '更新源连通 · ' + result.route + ' · ' + result.durationMs + ' 毫秒', failed: false })
+      } else {
+        const saved = await api.setProxy(draft)
+        set({ proxyMode: saved.proxyMode, proxyUrl: saved.proxyUrl })
+        onSave(saved)
+        show({ text: '代理已保存并生效', failed: false })
+      }
+    } catch (error) {
+      show({ text: (error as Error).message, failed: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form
+      className="row update-proxy"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void act(false)
+      }}
+    >
+      <div>
+        <b>更新代理</b>
+        <small>保存后立即生效。连通性测试使用已保存的代理访问 GitHub Releases。</small>
+        <div className="inline">
+          <select
+            aria-label="代理模式"
+            value={draft.proxyMode}
+            disabled={busy}
+            onChange={(e) => {
+              show(undefined)
+              set({ ...draft, proxyMode: e.target.value as ProxyPreferences['proxyMode'] })
+            }}
+          >
+            <option value="system">跟随系统</option>
+            <option value="custom">自定义代理</option>
+            <option value="direct">直接连接</option>
+          </select>
+          {draft.proxyMode === 'custom' && (
+            <input
+              aria-label="代理地址"
+              placeholder="http://127.0.0.1:7897"
+              required
+              disabled={busy}
+              value={draft.proxyUrl}
+              onChange={(e) => {
+                show(undefined)
+                set({ ...draft, proxyUrl: e.target.value })
+              }}
+            />
+          )}
+        </div>
+        {feedback && (
+          <small role="status" className={feedback.failed ? 'update-error' : undefined}>
+            {feedback.text}
+          </small>
+        )}
+      </div>
+      <div className="buttons">
+        <button disabled={busy || !changed}>保存代理</button>
+        <button type="button" disabled={busy || changed} onClick={() => void act(true)}>
+          {busy ? '处理中…' : '测试更新连通性'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+export function UpdatePanel({
+  api,
+  state,
+  settings,
+  onSave,
+}: {
+  api: Desktop
+  state?: UpdateState
+  settings?: Settings
+  onSave: (s: Settings) => void
+}) {
   const [checking, setChecking] = useState(false)
   const [installing, setInstalling] = useState(false)
   const status = state?.status ?? 'idle'
@@ -139,6 +239,7 @@ export function UpdatePanel({ api, state }: { api: Desktop; state?: UpdateState 
           </small>
         </div>
       )}
+      {settings && <UpdateProxy api={api} settings={settings} onSave={onSave} />}
     </section>
   )
 }

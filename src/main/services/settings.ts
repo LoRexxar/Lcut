@@ -9,13 +9,15 @@ import {
 } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import type { Settings } from '../../shared/ipc'
+import { proxySchema, type Settings } from '../../shared/ipc'
 
-const preferences = z.object({
-  dataDir: z.string().refine(isAbsolute),
-  tray: z.boolean(),
-  autoCheck: z.boolean(),
-})
+const preferences = z
+  .object({
+    dataDir: z.string().refine(isAbsolute),
+    tray: z.boolean(),
+    autoCheck: z.boolean(),
+  })
+  .and(proxySchema)
 
 export class SettingsStore {
   private file: string
@@ -27,7 +29,7 @@ export class SettingsStore {
     this.file = join(userData, 'settings.json')
     this.saved = existsSync(this.file)
       ? preferences.parse(JSON.parse(readFileSync(this.file, 'utf8')))
-      : { dataDir: join(userData, 'data'), tray: true, autoCheck: true }
+      : preferences.parse({ dataDir: join(userData, 'data'), tray: true, autoCheck: true })
     this.dataDir = this.saved.dataDir
     mkdirSync(this.dataDir, { recursive: true })
   }

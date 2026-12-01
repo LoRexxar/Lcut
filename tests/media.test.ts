@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -73,7 +75,7 @@ test('两个目录的同一录像经过静默守卫后共用资产，移除目�
     await scan
     await service.scan(1, () => {}, signal)
     const [record] = service.list({ directoryId: 1, streamer: '主播' })
-    assert.ok(record.durationMs >= 1000)
+    assert.ok((record.durationMs ?? 0) >= 1000)
     assert.ok((await service.thumbnail(record.id))?.startsWith('data:image/jpeg'))
     assert.equal(service.list({}).length, 1)
     assert.equal(db.sqlite.prepare('SELECT count(*) FROM recording_locations').pluck().get(), 2)
@@ -254,4 +256,18 @@ test('持续写入单文件驻留、手动读取与结束后优先转写', async
     await manager.stop()
     db.sqlite.close()
   }
+})
+
+test('应用使用内置样音识别，独立音频模型使用加密凭据与转写纠偏', async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'lcut-asr-settings-'))
+  const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env
+  await promisify(execFile)(
+    process.execPath,
+    ['--user-data-dir=' + root, resolve('tests/fixtures/asr-settings-electron.cjs')],
+    {
+      env,
+      windowsHide: true,
+      timeout: 65000,
+    },
+  )
 })

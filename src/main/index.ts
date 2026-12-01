@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { openDatabase } from './db'
 import { JobQueue } from './services/queue'
 import { SettingsStore } from './services/settings'
+import { applyProxy, testUpdateConnection } from './services/network'
 import { Updates, releasesUrl } from './services/updates'
 import { resourceDirectory, SidecarManager } from './sidecars/manager'
 import { inputs, type Channel, type Input, type Overview, type Results } from '../shared/ipc'
@@ -41,6 +42,7 @@ function handle<C extends Channel>(channel: C, fn: (input: Input<C>) => Results[
 
 async function start() {
   const settings = new SettingsStore(app.getPath('userData'))
+  await applyProxy(settings.read())
   const resources = resourceDirectory(app.isPackaged, app.getAppPath(), process.resourcesPath)
   const dbPath = join(settings.dataDir, 'lcut.db')
   const { sqlite, orm } = openDatabase(dbPath, join(resources, 'migrations'))
@@ -77,6 +79,7 @@ async function start() {
     () => queue,
     () => window!,
     net.fetch.bind(net),
+    app.isPackaged ? join(resources, 'samples', 'asr-test-zh.wav') : undefined,
   )
   const queue: JobQueue = new JobQueue(
     orm,
@@ -127,6 +130,11 @@ async function start() {
 
   handle('overview', overview)
   handle('settings', () => settings.read())
+  handle('set-proxy', async (change) => {
+    await applyProxy(change)
+    return settings.save(change)
+  })
+  handle('test-update-connection', testUpdateConnection)
   handle('set-preferences', (change) => {
     const saved = settings.save(change)
     applyTray(saved.tray)

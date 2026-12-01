@@ -73,6 +73,22 @@ test('真实 WebDAV 回退、备份校验、冷释放和缓存拉回，取消限
     assert.equal((await rc.call<{ config: string }>('config/paths')).config, '')
     assert.equal((await fetch(url, { method: 'PROPFIND' })).status, 401)
     assert.ok(!JSON.stringify(store.connections()).includes(password))
+    const [saved] = store.connections()
+    assert.equal(saved.username, user)
+    assert.equal(saved.hasCredentials, true)
+    store.saveConnection({ ...saved, webdavUrl: url + '/', credentials: { user, password: '' } })
+    assert.equal(store.connections()[0].hasCredentials, true)
+    await mkdir(join(remote, '个人空间', '游戏'), { recursive: true })
+    await mkdir(join(remote, '个人空间', '杂谈'), { recursive: true })
+    await writeFile(join(remote, '个人空间', '说明.txt'), '只列出目录')
+    const draft = { ...saved, webdavUrl: url + '/', credentials: { user, password: '' } }
+    const good = await store.testDraft(draft)
+    assert.equal(good.find((x) => x.protocol === 'SMB')?.ok, false)
+    assert.equal(good.find((x) => x.protocol === 'WebDAV')?.ok, true)
+    const wrong = await store.testDraft({ ...draft, credentials: { user, password: 'wrong-password' } })
+    assert.match(wrong.find((x) => x.protocol === 'WebDAV')?.message ?? '', /账号或密码错误/)
+    const subdirs = await store.browse(nas, '个人空间')
+    assert.deepEqual(subdirs.map((d) => d.path).sort(), ['个人空间/杂谈', '个人空间/游戏'])
     for (const path of ['归档/年度', '未加工'])
       store.saveDir({
         name: path,

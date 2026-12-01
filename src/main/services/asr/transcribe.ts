@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AgentSettings } from '../agent/runtime'
+import { independentAudio, type AgentSettings } from '../agent/runtime'
 import { z } from 'zod'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { MediaSettings } from './config'
@@ -179,6 +179,10 @@ export class Transcriber {
     if (engine === 'offline' && !(await this.model.status()).ready)
       throw new Error('请先在设置中下载离线模型')
     if (engine === 'cloud' && !config.cloud.baseUrl) throw new Error('请先配置云端转写服务')
+    const independent = config.audio.mode === 'custom' ? config.audio.endpoint : null
+    if (engine === 'audio' && independent && !independent.baseUrl)
+      throw new Error('请先保存独立语音大模型配置')
+    const audioKey = engine === 'audio' && independent ? this.settings.audioKey() : undefined
     const headers = engine === 'cloud' ? this.settings.auth('cloud') : {}
     const tempRoot = join(this.dir, 'asr-tmp')
     await mkdir(tempRoot, { recursive: true })
@@ -253,9 +257,19 @@ export class Transcriber {
             ),
           )
         } else if (engine === 'audio') {
-          if (!this.agent) throw new Error('语音大模型未就绪')
           for (const [i, path] of paths.entries()) {
-            const text = await this.agent.transcribe(await readFile(path), config.hotwords, signal)
+            const wav = await readFile(path)
+            if (!independent && !this.agent) throw new Error('pi 语音模型未就绪')
+            const text = independent
+              ? await independentAudio(
+                  independent.baseUrl,
+                  independent.model,
+                  audioKey,
+                  wav,
+                  config.hotwords,
+                  signal,
+                )
+              : await this.agent!.transcribe(wav, config.hotwords, signal)
             appendCloud(
               out,
               {

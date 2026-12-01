@@ -50,6 +50,7 @@ export function createMedia(
   queue: () => JobQueue,
   window: () => BrowserWindow,
   request: (url: string, init?: RequestInit) => Promise<Response>,
+  sample = join(tools.directory, '..', '..', 'tests', 'fixtures', 'sensevoice-zh.wav'),
 ) {
   const db = store.sqlite,
     settings = new MediaSettings(db, new Vault(store.orm)),
@@ -102,14 +103,23 @@ export function createMedia(
     storage = new Storage(db, new Vault(store.orm), rc)
   const schedule = (type: 'sync' | 'pull', task: SyncTask) => enqueue(type, task, true)
   const deferredSync = new Set<number>()
+  let recordingNotice: NodeJS.Timeout | undefined
   function onReady(id: number, state: AsrReadiness) {
+    recordingNotice ??= setTimeout(() => {
+      recordingNotice = undefined
+      window()?.webContents.send('recordings-changed')
+    }, 120)
     if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
 
     const engine = aiSettings.read().autoAsr
     if (!state.requested && engine === 'off') return
     if (!state.reread && db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
       return
-    return queueAsr({ id, engine: engine === 'off' ? 'offline' : engine }, !state.requested, state.priority)
+    return queueAsr(
+      { id, engine: engine === 'off' ? aiSettings.read().defaultAsr : engine },
+      !state.requested,
+      state.priority,
+    )
   }
   const library: Library = new Library(
     db,
@@ -145,7 +155,8 @@ export function createMedia(
       )
       .pluck()
       .all(dir ?? null, dir ?? null) as number[]
-    for (const id of ids) queueAsr({ id, engine: engine === 'off' ? 'offline' : engine }, !manual)
+    for (const id of ids)
+      queueAsr({ id, engine: engine === 'off' ? aiSettings.read().defaultAsr : engine }, !manual)
   }
   const source = (id: number) => library.source(id)
   const extractor = new Extractor(db, dataDir, tools, source)
@@ -262,6 +273,25 @@ export function createMedia(
       },
     },
   }
+  function configureAutomation(x: Params<'automation'>) {
+    aiSettings.automation(x)
+    const pending = db
+      .prepare(
+        "SELECT id,payload_json FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
+      )
+      .all() as { id: number; payload_json: string }[]
+    for (const j of pending) {
+      if (x.autoAsr === 'off') {
+        queue().cancel(j.id)
+        restoreStatus(JSON.parse(j.payload_json).id, 'pending')
+      } else
+        db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.engine',?) WHERE id=?").run(
+          x.autoAsr,
+          j.id,
+        )
+    }
+    if (x.autoAsr !== 'off') fill()
+  }
   const methods: Methods = {
     pubOverview: () => {
       const tasks = publisher.list()
@@ -323,24 +353,45 @@ export function createMedia(
     aiCatalog: () => aiSettings.catalog(),
     aiChoose: (x) => aiSettings.choose(x),
     aiProviderKey: (x) => aiSettings.providerKey(x),
-    automation: (x) => {
-      aiSettings.automation(x)
-      const pending = db
-        .prepare(
-          "SELECT id,payload_json FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
-        )
-        .all() as { id: number; payload_json: string }[]
-      for (const j of pending) {
-        if (x.autoAsr === 'off') {
-          queue().cancel(j.id)
-          restoreStatus(JSON.parse(j.payload_json).id, 'pending')
-        } else
-          db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.engine',?) WHERE id=?").run(
-            x.autoAsr,
-            j.id,
-          )
+    automation: configureAutomation,
+    setAsrEngine: (engine) =>
+      configureAutomation({
+        autoAsr: aiSettings.read().autoAsr === 'off' ? 'off' : engine,
+        defaultAsr: engine,
+      }),
+    asrModel: () => aiSettings.audioSelection(),
+    testAsr: async (selected) => {
+      const fallback = aiSettings.read().defaultAsr
+      const engine = selected === 'llm' ? 'audio' : (selected ?? fallback)
+      const config = settings.read()
+      const modelLabel =
+        engine === 'offline'
+          ? 'SenseVoice-Small INT8'
+          : engine === 'cloud'
+            ? config.cloud.model
+            : config.audio.mode === 'custom'
+              ? config.audio.endpoint.model
+              : (await aiSettings.audioSelection())?.label
+      if (!modelLabel) throw new Error('请先配置并保存要测试的语音模型')
+      const signal = AbortSignal.timeout(45_000)
+      const start = performance.now()
+      const sourceDuration = Number(
+        await tools.run(
+          'ffprobe',
+          ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', sample],
+          5000,
+          signal,
+        ),
+      )
+      if (!(sourceDuration > 0)) throw new Error('内置中文样音缺少有效时长')
+      const lines = await asr.run(sample, Math.ceil(sourceDuration * 1000), engine, () => {}, signal)
+      if (!lines.length) throw new Error('模型未识别出样音中的语音，请检查配置')
+      return {
+        engine: engine === 'audio' ? 'llm' : engine,
+        modelLabel,
+        durationMs: Math.round(performance.now() - start),
+        text: lines.map((c) => c.text).join(' '),
       }
-      if (x.autoAsr !== 'off') fill()
     },
     aiDrafts: () => agentTools.drafts(),
     aiSettings: () => aiSettings.public(),
@@ -362,6 +413,9 @@ export function createMedia(
       cacheBytes: await sync.cacheBytes(),
     }),
     nasDirs: () => storage.dirs(),
+    nasConnections: () => storage.connections(),
+    nasTestDraft: (draft) => storage.testDraft(draft),
+    nasBrowse: ({ connectionId, path }) => storage.browse(connectionId, path),
     nasSave: (c) => sync.exclusive(() => storage.saveConnection(c)),
     nasDelete: (id) => sync.exclusive(() => storage.deleteConnection(id)),
     nasTest: async (id) => (await storage.connect(id, '')).protocol + ' 连接成功，目录可读',
@@ -492,6 +546,17 @@ export function createMedia(
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
       return enqueue('scan', { id }, true)
     },
+    scanLibrary: (id) => {
+      const enabled = (dir: { id: number; enabled: boolean }) =>
+        dir.enabled && (id === undefined || id === dir.id)
+      const local = library.directories().filter(enabled)
+      const remote = storage.dirs().filter(enabled)
+      if (!local.length && !remote.length) throw new Error('请先启用要扫描的录像目录')
+      return [
+        ...local.map((d) => enqueue('scan', { id: d.id }, true)),
+        ...remote.map((d) => schedule('sync', { action: 'scan', id: d.id })),
+      ]
+    },
     recordings: (q) => library.list(q),
     metadata: (r) => library.edit(r),
     thumbnail: (id) => library.thumbnail(id),
@@ -589,8 +654,8 @@ export function createMedia(
           .map((d) => library.watchDirectory(d.id)),
       ])
     },
-    stop: () =>
-      Promise.all([
+    stop: async () => {
+      await Promise.all([
         ...Object.values(web).map((r) => r.stop()),
         accounts.stop(),
         cli.stop(),
@@ -599,6 +664,7 @@ export function createMedia(
         server.stop(),
         library.stop(),
         sync.stopMonitoring().finally(() => rc.stop()),
-      ]),
+      ]).finally(() => clearTimeout(recordingNotice))
+    },
   }
 }

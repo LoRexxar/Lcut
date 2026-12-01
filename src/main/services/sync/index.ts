@@ -237,7 +237,7 @@ export class Sync {
         mtime,
         bytes: e.Size,
         since: now,
-        changed: now,
+        changed: mtime > 0 && mtime < now ? mtime : now,
       })
     else if (v.bytes !== e.Size || v.mtime !== mtime) Object.assign(v, { mtime, bytes: e.Size, changed: now })
   }

@@ -1,6 +1,6 @@
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
-import type { Connection, NasDir, Rule, Location, NasInput } from '../../../shared/ipc/nas'
+import type { Connection, NasDir, Rule, Location, NasInput, NasDiagnostic } from '../../../shared/ipc/nas'
 import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import { realpath, lstat } from 'node:fs/promises'
 import type { Rclone } from '../../sidecars/rclone'
@@ -49,7 +49,7 @@ export async function localPath(root: string, file: string) {
   }
   return nominal
 }
-export function smbRoot(c: Connection) {
+export function smbRoot(c: Pick<Connection, 'smbHost' | 'smbShare'>) {
   if (/^[a-z]:$/i.test(c.smbShare)) return c.smbShare + '\\'
   if (/^[a-z]:$/i.test(c.smbHost)) return join(c.smbHost + '\\', relPath(c.smbShare))
   if (win32.isAbsolute(c.smbShare)) return c.smbShare
@@ -62,19 +62,34 @@ export class Storage {
     private vault: Pick<Vault, 'set' | 'get' | 'remove'>,
     readonly rc: Rclone,
   ) {}
+  private credentials(id?: number): { user: string; password: string } {
+    const raw = id === undefined ? undefined : this.vault.get('nas.' + id)
+    return raw ? JSON.parse(raw) : { user: '', password: '' }
+  }
+  private mergeCredentials(c: NasInput<'nasTestDraft'>) {
+    const current = this.credentials(c.id)
+    return {
+      user: c.credentials?.user ?? current.user,
+      password: c.clearPassword ? '' : c.credentials?.password || current.password,
+    }
+  }
+  private connectionRows() {
+    return this.db
+      .prepare(
+        `SELECT id,name,coalesce(smb_host,'') smbHost,coalesce(smb_share,'') smbShare,coalesce(webdav_url,'') webdavUrl,prefer_protocol preferProtocol,credential_ref IS NOT NULL hasCredentials FROM nas_connections ORDER BY id`,
+      )
+      .all() as Connection[]
+  }
   connections(): Connection[] {
-    return (
-      this.db
-        .prepare(
-          `SELECT id,name,coalesce(smb_host,'') smbHost,coalesce(smb_share,'') smbShare,coalesce(webdav_url,'') webdavUrl,prefer_protocol preferProtocol,credential_ref IS NOT NULL hasCredentials FROM nas_connections ORDER BY id`,
-        )
-        .all() as Connection[]
-    ).map((c) => ({ ...c, hasCredentials: !!c.hasCredentials }))
+    return this.connectionRows().map((c) => {
+      const cred = this.credentials(c.id)
+      return { ...c, username: cred.user, hasCredentials: !!cred.password }
+    })
   }
   saveConnection(c: NasInput<'nasSave'>) {
-    const before = c.id && this.connections().find((x) => x.id === c.id)
+    const before = c.id && this.connectionRows().find((x) => x.id === c.id)
     if (c.id && !before) throw new Error('实例不存在')
-    const root = smbRoot({ ...c, id: c.id ?? 0, hasCredentials: false })
+    const root = smbRoot(c)
     if (
       (c.preferProtocol === 'smb_only' && !root) ||
       (c.preferProtocol === 'webdav_only' && !c.webdavUrl) ||
@@ -90,10 +105,10 @@ export class Storage {
         before &&
         [before.smbHost, before.smbShare, before.webdavUrl].join('\n') !==
           [c.smbHost, c.smbShare, c.webdavUrl].join('\n')
-      let has = !!before && before.hasCredentials
-      if (c.credentials || changed) {
-        has = !!(c.credentials?.user || c.credentials?.password)
-        if (has) this.vault.set(key, JSON.stringify(c.credentials))
+      const cred = this.mergeCredentials(c)
+      const has = !!(cred.user || cred.password)
+      if (c.credentials || c.clearPassword) {
+        if (has) this.vault.set(key, JSON.stringify(cred))
         else this.vault.remove(key)
       }
       if (changed)
@@ -224,42 +239,99 @@ export class Storage {
       )
       .all(id) as Location[]
   }
-  async connect(id: number, sub: string, signal?: AbortSignal) {
-    const c = this.connections().find((x) => x.id === id)
+  private async open(
+    c: Pick<Connection, 'smbHost' | 'smbShare' | 'webdavUrl'>,
+    protocol: NasDiagnostic['protocol'],
+    cred: { user: string; password: string },
+    path: string,
+    signal?: AbortSignal,
+  ) {
+    const config = { user: cred.user, pass: cred.password }
+    let fs: string
+    if (protocol === 'WebDAV') {
+      fs = await this.rc.remote('webdav', { url: c.webdavUrl, vendor: 'other', ...config })
+    } else {
+      const root = smbRoot(c)
+      const unc = /^\\\\([^\\]+)\\(.+)$/.exec(root)
+      fs =
+        unc && (config.user || config.pass || (!win32.isAbsolute(c.smbHost) && !win32.isAbsolute(c.smbShare)))
+          ? (await this.rc.remote('smb', { host: unc[1], ...config })) + unc[2].replaceAll('\\', '/')
+          : root.replaceAll('\\', '/')
+    }
+    if (path) fs += (/[:/]$/.test(fs) ? '' : '/') + path
+    const item = await this.rc.stat(fs, '', signal)
+    if (!item?.IsDir) throw new Error('目录不存在或不可读')
+    return { fs, listing: await this.rc.list(fs, false, signal) }
+  }
+
+  private configured(c: Pick<Connection, 'smbHost' | 'smbShare' | 'webdavUrl'>): NasDiagnostic['protocol'][] {
+    const protocols: NasDiagnostic['protocol'][] = []
+    if (smbRoot(c)) protocols.push('SMB')
+    if (c.webdavUrl) protocols.push('WebDAV')
+    return protocols
+  }
+
+  async testDraft(c: NasInput<'nasTestDraft'>): Promise<NasDiagnostic[]> {
+    const protocols = this.configured(c)
+    if (!protocols.length) throw new Error('请填写 SMB 主机和共享目录、映射盘或 WebDAV 地址')
+    const cred = this.mergeCredentials(c)
+    return Promise.all(
+      protocols.map(async (protocol) => {
+        try {
+          await this.open(c, protocol, cred, '', AbortSignal.timeout(12_000))
+          return { protocol, ok: true, message: '连通，目录可读' }
+        } catch (error) {
+          const message = (error as Error).message
+          return {
+            protocol,
+            ok: false,
+            message: /401|unauthori[sz]ed|logon.failure/i.test(message)
+              ? '账号或密码错误（' + message + '）'
+              : /aborted|timeout/i.test(message)
+                ? '连接超时，请核对地址和网络'
+                : message,
+          }
+        }
+      }),
+    )
+  }
+
+  private async openSaved(id: number, path: string, signal?: AbortSignal) {
+    const c = this.connectionRows().find((x) => x.id === id)
     if (!c) throw new Error('极空间实例不存在')
-    const cred = JSON.parse(this.vault.get('nas.' + id) || '{}') as { user?: string; password?: string }
-    const config = { user: cred.user ?? '', pass: cred.password ?? '' }
-    const root = smbRoot(c),
-      errors: string[] = []
-    for (const protocol of c.preferProtocol === 'webdav_only'
-      ? ['WebDAV']
-      : c.preferProtocol === 'smb_only'
-        ? ['SMB']
-        : ['SMB', 'WebDAV']) {
+    const cred = this.credentials(id)
+    const diagnostics: string[] = []
+    for (const protocol of this.configured(c)) {
+      if (
+        (c.preferProtocol === 'smb_only' && protocol !== 'SMB') ||
+        (c.preferProtocol === 'webdav_only' && protocol !== 'WebDAV')
+      )
+        continue
       signal?.throwIfAborted()
       try {
-        let fs: string
-        if (protocol === 'WebDAV') {
-          if (!c.webdavUrl) continue
-          fs = await this.rc.remote('webdav', { url: c.webdavUrl, vendor: 'other', ...config })
-        } else {
-          if (!root) continue
-          const unc = /^\\\\([^\\]+)\\(.+)$/.exec(root)
-          fs =
-            unc &&
-            (config.user || config.pass || (!win32.isAbsolute(c.smbHost) && !win32.isAbsolute(c.smbShare)))
-              ? (await this.rc.remote('smb', { host: unc[1], ...config })) + unc[2].replaceAll('\\', '/')
-              : root.replaceAll('\\', '/')
-        }
-        const item = await this.rc.stat(fs, '', signal)
-        if (!item?.IsDir) throw new Error('目录不存在')
-        await this.rc.list(fs, false, signal)
-        return { fs: sub ? fs + (/[:/]$/.test(fs) ? '' : '/') + relPath(sub) : fs, protocol }
-      } catch (e) {
+        return { ...(await this.open(c, protocol, cred, path, signal)), protocol }
+      } catch (error) {
         signal?.throwIfAborted()
-        errors.push(protocol + '：' + (e as Error).message)
+        diagnostics.push(protocol + '：' + (error as Error).message)
       }
     }
-    throw new Error(errors.join('；') || '尚未配置可用协议')
+    throw new Error(diagnostics.join('；') || '尚未配置可用协议')
+  }
+
+  async connect(id: number, sub: string, signal?: AbortSignal) {
+    const { fs, protocol } = await this.openSaved(id, '', signal)
+    return { fs: sub ? fs + (/[:/]$/.test(fs) ? '' : '/') + relPath(sub) : fs, protocol }
+  }
+
+  async browse(id: number, path: string) {
+    const directory = relPath(path)
+    const { listing } = await this.openSaved(id, directory, AbortSignal.timeout(15_000))
+    return listing
+      .filter((entry) => entry.IsDir)
+      .map((entry) => ({
+        name: entry.Path,
+        path: relPath([directory, entry.Path].filter(Boolean).join('/')),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
   }
 }

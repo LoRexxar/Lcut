@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentTool } from '@earendil-works/pi-agent-core'
-import type { Model, Api } from '@earendil-works/pi-ai'
+import type { Model, Api, Context, SimpleStreamOptions, AssistantMessage } from '@earendil-works/pi-ai'
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
 import { join } from 'node:path'
@@ -12,6 +12,7 @@ const defaults: Saved = {
   chat: { baseUrl: '', model: '' },
   background: { baseUrl: '', model: '' },
   autoAsr: 'offline',
+  defaultAsr: 'offline',
   autoSummary: false,
 }
 
@@ -24,7 +25,12 @@ export class AgentSettings {
     const saved = this.db.prepare("SELECT value FROM media_settings WHERE key='agent'").pluck().get() as
       | string
       | undefined
-    return saved ? JSON.parse(saved) : defaults
+    if (!saved) return defaults
+    const previous = JSON.parse(saved) as Saved
+    return {
+      ...previous,
+      defaultAsr: previous.defaultAsr ?? (previous.autoAsr === 'off' ? 'offline' : previous.autoAsr),
+    }
   }
   public(): AiSettings {
     const prefs = this.read()
@@ -37,7 +43,7 @@ export class AgentSettings {
   save(input: Params<'aiSaveSettings'>) {
     this.loading = undefined
     const old = this.read(),
-      next: Saved = { ...input }
+      next: Saved = { ...input, defaultAsr: input.autoAsr === 'off' ? old.defaultAsr : input.autoAsr }
     this.db.transaction(() => {
       for (const role of ['chat', 'background'] as const) {
         const { key, model, baseUrl } = input[role]
@@ -140,7 +146,13 @@ export class AgentSettings {
   automation(input: Params<'automation'>) {
     this.db
       .prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('agent',?)")
-      .run(JSON.stringify({ ...this.read(), ...input }))
+      .run(
+        JSON.stringify({
+          ...this.read(),
+          ...input,
+          defaultAsr: input.defaultAsr ?? (input.autoAsr === 'off' ? this.read().defaultAsr : input.autoAsr),
+        }),
+      )
   }
   async catalog(): Promise<Catalog> {
     const { runtime, registry, preset } = await this.models()
@@ -309,56 +321,30 @@ export class AgentSettings {
     if (!model) throw new Error('请在设置中选择已授权的模型')
     return { model, runtime, thinking }
   }
-  async transcribe(wav: Buffer, hotwords: string, signal: AbortSignal) {
-    const { model, runtime } = await this.resolve('audio'),
-      fmt = audioFormat(model)
-    if (!fmt) throw new Error('所选模型无法接收音频')
-    const data = wav.toString('base64')
-    const text = '逐字转写这段语音，只输出原文，无人声时输出空文本。以下是拼写参考：' + hotwords
-    const context = { messages: [{ role: 'user' as const, timestamp: Date.now(), content: text }] }
-    const options = {
-      signal,
-      onPayload: (raw: unknown) => {
-        if (fmt === 'gemini') {
-          const p = raw as { contents: { parts: unknown[] }[] }
-          p.contents.at(-1)!.parts.push({ inlineData: { mimeType: 'audio/wav', data } })
-        } else {
-          const p = raw as { messages: { content: unknown }[] }
-          p.messages.at(-1)!.content = [
-            { type: 'text', text },
-            {
-              type: 'input_audio',
-              input_audio: {
-                data:
-                  model.provider === 'dashscope' || /dashscope\./i.test(model.baseUrl)
-                    ? 'data:audio/wav;base64,' + data
-                    : data,
-                format: 'wav',
-              },
-            },
-          ]
-        }
-        return raw
-      },
+  async audioSelection() {
+    const selection = this.prefs().selection.audio
+    if (!selection) return null
+    const { runtime } = await this.models()
+    return {
+      label: selection.provider + ' / ' + selection.id,
+      ready: runtime.hasConfiguredAuth(selection.provider),
     }
-    let result
-    if (model.provider === 'openai' && model.id === 'gpt-audio') {
-      const auth = await (await this.models()).registry.getApiKeyAndHeaders(model)
-      if (!auth.ok) throw new Error(auth.error)
-      const { streamSimple } = await import('@earendil-works/pi-ai/api/openai-completions')
-      const { normalizeContext } = await import('@earendil-works/pi-ai')
-      result = await streamSimple(
-        { ...model, api: 'openai-completions', baseUrl: auth.baseUrl ?? model.baseUrl },
-        normalizeContext(context),
-        { ...options, apiKey: auth.apiKey, headers: auth.headers },
-      ).result()
-    } else result = await runtime.completeSimple(model, context, options)
-    signal.throwIfAborted()
-    if (result.stopReason === 'error') throw new Error(result.errorMessage || '语音识别服务返回错误')
-    return result.content
-      .map((c) => (c.type === 'text' ? c.text : ''))
-      .join('')
-      .trim()
+  }
+
+  async transcribe(wav: Buffer, hotwords: string, signal: AbortSignal) {
+    const { model, runtime } = await this.resolve('audio')
+    return transcribeAudio(model, wav, hotwords, signal, async (context, options) => {
+      if (model.provider === 'openai' && model.id === 'gpt-audio') {
+        const auth = await (await this.models()).registry.getApiKeyAndHeaders(model)
+        if (!auth.ok) throw new Error(auth.error)
+        return completeAudio(
+          { ...model, api: 'openai-completions', baseUrl: auth.baseUrl ?? model.baseUrl },
+          context,
+          { ...options, apiKey: auth.apiKey, headers: auth.headers },
+        )
+      }
+      return runtime.completeSimple(model, context, options)
+    })
   }
   async agent(role: Role, systemPrompt: string, tools: AgentTool[] = [], messages: AgentMessage[] = []) {
     const { model, runtime, thinking } = await this.resolve(role)
@@ -384,4 +370,91 @@ function audioFormat(m: Model<Api>) {
   )
     return 'gemini'
   if (m.api === 'openai-completions' && /(?:audio|omni)/i.test(m.id)) return 'openai'
+}
+
+async function completeAudio(
+  model: Model<'openai-completions'>,
+  context: Context,
+  options: SimpleStreamOptions,
+) {
+  const { streamSimple } = await import('@earendil-works/pi-ai/api/openai-completions')
+  const { normalizeContext } = await import('@earendil-works/pi-ai')
+  return streamSimple(model, normalizeContext(context), options).result()
+}
+
+export function independentAudio(
+  baseUrl: string,
+  id: string,
+  key: string | undefined,
+  wav: Buffer,
+  hotwords: string,
+  signal: AbortSignal,
+) {
+  const model: Model<'openai-completions'> = {
+    id,
+    name: id,
+    provider: 'lcut-audio',
+    api: 'openai-completions',
+    baseUrl,
+    input: ['text'],
+    reasoning: false,
+    contextWindow: 32000,
+    maxTokens: 4096,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+  return transcribeAudio(
+    model,
+    wav,
+    hotwords,
+    signal,
+    (context, options) => completeAudio(model, context, { ...options, apiKey: key || 'local' }),
+    'openai',
+  )
+}
+
+async function transcribeAudio(
+  model: Model<Api>,
+  wav: Buffer,
+  hotwords: string,
+  signal: AbortSignal,
+  complete: (context: Context, options: SimpleStreamOptions) => Promise<AssistantMessage>,
+  format = audioFormat(model),
+) {
+  if (!format) throw new Error('所选模型无法接收音频')
+  const data = wav.toString('base64')
+  const text = '逐字转写这段语音，只输出原文，无人声时输出空文本。以下是拼写参考：' + hotwords
+  const result = await complete(
+    { messages: [{ role: 'user', timestamp: Date.now(), content: text }] },
+    {
+      signal,
+      onPayload: (raw) => {
+        if (format === 'gemini') {
+          const p = raw as { contents: { parts: unknown[] }[] }
+          p.contents.at(-1)!.parts.push({ inlineData: { mimeType: 'audio/wav', data } })
+        } else {
+          const p = raw as { messages: { content: unknown }[] }
+          p.messages.at(-1)!.content = [
+            { type: 'text', text },
+            {
+              type: 'input_audio',
+              input_audio: {
+                data:
+                  /dashscope\./i.test(model.baseUrl) || model.provider === 'dashscope'
+                    ? 'data:audio/wav;base64,' + data
+                    : data,
+                format: 'wav',
+              },
+            },
+          ]
+        }
+        return raw
+      },
+    },
+  )
+  signal.throwIfAborted()
+  if (result.stopReason === 'error') throw new Error(result.errorMessage || '语音识别服务返回错误')
+  return result.content
+    .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+    .join('')
+    .trim()
 }

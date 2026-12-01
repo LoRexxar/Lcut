@@ -9,6 +9,8 @@ const desktop: Desktop = {
   overview: () => invoke('overview', undefined),
   settings: () => invoke('settings', undefined),
   preferences: (input) => invoke('set-preferences', input),
+  setProxy: (input) => invoke('set-proxy', input),
+  testUpdateConnection: () => invoke('test-update-connection', undefined),
   selectDirectory: () => invoke('select-directory', undefined),
   updateState: () => invoke('update-state', undefined),
   downloadUpdate: () => invoke('download-update', undefined),
@@ -30,6 +32,11 @@ const desktop: Desktop = {
     return () => {
       ipcRenderer.removeListener('agent-changed', listener)
     }
+  },
+  onRecordings(fn) {
+    const listener = () => fn()
+    ipcRenderer.on('recordings-changed', listener)
+    return () => ipcRenderer.removeListener('recordings-changed', listener)
   },
   onJobs(fn) {
     const listener = (_event: Electron.IpcRendererEvent, jobs: Job[]) => fn(jobs)

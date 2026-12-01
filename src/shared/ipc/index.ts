@@ -3,7 +3,34 @@ import type { BinaryName, encoders } from '../sidecars'
 import type { jobs } from '../../main/db/schema'
 
 export type Job = typeof jobs.$inferSelect
-export type Settings = {
+export const proxySchema = z
+  .object({
+    proxyMode: z.enum(['system', 'custom', 'direct']).default('system'),
+    proxyUrl: z
+      .union([
+        z.literal(''),
+        z
+          .string()
+          .trim()
+          .max(512)
+          .regex(
+            /^(?:https?|socks[45]):\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?):\d{1,5}\/?$/i,
+            '请输入带端口的代理地址，例如 http://127.0.0.1:7897',
+          )
+          .refine((value) => {
+            try {
+              const port = Number(value.match(/:(\d+)\/?$/)?.[1])
+              return port > 0 && port <= 65535 && !!new URL(value).hostname
+            } catch {
+              return false
+            }
+          }, '代理主机或端口无效'),
+      ])
+      .default(''),
+  })
+  .refine((value) => value.proxyMode !== 'custom' || !!value.proxyUrl, '请填写自定义代理地址')
+export type ProxyPreferences = z.infer<typeof proxySchema>
+export type Settings = ProxyPreferences & {
   dataDir: string
   nextDataDir: string
   tray: boolean
@@ -40,6 +67,8 @@ export type Overview = {
 export const inputs = {
   overview: z.undefined(),
   settings: z.undefined(),
+  'set-proxy': proxySchema,
+  'test-update-connection': z.undefined(),
   'set-preferences': z.object({ tray: z.boolean(), autoCheck: z.boolean() }).strict(),
   'select-directory': z.undefined(),
   'check-update': z.undefined(),
@@ -55,6 +84,8 @@ export const inputs = {
 export type Results = {
   overview: Overview
   settings: Settings
+  'set-proxy': Settings
+  'test-update-connection': { route: string; durationMs: number }
   'set-preferences': Settings
   'select-directory': Settings
   'check-update': UpdateState
@@ -73,6 +104,8 @@ export interface Desktop {
   overview(): Promise<Overview>
   settings(): Promise<Settings>
   preferences(input: Input<'set-preferences'>): Promise<Settings>
+  setProxy(input: ProxyPreferences): Promise<Settings>
+  testUpdateConnection(): Promise<Results['test-update-connection']>
   selectDirectory(): Promise<Settings>
   updateState(): Promise<UpdateState>
   checkUpdate(): Promise<UpdateState>
@@ -84,5 +117,6 @@ export interface Desktop {
   enqueueHealth(): Promise<number>
   retryJob(id: number): Promise<void>
   onAgent(fn: (event: import('./agent').AgentEvent) => void): () => void
+  onRecordings(fn: () => void): () => void
   onJobs(fn: (jobs: Job[]) => void): () => void
 }

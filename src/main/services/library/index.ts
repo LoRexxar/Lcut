@@ -479,7 +479,7 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
-      sync_status syncStatus,duration_ms durationMs,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
+      sync_status syncStatus,duration_ms durationMs,file_size size,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
       (SELECT relative_path FROM recording_locations WHERE recording_id=r.id ORDER BY state='present' DESC LIMIT 1) path
       FROM recordings r WHERE (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations l WHERE l.recording_id=r.id AND l.directory_id=@dir))
       AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)

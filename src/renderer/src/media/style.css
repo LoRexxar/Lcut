@@ -806,3 +806,12 @@ legend {
   border-radius: 16px;
   padding-left: 13px;
 }
+
+.nas-fields { display: grid; gap: 10px; }
+.nas-browser { border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.nas-folders { display: grid; gap: 4px; max-height: 240px; overflow: auto; }
+.nas-folders button { justify-content: space-between; }
+
+.asr-test { display:grid; gap:5px; justify-items:start; }
+.asr-test-result { border-left:2px solid var(--accent); padding:7px 10px; background:var(--accent-bg); }
+.asr-test-result p { margin:4px 0 0; }

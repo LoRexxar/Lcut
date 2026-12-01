@@ -931,3 +931,7 @@ main {
 .update-progress progress { width: 100%; }
 .update-progress small { font-variant-numeric: tabular-nums; margin-top: 6px; }
 .bar-end .update-badge { min-height: 28px; height: 28px; border-radius: 99px; color: var(--accent); }
+
+.update-proxy .inline { margin-top: 8px; flex-wrap: wrap; }
+.update-proxy input { width: min(260px, 100%); }
+.update-proxy .update-error, .form-error { color: var(--bad); overflow-wrap: anywhere; }

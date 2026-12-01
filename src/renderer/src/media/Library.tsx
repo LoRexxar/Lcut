@@ -1,12 +1,14 @@
 import { LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
-import { ReplicaPanel } from './Nas'
-import type { NasDir, SyncStatus } from '../../../shared/ipc/nas'
+import { NasDirectories, ReplicaPanel } from './Nas'
+import type { Connection, NasDir, SyncStatus } from '../../../shared/ipc/nas'
 import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
+import { asrEngine, type AsrEngine } from '../../../shared/ipc/agent'
 import type { Job } from '../../../shared/ipc'
 import { media, time, statusName, useActions, changedJobs } from './common'
 
+const engineLabel = { offline: '内置离线模型', audio: '大模型语音识别', cloud: '专用云端语音' }
 const blank: Params<'saveDirectory'> = {
   path: '',
   name: '',
@@ -177,6 +179,19 @@ function Detail({
   refresh: () => void
   revision: string
 }) {
+  const [engine, setEngine] = useState<AsrEngine>()
+  useEffect(() => {
+    let live = true
+    void media('aiSettings', undefined).then(
+      (x) => {
+        if (live) setEngine(x.defaultAsr)
+      },
+      (e) => notify(String(e), 'bad'),
+    )
+    return () => {
+      live = false
+    }
+  }, [])
   const insights = useInsights(record.id, revision)
   const [draft, set] = useState({ ...record, tags: record.tags.join('，') }),
     [cues, show] = useState<Cue[]>([]),
@@ -262,20 +277,31 @@ function Detail({
         <>
           <h3>字幕（{cues.length} 句）</h3>
           <div className="buttons">
-            {(['offline', 'audio', 'cloud'] as const).map((engine) => (
-              <button
-                disabled={busy}
-                key={engine}
-                onClick={() =>
-                  void act(async () => {
-                    const id = await media('asr', { id: record.id, engine })
-                    setNotice('转写任务 #' + id + ' 已加入队列')
-                  })
-                }
-              >
-                {engine === 'offline' ? '离线转字幕' : engine === 'audio' ? '大模型转字幕' : '云端转字幕'}
-              </button>
-            ))}
+            <select
+              value={engine ?? ''}
+              aria-label="转写引擎"
+              onChange={(e) => setEngine(e.target.value as AsrEngine)}
+            >
+              <option value="" disabled>
+                正在读取默认引擎…
+              </option>
+              {asrEngine.options.map((value) => (
+                <option key={value} value={value}>
+                  {engineLabel[value]}
+                </option>
+              ))}
+            </select>
+            <button
+              disabled={busy || !engine}
+              onClick={() =>
+                void act(async () => {
+                  const id = await media('asr', { id: record.id, engine: engine! })
+                  setNotice('转写任务 #' + id + ' 已加入队列')
+                })
+              }
+            >
+              开始转写
+            </button>
             <button
               disabled={busy}
               onClick={() =>
@@ -355,8 +381,17 @@ function Detail({
     </Drawer>
   )
 }
-export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
+export function LibraryPage({
+  jobs,
+  viewClip,
+  openNas,
+}: {
+  jobs: Job[]
+  viewClip: (id: number) => void
+  openNas: () => void
+}) {
   const [dirs, setDirs] = useState<Directory[]>([]),
+    [connections, setConnections] = useState<Connection[]>([]),
     [remote, setRemote] = useState<NasDir[]>([]),
     [rows, setRows] = useState<Recording[]>([]),
     [selected, select] = useState<Recording>(),
@@ -365,6 +400,7 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     localStorage.getItem('lcut.libraryView') === 'list' ? 'list' : 'grid',
   )
   const [manage, setManage] = useState(false)
+  const [directoryTab, setDirectoryTab] = useState<'local' | 'remote'>('local')
   const { act, busy } = useActions()
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
@@ -375,11 +411,13 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
       media('directories', undefined),
       media('recordings', query),
       media('nasDirs', undefined),
+      media('nasConnections', undefined),
     ]).then(
-      ([d, r, n]) => {
+      ([d, r, n, servers]) => {
         if (live) {
           setDirs(d)
           setRemote(n)
+          setConnections(servers)
           setRows(r)
           fail('')
         }
@@ -392,6 +430,11 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
       live = false
     }
   }, [query, rev, revision])
+  const enabled = [...dirs, ...remote].some(
+    (d) => d.enabled && (!query.directoryId || d.id === query.directoryId),
+  )
+  const refreshDirs = () => bump((n) => n + 1)
+  useEffect(() => window.lcut.onRecordings(() => bump((n) => n + 1)), [])
   const update = (v: Partial<typeof query>) => set({ ...query, offset: 0, ...v })
   return (
     <div className="media-stack">
@@ -407,22 +450,15 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
         <div className="buttons">
           <button onClick={() => setManage(true)}>
             <FolderOpen />
-            本地目录管理
+            录像目录管理
           </button>
           <button
             className="primary"
-            disabled={busy || !dirs.some((d) => d.enabled)}
+            disabled={busy || !enabled}
             onClick={() =>
               void act(async () => {
-                const enabled = dirs.filter(
-                  (d) => d.enabled && (!query.directoryId || query.directoryId === d.id),
-                )
-                if (!enabled.length) {
-                  setManage(true)
-                  return
-                }
-                for (const d of enabled) await media('scan', d.id)
-                notify('扫描任务已加入队列', 'good')
+                const tasks = await media('scanLibrary', query.directoryId)
+                notify('已加入 ' + tasks.length + ' 个目录扫描任务', 'good')
               })
             }
           >
@@ -432,8 +468,30 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
         </div>
       </div>
       {manage && (
-        <Drawer title="本地目录管理" close={() => setManage(false)}>
-          <Directories rows={dirs} refresh={() => bump((n) => n + 1)} />
+        <Drawer title="录像目录管理" close={() => setManage(false)}>
+          <Segments
+            choices={[
+              ['local', '本地目录'],
+              ['remote', '极空间目录'],
+            ]}
+            value={directoryTab}
+            change={setDirectoryTab}
+            label="录像目录类型"
+          />
+          {directoryTab === 'local' ? (
+            <Directories rows={dirs} refresh={refreshDirs} />
+          ) : (
+            <NasDirectories
+              inline
+              connections={connections}
+              directories={remote}
+              refresh={refreshDirs}
+              openSettings={() => {
+                setManage(false)
+                openNas()
+              }}
+            />
+          )}
         </Drawer>
       )}
       <div className="media-filters">
@@ -526,12 +584,14 @@ export function LibraryPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
             <button className="frame" aria-label={'打开录像 ' + r.title} onClick={() => viewClip(r.id)}>
               <Cover r={r} />
               <span className="format">{r.format.toUpperCase()}</span>
-              <time>{time(r.durationMs)}</time>
+              <time>{r.durationMs === null ? '时长待识别' : time(r.durationMs)}</time>
             </button>
             <div className="record-body">
               <h3 title={r.title}>{r.title}</h3>
               <small>
                 {r.streamerName || '未指定主播'} · {new Date(r.recordedAt).toLocaleDateString('zh-CN')}
+                {r.size !== null &&
+                  ' · ' + (r.size / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' MB'}
               </small>
               <div className="tags">
                 <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>

@@ -3,24 +3,29 @@ const id = z.number().int().positive(),
   str = z.string().trim().max(2048),
   name = str.min(1).max(160)
 const strategy = z.enum(['smb_first', 'webdav_only', 'smb_only'])
+const connectionDraft = z.object({
+  id: id.optional(),
+  name,
+  smbHost: str,
+  smbShare: str,
+  webdavUrl: z.union([
+    z.literal(''),
+    z.url({ protocol: /^https?$/ }).refine((s) => {
+      const u = new URL(s)
+      return !u.username && !u.password && !u.search && !u.hash
+    }, '地址不能含凭据或查询参数'),
+  ]),
+  preferProtocol: strategy,
+  credentials: z.object({ user: str, password: z.string().max(4096).optional() }).optional(),
+  clearPassword: z.boolean().optional(),
+})
 export const nasInputs = {
   nasOverview: z.undefined(),
   nasDirs: z.undefined(),
-  nasSave: z.object({
-    id: id.optional(),
-    name,
-    smbHost: str,
-    smbShare: str,
-    webdavUrl: z.union([
-      z.literal(''),
-      z.url({ protocol: /^https?$/ }).refine((s) => {
-        const u = new URL(s)
-        return !u.username && !u.password && !u.search && !u.hash
-      }, '地址不能含凭据或查询参数'),
-    ]),
-    preferProtocol: strategy,
-    credentials: z.object({ user: str, password: z.string().max(4096) }).optional(),
-  }),
+  nasConnections: z.undefined(),
+  nasSave: connectionDraft,
+  nasTestDraft: connectionDraft.extend({ name: str }),
+  nasBrowse: z.object({ connectionId: id, path: str }),
   nasDelete: id,
   nasTest: id,
   nasDirSave: z.object({
@@ -56,7 +61,12 @@ export const nasInputs = {
   cacheClean: z.undefined(),
 }
 export type NasInput<K extends keyof typeof nasInputs> = z.infer<(typeof nasInputs)[K]>
-export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials'>> & { hasCredentials: boolean }
+export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials' | 'clearPassword'>> & {
+  username: string
+  hasCredentials: boolean
+}
+export type NasDiagnostic = { protocol: 'SMB' | 'WebDAV'; ok: boolean; message: string }
+export type NasFolder = { name: string; path: string }
 export type NasDir = Required<NasInput<'nasDirSave'>>
 export type Rule = Required<NasInput<'ruleSave'>>
 export type Location = {
@@ -83,6 +93,9 @@ export interface NasResults {
   nasSave: number
   nasDelete: void
   nasTest: string
+  nasTestDraft: NasDiagnostic[]
+  nasBrowse: NasFolder[]
+  nasConnections: Connection[]
   nasDirSave: void
   nasDirDelete: void
   nasScan: number

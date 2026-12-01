@@ -4,10 +4,13 @@ const { writeFileSync } = require('node:fs')
 const { createServer } = require('node:http')
 const { join } = require('node:path')
 const { setTimeout: wait } = require('node:timers/promises')
-const { app } = require('electron')
+const { app, session } = require('electron')
 const { NsisUpdater } = require('electron-updater')
 require('tsx/cjs')
 const { Updates } = require('../../src/main/services/updates')
+const { SettingsStore } = require('../../src/main/services/settings')
+const { applyProxy } = require('../../src/main/services/network')
+const { proxySchema } = require('../../src/shared/ipc')
 
 const installer = randomBytes(2 * 1024 * 1024)
 const hash = createHash('sha512').update(installer).digest('base64')
@@ -15,11 +18,14 @@ const manifest = JSON.stringify({
   version: '99.0.0',
   files: [{ url: 'fixture.exe', sha512: hash, size: installer.length }],
 })
+let proxyRequests = 0
 let checks = 0
 let downloads = 0
 let mode = 'ok'
 const server = createServer(async (req, res) => {
-  const pathname = new URL(req.url, 'http://localhost').pathname
+  const target = new URL(req.url, 'http://localhost')
+  if (target.hostname === 'lcut-update.test') proxyRequests++
+  const pathname = target.pathname
   if (pathname === '/latest.yml') {
     checks++
     const status = mode
@@ -40,7 +46,24 @@ const server = createServer(async (req, res) => {
 async function verify() {
   await app.whenReady()
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const url = 'http://127.0.0.1:' + server.address().port + '/'
+  const url = 'http://lcut-update.test/'
+  const store = new SettingsStore(app.getPath('userData'))
+  assert.equal(store.read().proxyMode, 'system')
+  const proxyUrl = 'http://127.0.0.1:' + server.address().port
+  assert.ok(proxySchema.safeParse({ proxyMode: 'custom', proxyUrl: 'socks5://127.0.0.1:10808' }).success)
+  for (const proxyUrl of [
+    'http://127.0.0.1:0',
+    'http://x:65536',
+    'http://user@host:80',
+    'http://host:7897/path',
+  ])
+    assert.equal(proxySchema.safeParse({ proxyMode: 'custom', proxyUrl }).success, false)
+  await applyProxy(store.save({ proxyMode: 'custom', proxyUrl }))
+  assert.equal(new SettingsStore(app.getPath('userData')).read().proxyUrl, proxyUrl)
+  assert.match(await session.defaultSession.resolveProxy(url), /PROXY 127\.0\.0\.1:/)
+  assert.equal(await session.defaultSession.resolveProxy('http://127.0.0.1:9000'), 'DIRECT')
+  assert.equal(await session.defaultSession.resolveProxy('http://localhost:9000'), 'DIRECT')
+
   const cache = 'lcut-updater-test-' + randomUUID()
   const config = join(app.getPath('userData'), 'fixture.yml')
   writeFileSync(config, 'provider: generic\nurl: ' + url + '\nupdaterCacheDirName: ' + cache + '\n')
@@ -92,6 +115,7 @@ async function verify() {
   for (let i = 0; i < 120 && updates.read().status === 'downloading'; i++) await wait(25)
   assert.equal(updates.read().status, 'downloaded', JSON.stringify(updates.read()))
   assert.equal(downloads, 1)
+  assert.ok(proxyRequests >= checks + downloads)
   assert.ok(
     states.some(
       (s) =>

@@ -491,7 +491,16 @@ function App() {
               cancel={(id) => void action(() => api.media('cancel', id))}
             />
           )}
-          {page === '录像库' && <LibraryPage jobs={jobs} viewClip={viewClip} />}
+          {page === '录像库' && (
+            <LibraryPage
+              jobs={jobs}
+              viewClip={viewClip}
+              openNas={() => {
+                setCategory('极空间与同步')
+                setPage('设置')
+              }}
+            />
+          )}
           {page === '字幕搜索' && (
             <SearchPage
               viewClip={viewClip}
@@ -601,7 +610,9 @@ function App() {
                   </section>
                 )}
                 {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} />}
-                {category === '常规与存储' && <UpdatePanel api={api} state={update} />}
+                {category === '常规与存储' && (
+                  <UpdatePanel api={api} state={update} settings={settings} onSave={setSettings} />
+                )}
                 {category === '常规与存储' && <ClipPreferences />}
                 {category === 'AI 与自动化' && <AgentPreferences />}
                 {category === '极空间与同步' && <NasSettings jobs={jobs} />}

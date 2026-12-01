@@ -20,6 +20,8 @@ extraResources:
   - from: resources/migrations
     to: migrations
     filter: ["*.sql", "meta/_journal.json"]
+  - from: tests/fixtures/sensevoice-zh.wav
+    to: samples/asr-test-zh.wav
   - from: resources/icon.png
     to: icon.png
 win:
