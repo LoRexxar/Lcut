@@ -289,10 +289,12 @@ export function Clips({
                 <Highlights
                   id={recordingId}
                   state={insights}
+                  active={active}
                   jump={jump}
-                  add={(h) =>
+                  add={(h) => {
                     setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
-                  }
+                    setBottom('区间')
+                  }}
                 />
               )}
             </div>

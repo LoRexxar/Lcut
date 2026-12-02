@@ -11,6 +11,8 @@ import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles } from '../src/main/services/asr/subtitles'
 import { modelEndpoint } from './agent-provider'
 import { readyModels } from '../src/renderer/src/media/modelChoices'
+import { HighlightSkills } from '../src/main/services/agent/skills'
+import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 
 test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
   const models = [
@@ -25,6 +27,59 @@ test('模型选择仅列出适合当前用途的已授权模型，授权状态�
   assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gemini-pro', 'gpt-audio'])
   models[0].ready = models[1].ready = false
   assert.deepEqual(readyModels(models, 'audio'), [])
+})
+
+test('原生 Skill 发现按自定义、pi、内置取舍并持久化默认策略', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-skills-'))
+  const { sqlite } = openDatabase(':memory:', resolve('resources/migrations'))
+  const data = join(root, '数据'), pi = join(root, 'pi'), name = 'livestream-highlights'
+  const previous = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = pi
+  try {
+    const skills = new HighlightSkills(sqlite, data, resolve('resources/skills'))
+    const catalog = await skills.catalog()
+    assert.equal(catalog.selected, name)
+    assert.equal(catalog.skills.length, 4)
+    assert.ok(catalog.skills.every((s) => s.source === 'builtin' && s.path.endsWith('SKILL.md')))
+    for (const [home, label, source] of [[pi, '本机高光', 'pi'], [data, '自定义高光', 'custom']] as const) {
+      const path = join(home, 'skills', name)
+      await mkdir(path, { recursive: true })
+      await writeFile(join(path, 'SKILL.md'), `---\nname: ${name}\ndescription: 测试高光策略\n---\n# ${label}\n保留因果完整的片段。\n`)
+      const found = await skills.read(name)
+      assert.equal(found.source, source)
+      assert.equal(found.label, label)
+      assert.match(found.content, /保留因果/)
+    }
+    await skills.select('semantic-chapter-clipper')
+    assert.equal((await new HighlightSkills(sqlite, data, resolve('resources/skills')).read()).name, 'semantic-chapter-clipper')
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = previous
+    sqlite.close()
+  }
+})
+
+test('高光窗口交叠、能量尖峰合并、句边界留白和高分去重', () => {
+  const line = (startMs: number, endMs: number) => ({ startMs, endMs, text: '赛事反转' })
+  const lines = [line(0, 1000), ...Array.from({ length: 30 }, (_, i) => line(1_700_000 + i * 1000, 1_700_800 + i * 1000)), line(1_805_000, 1_815_000)]
+  const windows = analysisWindows(lines)
+  assert.equal(windows.length, 2)
+  assert.equal(windows[1].length, 26)
+  assert.deepEqual(windows[1].slice(0, -1), windows[0].slice(-25))
+
+  const rms = Array(60).fill(-65) as number[]
+  rms[6] = -23
+  rms[9] = -28
+  rms[45] = -17
+  const peaks = energyPeaks({ durationMs: 60_000, rms, peak: rms.map((db) => db + 5) })
+  assert.deepEqual(peaks.map((p) => [p.startMs, p.endMs, p.peakDb, p.rmsDb]), [[6000, 10000, -18, -23], [45000, 46000, -12, -17]])
+
+  const cues = [line(100, 3800), line(4200, 6800), line(8200, 9000)]
+  assert.deepEqual(snapHighlight({ startMs: 500, endMs: 6100 }, cues, 6900), { startMs: 0, endMs: 6900 })
+  assert.equal(snapHighlight({ startMs: 8100, endMs: 8800 }, cues, 30_000), null)
+  const draft = { title: '反转', startMs: 500, endMs: 6150, score: 71, tags: [], reason: '赛点前后反差' }
+  const ranked = refineHighlights([draft, { ...draft, startMs: 1200, score: 94 }], cues, 30_000)
+  assert.deepEqual(ranked.map((p) => [p.startMs, p.endMs, p.score]), [[0, 7150, 94]])
 })
 
 test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台归并', { timeout: 100000 }, async () => {
@@ -155,6 +210,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await m.scan(local)
     await wait(() => queue.list().some((j) => j.type === 'ai_summary' && j.status === 'succeeded'))
     assert.equal((await m.insights(1)).summary, '全场逆转摘要')
+    assert.equal(http.summaries[0].strategy, 'livestream-highlights')
     await wait(() =>
       queue
         .list()
@@ -183,7 +239,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await m.aiDecide({ session: s.id, card: highlightCard.id, confirm: true })
     assert.ok((await m.insights(1)).highlights.some((h) => h.source === 'pi_agent'))
     assert.equal(queue.list().filter((j) => j.type === 'extract').length, 0)
-    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 17)
+    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 19)
     const restored = services(),
       other = restored.methods
     const card = (await other.aiLoad(s.id)).items.at(-2)!.card!
@@ -238,7 +294,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const advertised = http.calls.find((c) => c.model === 'chat')!.tools
     assert.deepEqual(
       [...new Set(http.calls.filter((c) => c.step.startsWith('lcut_')).map((c) => c.step))].sort(),
-      [...advertised].filter((name) => !['scan_library','run_asr','extract_clips','manage_favorites','manage_files','create_publish_draft'].some((tool) => name === 'lcut_' + tool)).sort(),
+      [...advertised].filter((name) => !['scan_library','run_asr','extract_clips','manage_favorites','manage_files','create_publish_draft','read_skill','get_audio_peaks'].some((tool) => name === 'lcut_' + tool)).sort(),
     )
     assert.equal(db.prepare('SELECT count(*) FROM publish_tasks').pluck().get(), 0)
     await m.aiSend({ id: s.id, text: '确认模式验收' })
@@ -274,16 +330,25 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await paused
     assert.ok((await m.aiLoad(s.id)).items.some((i) => i.text === '已停止生成'))
     const id = Number(
-      db.prepare("INSERT INTO recordings(title,duration_ms) VALUES('一小时赛事',3602000)").run()
+      db.prepare("INSERT INTO recordings(title,duration_ms) VALUES('一小时赛事',3610000)").run()
         .lastInsertRowid,
     )
     new Subtitles(db, () => {}).save(
       id,
       'imported',
-      [0, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + 900, text: '逆转' })),
+      [0, 1790000, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + 6900, text: t === 1790000 ? '跨窗逆转' : '逆转' })),
     )
+    const rms = Array(1200).fill(-64)
+    const durationMs = 3610000
+    rms[Math.floor(1792000 * rms.length / durationMs)] = -12
+    await mkdir(join(root, 'waveforms'), { recursive: true })
+    const revision = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
+    await writeFile(join(root, 'waveforms', id + '.json'), JSON.stringify({
+      revision: JSON.stringify(revision), waveform: { durationMs, rms, peak: rms.map((n) => n + 4) },
+    }))
     const before = http.calls.length,
-      job = await m.aiSummary(id)
+      traceStart = http.summaries.length,
+      job = await m.aiSummary({ id, skill: 'semantic-chapter-clipper' })
     await wait(() => queue.list().some((j) => j.id === job && j.status === 'succeeded'))
     assert.deepEqual(
       http.calls.slice(before).map((c) => [c.model, c.step]),
@@ -294,7 +359,19 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
         ['cheap', 'reduce'],
       ],
     )
-    assert.equal((await m.insights(id)).highlights[0].source, 'ai_auto')
+    const traces = http.summaries.slice(traceStart)
+    assert.ok(traces.every((r) => r.strategy === 'semantic-chapter-clipper' &&
+      /叙事完整度/.test(r.instruction) && /停在下一独立主题之前/.test(r.instruction)))
+    assert.equal(traces.filter((r) => r.cueStarts.includes(1790100) && r.peakStarts.length).length, 2)
+    const findings = (await m.insights(id)).highlights
+    assert.deepEqual(findings.filter((h) => h.startMs < 1790100 && h.endMs > 1796900).map((h) => [h.score, h.source]), [[97, 'ai_auto']])
+    await m.aiSend({ id: s.id, text: '高光工具验收 录像' + id })
+    const readOnly = (await m.aiLoad(s.id)).items.filter((i) => i.kind === 'tool').slice(-3)
+    assert.deepEqual(readOnly.map((i) => i.name), ['lcut_read_skill', 'lcut_get_audio_peaks', 'lcut_read_transcript_window'])
+    assert.match(readOnly[0].result!, /语义章节与完整观点切片/)
+    assert.match(readOnly[1].result!, /"peakDb":-8/)
+    assert.match(readOnly[2].result!, /跨窗逆转/)
+    assert.deepEqual((await m.insights(id)).highlights, findings)
     await other.aiDelete(s.id)
     assert.equal((await m.aiList(undefined)).length, 0)
     assert.equal((await m.aiDrafts(undefined)).length, 1)

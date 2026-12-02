@@ -135,6 +135,15 @@ export type ProviderLogin = {
   link: boolean
   prompt?: { label: string; secret: boolean; options?: { id: string; label: string }[] }
 }
+export const skillName = z.string().trim().min(1).max(128)
+export type SkillInfo = {
+  name: string
+  label: string
+  description: string
+  source: 'builtin' | 'custom' | 'pi'
+  path: string
+}
+export type SkillCatalog = { selected: string; skills: SkillInfo[] }
 export const agentInputs = {
   aiCatalog: z.undefined(),
   aiLogin: z.string().min(1).max(160),
@@ -176,7 +185,10 @@ export const agentInputs = {
   aiAbort: session,
   aiDecide: z.object({ session, card: z.uuid(), confirm: z.boolean() }),
   insights: id,
-  aiSummary: id,
+  aiSummary: z.union([id, z.object({ id, skill: skillName.optional() })]),
+  highlightSkills: z.undefined(),
+  setHighlightSkill: skillName,
+  openHighlightSkills: z.undefined(),
   markHighlight: z.object({ id, status: z.enum(['accepted', 'dismissed']) }),
 }
 export type AiSettings = {
@@ -212,5 +224,8 @@ export interface AgentResults {
   aiDecide: Card
   insights: Insights
   aiSummary: number
+  highlightSkills: SkillCatalog
+  setHighlightSkill: SkillCatalog
+  openHighlightSkills: void
   markHighlight: void
 }

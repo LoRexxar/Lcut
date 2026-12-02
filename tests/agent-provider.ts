@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net'
 
 export async function modelEndpoint() {
   const calls: { model: string; tools: string[]; step: string }[] = []
+  const summaries: { strategy: string; cueStarts: number[]; peakStarts: number[]; instruction: string }[] = []
   const server = createServer(async (req, res) => {
     const body: Buffer[] = []
     for await (const part of req) body.push(part)
@@ -57,10 +58,18 @@ export async function modelEndpoint() {
     } else if (!names.length) {
       const data = JSON.parse(prompt)
       step = data.cues ? 'map' : 'reduce'
-      const h = data.cues
-        ? { ...highlight, startMs: data.cues[0].startMs, endMs: data.cues[0].endMs }
-        : data.parts[0].highlights[0]
-      answer = JSON.stringify({ summary: step === 'map' ? '分段关键事件' : '全场逆转摘要', highlights: [h] })
+      summaries.push({
+        strategy: data.strategy,
+        cueStarts: (data.cues ?? []).map((c: { startMs: number }) => c.startMs),
+        peakStarts: (data.audioPeaks ?? []).map((p: { startMs: number }) => p.startMs),
+        instruction: messages[0].content,
+      })
+      const cue = data.cues?.find((c: { text: string }) => c.text === '跨窗逆转') ?? data.cues?.[0]
+      const h = cue
+        ? { ...highlight, startMs: cue.startMs, endMs: cue.endMs }
+        : data.parts.flatMap((p: { highlights: unknown[] }) => p.highlights).find(Boolean)
+      const adjusted = step === 'reduce' && h ? { ...h, startMs: h.startMs + 100, endMs: h.endMs - 100, score: 97 } : h
+      answer = JSON.stringify({ summary: step === 'map' ? '分段关键事件' : '全场逆转摘要', highlights: adjusted ? [adjusted] : [] })
     } else if (prompt === '停止测试') {
       step = 'abort'
     } else {
@@ -69,7 +78,15 @@ export async function modelEndpoint() {
         typeof m.content === 'string'
           ? m.content
           : (m.content as { text: string }[]).map((c) => c.text).join('')
-      const turns: [string, unknown][] = prompt.includes('直控验收成片')
+      const usingSkills = prompt.includes('高光工具验收')
+      const verificationId = Number(/录像(\d+)/.exec(prompt)?.[1])
+      const turns: [string, unknown][] = usingSkills
+        ? [
+            ['read_skill', { name: 'semantic-chapter-clipper' }],
+            ['get_audio_peaks', { recordingId: verificationId }],
+            ['read_transcript_window', { recordingId: verificationId, startMs: 1789000, endMs: 1798000 }],
+          ]
+        : prompt.includes('直控验收成片')
         ? [
             ['manage_files', { op: 'rename', recordingId: 1, title: 'AI 直控改名' }],
             ['extract_clips', { recordingId: 1, ranges: [{ title: 'AI 直控片段', startMs: 100, endMs: 950 }] }],
@@ -155,7 +172,7 @@ export async function modelEndpoint() {
         name = 'lcut_' + name
         step = name
       } else {
-        answer = '已整理草案，请确认。'
+        answer = usingSkills ? '根据编导策略、音频与字幕，跨窗逆转位于 00:29:50。' : '已整理草案，请确认。'
         step = 'done'
       }
     }
@@ -201,6 +218,7 @@ export async function modelEndpoint() {
   return {
     url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1',
     calls,
+    summaries,
     close() {
       server.closeAllConnections()
       server.close()

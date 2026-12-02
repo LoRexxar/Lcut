@@ -22,6 +22,7 @@ import { preciseTime } from './ClipPlayer'
 import './agent.css'
 import { ModelPicker, useModelCatalog } from './ModelPicker'
 import { ProviderAccess } from './ProviderAccess'
+import { HighlightSkillPreferences } from './HighlightSkills'
 
 export function AgentPreferences() {
   const [cfg, set] = useState<AiSettings>()
@@ -44,6 +45,7 @@ export function AgentPreferences() {
         </div>
       </section>
       <ProviderAccess {...modelCatalog} />
+      <HighlightSkillPreferences />
       {cfg && (
         <section className="panel media-box media-stack">
           <h2>自动化</h2>

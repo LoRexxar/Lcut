@@ -11,6 +11,9 @@ asarUnpack:
   - "**/node-pty/**/*"
   - "**/sqlite-vec-windows-x64/**"
 extraResources:
+  - from: resources/skills
+    to: skills
+    filter: ["**/SKILL.md"]
   - from: resources/bin
     to: bin
     filter: ["**/*", "!.gitkeep"]

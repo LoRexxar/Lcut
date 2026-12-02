@@ -18,6 +18,7 @@ import { Vault } from './vault'
 import { AgentSettings } from './agent/runtime'
 import { AgentTools } from './agent/tools'
 import { RecordingInsights } from './agent/insights'
+import { HighlightSkills } from './agent/skills'
 import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
 import { Storage } from './sync/storage'
@@ -70,8 +71,8 @@ export function createMedia(
     return existing ? Number(existing) : queue().enqueue(type, payload, type === 'asr' ? 1 : 2)
   }
   const aiSettings = new AgentSettings(db, new Vault(store.orm))
-  const insights = new RecordingInsights(db)
   const waveforms = new Waveforms(dataDir, tools)
+  const skills = new HighlightSkills(db, dataDir, join(tools.directory, '..', 'skills'))
   const zspaceSubtitles = new ZspaceSubtitles(db)
   function queueAsr(input: Params<'asr'>, automatic = false, priority = 0, zspaceInit?: number) {
     const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
@@ -101,13 +102,13 @@ export function createMedia(
     db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
     return queue().enqueue('asr', payload, 1, priority)
   }
-  function queueSummary(id: number) {
+  function queueSummary(id: number, skill?: string) {
     const transcript = db
       .prepare('SELECT id FROM transcripts WHERE recording_id=? AND is_active=1')
       .pluck()
       .get(id)
     if (!transcript) throw new Error('请先生成或导入字幕')
-    return enqueue('ai_summary', { id, transcript }, true)
+    return enqueue('ai_summary', { id, transcript, skill }, true)
   }
   const rc = new Rclone(tools.directory),
     storage = new Storage(db, new Vault(store.orm), rc)
@@ -174,6 +175,16 @@ export function createMedia(
   }
   const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source)
+  const readWaveform = (id: number, signal?: AbortSignal) => {
+    const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
+    if (!row) throw new Error('录像不存在')
+    return waveforms.get(id, JSON.stringify(row), async () => {
+      const path = await source(id)
+      if (!path) throw new Error('原片离线，请先拉取或检查目录连接')
+      return { path, durationMs: extractor.recording(id).durationMs }
+    }, signal)
+  }
+  const insights = new RecordingInsights(db, skills, readWaveform)
   const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
   const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
   const vault = new Vault(store.orm)
@@ -277,13 +288,13 @@ export function createMedia(
     ai_summary: {
       concurrency: 1,
       async run(job, progress, signal) {
-        const { id, transcript } = JSON.parse(job.payloadJson)
+        const { id, transcript, skill } = JSON.parse(job.payloadJson)
         if (
           db
             .prepare('SELECT 1 FROM transcripts WHERE id=? AND recording_id=? AND is_active=1')
             .get(transcript, id)
         )
-          await insights.summarize(id, aiSettings, progress, signal)
+          await insights.summarize(id, aiSettings, progress, signal, skill)
       },
     },
     sync: {
@@ -492,7 +503,18 @@ export function createMedia(
       shell.showItemInFolder(path)
     },
     aiSaveSettings: (input) => aiSettings.save(input),
-    aiSummary: queueSummary,
+    async aiSummary(input) {
+      if (typeof input === 'number') return queueSummary(input)
+      if (input.skill) await skills.read(input.skill)
+      return queueSummary(input.id, input.skill)
+    },
+    highlightSkills: () => skills.catalog(),
+    setHighlightSkill: (name) => skills.select(name),
+    async openHighlightSkills() {
+      await skills.prepare()
+      const reason = await shell.openPath(skills.directory)
+      if (reason) throw new Error(reason)
+    },
     insights: (id) => insights.get(id),
     markHighlight: (x) => insights.mark(x.id, x.status),
     aiCreate: () => sessions.create(),
@@ -538,15 +560,7 @@ export function createMedia(
     pull: (id) => schedule('pull', { action: 'pull', id }),
     evict: (id) => schedule('sync', { action: 'evict', id }),
     cacheClean: () => schedule('sync', { action: 'clean' }),
-    waveform(id) {
-      const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
-      if (!row) throw new Error('录像不存在')
-      return waveforms.get(id, JSON.stringify(row), async () => {
-        const path = await source(id)
-        if (!path) throw new Error('原片离线，请先拉取或检查目录连接')
-        return { path, durationMs: extractor.recording(id).durationMs }
-      })
-    },
+    waveform: readWaveform,
     async playback(id) {
       const path = await source(id)
       const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
@@ -792,6 +806,7 @@ export function createMedia(
       for (const d of storage.dirs().filter((d) => d.enabled)) schedule('sync', { action: 'scan', id: d.id })
 
       await Promise.all([
+        skills.prepare(),
         server.start(),
         ...library
           .directories()

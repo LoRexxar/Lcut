@@ -125,7 +125,7 @@ export class PiSessions {
     const mode = this.settings.executionMode()
     const a = await this.settings.agent(
       'chat',
-      prompt + (mode === 'direct'
+      prompt + '\n' + await this.tools.insights.skills.promptIndex() + '\n' + (mode === 'direct'
         ? ' 当前为直接执行模式：用工具执行目录扫描、转写、提取、收藏和整理，使用返回的任务号和输出路径汇报。'
         : ' 当前为确认后执行模式：通过工具生成草案，简洁说明草案内容。'),
       this.tools.definitions(text, id, mode),

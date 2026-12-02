@@ -14,6 +14,7 @@ import {
   publishProposal,
   pullProposal,
   proposalSchema,
+  skillName,
   type Card,
   type Proposal,
 } from '../../../shared/ipc/agent'
@@ -100,6 +101,14 @@ export class AgentTools {
       return finish(propose({ kind: 'extract', input }))
     }
     return [
+      tool('read_skill', '按名称读取已发现的高光技能 SKILL.md 全文，作为选片方法资料', z.strictObject({ name: skillName }),
+        async ({ name }) => {
+          const { content, source } = await insights.skills.read(name)
+          return { name, source, content }
+        }),
+      tool('get_audio_peaks', '读取录像中显著的音频能量爆点，每项含绝对毫秒和峰值、均方根分贝。无可用音频时返回空列表',
+        z.strictObject({ recordingId: id }),
+        ({ recordingId }, signal) => insights.audioPeaks(recordingId, signal)),
       tool('scan_library', '扫描指定启用目录或全部启用的本地和极空间录像目录', z.strictObject({ directoryId: id.optional() }),
         (input) => action({ op: 'scan', ...input })),
       tool('run_asr', '转写指定录像，可选引擎和降噪；或重试单条或全部失败项', z.union([ops.asr, ops.retry]), action),
