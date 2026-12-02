@@ -1,10 +1,11 @@
 import { useEffect, useEffectEvent, useMemo, useState } from 'react'
-import { AudioLines, ChevronDown, ChevronUp } from 'lucide-react'
+import { AudioLines, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { Segments } from '../ui'
 import type { Playback } from '../../../shared/ipc/clips'
 import type { Waveform as Envelope } from '../../../shared/ipc/media'
 import { Waveform, waveformRegions, type WaveMark, type WaveMode } from './Waveform'
 import { media, useActions } from './common'
+import type { WaveRange } from './waveRange'
 
 export function useAudioPreview(info: Playback | undefined, resumeAtCurrent: () => void) {
   const [threshold, setThreshold] = useState(-35)
@@ -35,12 +36,14 @@ export function useAudioPreview(info: Playback | undefined, resumeAtCurrent: () 
   }
 }
 
-export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, compact = false, onSelectVoice }: {
+export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range, onRangeChange, compact = false, onSelectVoice }: {
   recordingId: number
   now: number
   marks: WaveMark[]
   seek: (ms: number) => void
   audio: ReturnType<typeof useAudioPreview>
+  range: WaveRange | null
+  onRangeChange: (range: WaveRange | null) => void
   compact?: boolean
   onSelectVoice?: (startMs: number, endMs: number) => void
 }) {
@@ -53,6 +56,16 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, compa
   const url = audio.playback?.url
   // 降噪开关只更改试听流。分析与缓存始终来自原始音轨。
   const online = Boolean(url)
+  const clearRange = useEffectEvent(() => onRangeChange(null))
+  const hasRange = Boolean(range)
+  useEffect(() => {
+    if (!hasRange) return
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.activeElement?.closest('[role="menu"]')) clearRange()
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [hasRange])
   useEffect(() => {
     if (!online) return
     let live = true
@@ -103,6 +116,9 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, compa
           choices={[[ 'all', '全部波形' ], ['voice', '高亮说话区'], ['background', '筛选背景音区']]} />
       </div>}
       <div className="buttons">
+        {range && <button className="waveform-clear sm ghost" onClick={() => onRangeChange(null)}>
+          <X size={13} /> 清除框选
+        </button>}
         <label className="preview-noise">
           <input type="checkbox" role="switch" checked={audio.denoise} disabled={!online || !audio.playback?.audioCodec}
             onChange={(event) => audio.toggleDenoise(event.target.checked)} /> 智能去背景音
@@ -114,7 +130,7 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, compa
     {open && <>
       {data && online ? (
         <Waveform data={data} threshold={threshold} mode={mode} now={now} marks={marks} seek={seek}
-          realtime={!audio.playback?.remux} />
+          range={range} onRangeChange={onRangeChange} />
       ) : <p role={error ? 'alert' : 'status'} className="waveform-placeholder">
         {!online ? '连接原片后可查看音量波形' : error || '正在分析原始音轨，完成后会缓存波形'}
       </p>}

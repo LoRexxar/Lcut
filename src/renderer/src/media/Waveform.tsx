@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import type { Waveform as Envelope } from '../../../shared/ipc/media'
 import { time } from './common'
+import { isRangeDrag, waveformRange, type WaveRange } from './waveRange'
 import './waveform.css'
 
 export type WaveMode = 'all' | 'voice' | 'background'
@@ -8,6 +9,9 @@ export type WaveMark = { startMs: number; endMs: number; kind: 'selection' | 'qu
 const guides = [-20, -40, -60]
 const baselineY = 94
 const laneY = (db: number) => baselineY - (baselineY - 8) * Math.max(0, 1 + db / 70)
+
+export const waveTime = (ms: number) => time(ms).replace(/^00:/, '') + '.' + Math.floor(ms / 100) % 10
+export const waveRangeLabel = ({ startMs, endMs }: WaveRange) => waveTime(startMs) + ' — ' + waveTime(endMs)
 
 export function waveformRegions(rms: number[], threshold: number) {
   const regions: { from: number; until: number; voice: boolean }[] = []
@@ -20,21 +24,22 @@ export function waveformRegions(rms: number[], threshold: number) {
   return regions
 }
 
-export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: {
+export function Waveform({ data, threshold, mode, now, marks, seek, range, onRangeChange }: {
   data: Envelope
   threshold: number
   mode: WaveMode
   now: number
   marks: WaveMark[]
   seek: (ms: number) => void
-  realtime: boolean
+  range: WaveRange | null
+  onRangeChange: (range: WaveRange) => void
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [box, setBox] = useState({ width: 0, height: 0 })
   const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
   const [hover, setHover] = useState<number>()
-  const [drag, setDrag] = useState<number>()
-  const lastScrub = useRef(0)
+  const [preview, setPreview] = useState<WaveRange | null>(null)
+  const pointer = useRef<{ x: number; ms: number; dragging: boolean } | null>(null)
   useEffect(() => {
     const el = canvas.current!
     const size = new ResizeObserver(([entry]) => {
@@ -106,6 +111,11 @@ export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: 
     const rect = event.currentTarget.getBoundingClientRect()
     return Math.round(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * data.durationMs)
   }
+  const cancel = () => {
+    pointer.current = null
+    setPreview(null)
+  }
+  const selection = preview ?? range
   return <div className="waveform-view">
     <div className="waveform-scale" aria-hidden="true">
       {guides.map((db) => <small key={db} style={{ top: laneY(db) + '%' }}>{db}</small>)}
@@ -124,42 +134,62 @@ export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: 
       <canvas ref={canvas} tabIndex={0} role="slider" aria-label="音量波形播放位置"
         aria-valuemin={0} aria-valuemax={data.durationMs} aria-valuenow={Math.round(fraction(now) * data.durationMs)}
         aria-valuetext={time(now)}
+        aria-description="单击定位，拖动框选时间，Esc 清除框选"
+        className={preview ? 'is-selecting' : undefined}
         onKeyDown={(event) => {
+          if (event.key === 'Escape' && pointer.current) {
+            event.stopPropagation()
+            cancel()
+            return
+          }
           const next = { ArrowLeft: now - 1000, ArrowRight: now + 1000, Home: 0, End: data.durationMs }[event.key]
           if (next === undefined) return
           event.preventDefault()
           seek(Math.round(fraction(next) * data.durationMs))
         }}
         onPointerDown={(event) => {
-          if (event.button !== 0) return
+          if (!event.isPrimary || event.button !== 0) return
+          event.currentTarget.focus({ preventScroll: true })
           event.currentTarget.setPointerCapture(event.pointerId)
-          const ms = position(event)
-          setDrag(ms)
-          if (realtime) { seek(ms); lastScrub.current = performance.now() }
+          pointer.current = { x: event.clientX, ms: position(event), dragging: false }
         }}
         onPointerMove={(event) => {
           const ms = position(event)
           setHover(ms)
-          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-          setDrag(ms)
-          if (realtime && performance.now() - lastScrub.current > 55) {
-            seek(ms)
-            lastScrub.current = performance.now()
+          const origin = pointer.current
+          if (origin && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            origin.dragging ||= isRangeDrag(origin.x, event.clientX)
+            if (origin.dragging) setPreview(waveformRange(origin.ms, ms))
           }
         }}
         onPointerUp={(event) => {
-          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-          seek(position(event))
-          setDrag(undefined)
+          const origin = pointer.current
+          if (!origin || !event.currentTarget.hasPointerCapture(event.pointerId)) return
+          const ms = position(event)
+          cancel()
+          if (!origin.dragging && !isRangeDrag(origin.x, event.clientX)) {
+            seek(ms)
+            return
+          }
+          const next = waveformRange(origin.ms, ms)
+          if (next) {
+            onRangeChange(next)
+            seek(next.startMs)
+          }
         }}
-        onPointerCancel={() => setDrag(undefined)}
+        onLostPointerCapture={cancel}
         onPointerLeave={() => setHover(undefined)}
       />
+      {selection && <div className={'waveform-range' + (preview ? ' is-selecting' : '')} aria-hidden="true"
+        style={{ left: fraction(selection.startMs) * 100 + '%', width: (fraction(selection.endMs) - fraction(selection.startMs)) * 100 + '%' }} />}
       <div className="waveform-threshold" style={{ top: laneY(threshold) + '%' }} aria-hidden="true">
         <span>{threshold} dB</span>
       </div>
-      <i className="waveform-head" style={{ left: fraction(drag ?? now) * 100 + '%' }} aria-hidden="true" />
-      {hover !== undefined && (
+      <i className="waveform-head" style={{ left: fraction(now) * 100 + '%' }} aria-hidden="true" />
+      {preview ? <output className="waveform-tooltip waveform-range-tooltip"
+        style={{ left: 'clamp(7.5rem, ' + fraction((preview.startMs + preview.endMs) / 2) * 100 + '%, 100% - 7.5rem)' }}>
+        {waveRangeLabel(preview)} · {((preview.endMs - preview.startMs) / 1000).toFixed(1)} 秒
+      </output> : hover !== undefined && (
         <output className="waveform-tooltip" style={{ left: 12 + fraction(hover) * 76 + '%' }}>
           {time(hover)} · {data.rms[Math.min(data.rms.length - 1, Math.floor(fraction(hover) * data.rms.length))].toFixed(1)} dBFS
         </output>

@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Star } from 'lucide-react'
+import { ScanLine, Star } from 'lucide-react'
 import type { Cue } from '../../../shared/ipc/media'
 import type { Interval } from '../../../shared/ipc/clips'
 import { preciseTime } from './ClipPlayer'
+import { waveRangeLabel } from './Waveform'
+import type { WaveRange } from './waveRange'
 
 export function cueRange(cues: Cue[]): Interval {
   let startMs = Infinity, endMs = 0
@@ -16,6 +18,8 @@ export function cueRange(cues: Cue[]): Interval {
 
 export function Transcript({
   cues,
+  waveRange,
+  clearWaveRange,
   now,
   seek,
   select,
@@ -25,6 +29,8 @@ export function Transcript({
   busy,
 }: {
   cues: Cue[]
+  waveRange: WaveRange | null
+  clearWaveRange: () => void
   now: number
   seek: (ms: number) => void
   select: (c: Cue, edge: 'startMs' | 'endMs') => void
@@ -47,8 +53,12 @@ export function Transcript({
   const anchor = useRef<number>(null)
   const [menu, setMenu] = useState<{ x: number; y: number; range: Interval }>()
   const menuRef = useRef<HTMLDivElement>(null)
-  const picked = cues.filter((c) => selected.has(c.id))
-  const range = picked.length ? cueRange(picked) : null
+  const picked = useMemo(() => cues.filter((c) => selected.has(c.id)), [cues, selected])
+  const range = useMemo(() => picked.length ? cueRange(picked) : null, [picked])
+  const interval = useMemo(() => waveRange && {
+    ...waveRange,
+    title: cues.length ? cueRange(cues).title : '波形片段',
+  }, [cues, waveRange])
   const clear = () => {
     setSelected(new Set())
     anchor.current = null
@@ -77,21 +87,32 @@ export function Transcript({
     }
   }, [menu])
   useEffect(() => {
-    if (active >= 0 && !selected.size) setPage(Math.floor(active / 60))
-  }, [active])
+    if (!waveRange && active >= 0 && !selected.size) setPage(Math.floor(active / 60))
+  }, [active, waveRange])
   useEffect(() => {
     const box = list.current,
       row = box?.querySelector<HTMLElement>('[aria-current=true]')
-    if (box && row && !selected.size)
+    if (!waveRange && box && row && !selected.size)
       box.scrollTop +=
         row.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
-  }, [page, active])
+  }, [page, active, waveRange])
   return (
     <section className="panel clip-cues">
-      <header>
+      {interval ? <div className="cue-selection wave-cue-selection">
+        <div className="wave-cue-title" role="status">
+          <ScanLine size={14} aria-hidden="true" />
+          <b>波形框选</b><time>{waveRangeLabel(interval)}</time><small>共 {cues.length} 句</small>
+        </div>
+        <div className="buttons">
+          <button className="sm" onClick={() => apply(interval)}>设为剪辑区间</button>
+          <button className="sm" disabled={busy} onClick={() => favorite(interval)}>收藏此区间</button>
+          <button className="sm" disabled={busy} onClick={() => exportOne(interval)}>直接导出</button>
+          <button className="sm ghost" onClick={clearWaveRange}>显示全部字幕</button>
+        </div>
+      </div> : <header>
         <span>按时间排列</span>
         <small>{cues.length} 句</small>
-      </header>
+      </header>}
       {range && <div className="cue-selection">
         <small title={range.title}>已选 {picked.length} 句 · {preciseTime(range.startMs)} — {preciseTime(range.endMs)}（{((range.endMs - range.startMs) / 1000).toFixed(1)} 秒）</small>
         <div className="buttons">
@@ -131,7 +152,7 @@ export function Transcript({
             </div>
           </div>
         ))}
-        {!cues.length && <p>此录像暂无字幕，可在录像库导入或转写。</p>}
+        {!cues.length && <p>{waveRange ? '该框选区间内暂无字幕' : '此录像暂无字幕，可在录像库导入或转写。'}</p>}
       </div>
       {cues.length > 60 && (
         <div className="buttons">

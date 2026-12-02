@@ -309,9 +309,9 @@ function App() {
   useLayoutEffect(() => {
     content.current?.scrollTo(0, 0)
   }, [page])
-  const [clip, setClip] = useState<{ id: number; ms: number; visit: number }>()
-  function viewClip(id: number, ms = 0) {
-    setClip((previous) => ({ id, ms, visit: (previous?.visit ?? 0) + 1 }))
+  const [clip, setClip] = useState<{ id: number; ms: number; endMs?: number; visit: number }>()
+  function viewClip(id: number, ms = 0, endMs?: number) {
+    setClip((previous) => ({ id, ms, endMs, visit: (previous?.visit ?? 0) + 1 }))
     setPage('片段提取')
   }
   const [info, setInfo] = useState<Overview>()
@@ -525,6 +525,7 @@ function App() {
                 active={page === '片段提取'}
                 recordingId={clip.id}
                 startMs={clip.ms}
+                endMs={clip.endMs}
                 jobs={jobs}
                 choose={() => setPage('录像库')}
                 openRecording={viewClip}

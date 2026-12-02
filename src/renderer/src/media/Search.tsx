@@ -25,7 +25,7 @@ export function SearchPage({
   viewClip,
   openNas,
 }: {
-  viewClip: (id: number, ms: number) => void
+  viewClip: (id: number, ms: number, endMs?: number) => void
   openNas: () => void
 }) {
   const [dirs, setDirs] = useState<{ local: Pick<Directory, 'id' | 'name'>[]; zspace: Pick<Directory, 'id' | 'name'>[] }>({ local: [], zspace: [] }),

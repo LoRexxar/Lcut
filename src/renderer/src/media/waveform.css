@@ -55,6 +55,8 @@
   --wave-head: #6056d9;
   --wave-threshold: #a6681d;
   --wave-tooltip: #fffdf7db;
+  --wave-range: #6355df2c;
+  --wave-range-edge: #5641c9;
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr);
   min-width: 0;
@@ -74,6 +76,8 @@
   --wave-head: #bcadff;
   --wave-threshold: #e5bb7c;
   --wave-tooltip: #242a39e8;
+  --wave-range: #9a81ff32;
+  --wave-range-edge: #c4b7ff;
 }
 .waveform-plot,
 .waveform-scale { position: relative; min-width: 0; }
@@ -97,6 +101,7 @@
   border-radius: 6px;
 }
 .compact .waveform-plot canvas { height: 77px; }
+.waveform-plot canvas.is-selecting { cursor: col-resize; }
 .waveform-guides { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 6px; }
 .waveform-guides i { position: absolute; inset-inline: 0; border-top: 1px solid var(--wave-grid); }
 .waveform-guides .waveform-baseline { border-color: var(--wave-baseline); }
@@ -105,6 +110,15 @@
 .waveform-mark.queued { top: auto; bottom: 7px; height: 7px; background: var(--wave-queue); border-top: 1px solid var(--accent); }
 .waveform-mark:is(.favorite,.highlight) { top: auto; height: 4px; background: var(--wave-highlight); border-radius: 4px 4px 0 0; }
 .waveform-mark.favorite { height: 7px; background: var(--wave-favorite); }
+.waveform-range {
+  position: absolute;
+  inset-block: 0;
+  pointer-events: none;
+  border-inline: 2px solid var(--wave-range-edge);
+  background: var(--wave-range);
+  box-shadow: inset 0 1px var(--wave-range-edge), inset 0 -1px var(--wave-range-edge);
+}
+.waveform-range.is-selecting { border-inline-width: 3px; }
 .waveform-threshold, .waveform-head { position: absolute; pointer-events: none; }
 .waveform-threshold { inset-inline: 0; border-top: 1px dashed var(--wave-threshold); transition: top .16s ease; }
 .waveform-threshold span {
@@ -144,6 +158,13 @@
   border-radius: 7px;
   font: 11px/1.4 Consolas, monospace;
   white-space: nowrap;
+}
+.waveform-range-tooltip {
+  border-color: var(--wave-range-edge);
+  bottom: auto;
+  top: 7px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .waveform-caption { color: var(--muted); font-size: 11px; flex-wrap: wrap; column-gap: 14px; }
 .waveform-caption > span { display: inline-flex; align-items: center; gap: 5px; }

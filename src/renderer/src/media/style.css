@@ -866,6 +866,10 @@ legend {
 .clip-cue .cue-favorite { flex: none; width: 25px; min-height: 25px; }
 .cue-selection { display: grid; gap: 5px; padding: 7px 10px; border-block: 1px solid var(--line); background: var(--accent-bg); }
 .cue-selection .buttons, .favorite-row .buttons { flex-wrap: wrap; gap: 4px; }
+.wave-cue-selection { border-top: 0; }
+.wave-cue-title { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; color: var(--accent); }
+.wave-cue-title time { color: var(--text); font: 600 11px/1.4 Consolas, monospace; white-space: nowrap; }
+.wave-cue-title small { color: var(--muted); }
 .cue-menu { position: fixed; z-index: 90; display: grid; width: 182px; padding: 5px; background: var(--paper);
   border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 35px #11182733; }
 .cue-menu button { justify-content: flex-start; border-color: transparent; box-shadow: none; min-height: 32px; }
@@ -906,6 +910,27 @@ legend {
 .search-form .search-input input { width: 100%; }
 .search-form .segments { flex-wrap: nowrap; }
 .preview-context { display: flex; flex-direction: column; align-items: start; }
+.preview-context.preview-range { gap: 9px; align-items: stretch; }
+.preview-range-list { overflow: auto; max-height: 220px; min-height: 0; border-block: 1px solid var(--line); }
+.preview-range-list p { padding: 10px 0; color: var(--muted); }
+.preview-range-list .cue-jump {
+  width: 100%;
+  min-height: 34px;
+  margin: 0;
+  justify-content: start;
+  align-items: baseline;
+  padding: 5px 6px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.preview-range-list .cue-jump time { flex: none; min-width: 44px; font-family: Consolas, monospace; }
+.preview-range-list .cue-jump:hover { background: var(--accent-bg); }
+.preview-range > .buttons { flex-wrap: wrap; }
+.preview-range > .buttons button { margin: 0; }
 .media-form > :is(label,fieldset), .media-form fieldset > label { min-width: 0; }
 .media-form .wide, .media-form label:has(textarea) { grid-column: 1/-1; }
 .publish-grid { grid-template-columns: minmax(270px,.88fr) minmax(0,1.3fr); }

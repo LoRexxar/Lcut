@@ -9,6 +9,7 @@ import type { Asset, Favorite, ClipSettings, ExtractInput, Interval, Playback } 
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { ClipPlayer, preciseTime } from './ClipPlayer'
+import { cuesInWaveRange, type WaveRange } from './waveRange'
 
 export function ClipPreferences() {
   const [prefs, show] = useState<ClipSettings>(),
@@ -48,6 +49,7 @@ export function ClipPreferences() {
 export function Clips({
   recordingId,
   startMs,
+  endMs,
   jobs,
   choose,
   openRecording,
@@ -55,6 +57,7 @@ export function Clips({
 }: {
   recordingId: number
   startMs: number
+  endMs?: number
   jobs: Job[]
   choose: () => void
   openRecording: (id: number, time: number) => void
@@ -66,6 +69,8 @@ export function Clips({
   const [now, setNow] = useState(startMs),
     [target, seek] = useState({ ms: startMs }),
     [draft, setDraft] = useState<Interval>({ title: '', startMs, endMs: startMs })
+  const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
+  const visibleCues = useMemo(() => waveRange ? cuesInWaveRange(cues, waveRange) : cues, [cues, waveRange])
   const [ranges, setRanges] = useState<Interval[]>([]),
     [mode, setMode] = useState<ExtractInput['mode']>('lossless'),
     [srt, setSrt] = useState(false)
@@ -104,7 +109,7 @@ export function Clips({
           if (!initialized.current) {
             setDraft({
               startMs,
-              endMs: Math.min(startMs + 10000, p.durationMs),
+              endMs: Math.min(endMs ?? startMs + 10000, p.durationMs),
               title: p.title.slice(0, 140) + ' 片段',
             })
             initialized.current = true
@@ -118,7 +123,7 @@ export function Clips({
     return () => {
       live = false
     }
-  }, [recordingId, startMs, active, replicaRevision])
+  }, [recordingId, startMs, endMs, active, replicaRevision])
   const subtitleRevision = changedJobs(jobs, ['asr'])
   useEffect(() => {
     if (!active) return
@@ -226,7 +231,10 @@ export function Clips({
               />
               {side === '字幕' ? (
                 <Transcript
-                  cues={cues}
+                  key={waveRange ? `${waveRange.startMs}:${waveRange.endMs}` : 'all'}
+                  cues={visibleCues}
+                  waveRange={waveRange}
+                  clearWaveRange={() => setWaveRange(null)}
                   favorite={favorite}
                   exportOne={exportOne}
                   apply={apply}
@@ -290,7 +298,15 @@ export function Clips({
             </div>
           </div>
           {active && <AudioWaveformPanel compact recordingId={recordingId} now={now} seek={jump} audio={audio}
-            onSelectVoice={(startMs, endMs) => apply({ ...draft, startMs, endMs })}
+            range={waveRange}
+            onRangeChange={(range) => {
+              setWaveRange(range)
+              if (range) setSide('字幕')
+            }}
+            onSelectVoice={(startMs, endMs) => {
+              setWaveRange(null)
+              apply({ ...draft, startMs, endMs })
+            }}
             marks={[
               { ...draft, kind: 'selection' },
               ...[...ranges, ...queuedRanges].map((range) => ({ ...range, kind: 'queued' as const })),

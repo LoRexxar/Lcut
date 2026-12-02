@@ -9,6 +9,24 @@ import { MediaServer } from '../src/main/services/media-server'
 import { Extractor } from '../src/main/services/extractor'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
+import { cuesInWaveRange, isRangeDrag, waveformRange } from '../src/renderer/src/media/waveRange'
+
+test('波形单击与横向框选分离，反向框选保留所有相交字幕且排除仅相接边界', () => {
+  assert.equal(isRangeDrag(100, 105.9), false)
+  assert.equal(isRangeDrag(100, 94), true)
+  const range = waveformRange(5200, 1800)!
+  assert.deepEqual(range, { startMs: 1800, endMs: 5200 })
+  assert.equal(waveformRange(0, 0), null)
+  const cues = [
+    { id: 1, startMs: 1000, endMs: 1800 },
+    { id: 2, startMs: 1500, endMs: 2000 },
+    { id: 3, startMs: 2400, endMs: 3300 },
+    { id: 4, startMs: 4900, endMs: 5700 },
+    { id: 5, startMs: 5200, endMs: 6000 },
+  ]
+  assert.deepEqual(cuesInWaveRange(cues, range).map(({ id }) => id), [2, 3, 4])
+  assert.deepEqual(cuesInWaveRange(cues, { startMs: 7000, endMs: 7500 }), [])
+})
 
 test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出、伴随字幕和精剪回挂', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-clips-')),
