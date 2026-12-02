@@ -1,6 +1,6 @@
 import { BatchEditor, DedupePanel, DirectoryPriorities, sizeLabel } from './Management'
 import type { RecordingSelection } from '../../../shared/ipc/management'
-import { LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
+import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
 import { NasDirectories, ReplicaPanel } from './Nas'
@@ -162,7 +162,7 @@ function Cover({ r }: { r: Recording }) {
     }
   }, [r.id, r.hasThumb])
   return src ? (
-    <img className="cover" alt="" src={src} />
+    <img className="cover" alt="" decoding="async" src={src} />
   ) : (
     <span className="cover placeholder">
       <Film size={34} />
@@ -400,9 +400,10 @@ export function LibraryPage({
     [rows, setRows] = useState<Recording[]>([]),
     [selected, select] = useState<Recording>(),
     [rev, bump] = useState(0)
-  const [view, setView] = useState<'grid' | 'list'>(() =>
-    localStorage.getItem('lcut.libraryView') === 'list' ? 'list' : 'grid',
-  )
+  const [view, setView] = useState<'small' | 'grid' | 'list'>(() => {
+    const saved = localStorage.getItem('lcut.libraryView')
+    return saved === 'list' || saved === 'small' ? saved : 'grid'
+  })
   const [manage, setManage] = useState(false)
   const [directoryTab, setDirectoryTab] = useState<'local' | 'remote' | 'priority'>('local')
   const [selection, choose] = useState<Record<number, RecordingSelection>>({})
@@ -612,7 +613,7 @@ export function LibraryPage({
           <option value="">所有转写状态</option>
           {Object.entries(statusName).map(([k, v]) => (
             <option key={k} value={k}>
-              {v}
+              {k === 'failed' ? '转写失败' : v}
             </option>
           ))}
         </select>
@@ -624,8 +625,9 @@ export function LibraryPage({
             localStorage.setItem('lcut.libraryView', v)
           }}
           choices={[
-            ['grid', <LayoutGrid aria-label="网格视图" size={16} />],
-            ['list', <List aria-label="列表视图" size={16} />],
+            ['small', <><Grid3X3 size={14} /> 小图</>],
+            ['grid', <><LayoutGrid size={14} /> 大图</>],
+            ['list', <><List size={14} /> 列表</>],
           ]}
         />
       </div>
@@ -664,7 +666,7 @@ export function LibraryPage({
               </small>
               <div className="tags">
                 <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>
-                  {statusName[r.asrStatus] || r.asrStatus}
+                  {r.asrStatus === 'failed' ? '转写失败' : statusName[r.asrStatus] || r.asrStatus}
                 </Pill>
                 <Pill tone={r.syncStatus === 'local_only' ? 'neutral' : 'info'}>
                   {syncNames[r.syncStatus]}
@@ -672,6 +674,11 @@ export function LibraryPage({
               </div>
             </div>
             <footer>
+              {r.asrStatus === 'failed' && <button className="sm retry-asr" disabled={busy} onClick={() => void act(async () => {
+                const jobs = await media('retryFailedAsr', r.id)
+                notify(jobs.length ? '已重新安排转写 · 任务 #' + jobs[0] : '该录像已在队列中或不再需要重试')
+                bump((n) => n + 1)
+              })}>重试转写</button>}
               <button className="sm ghost" onClick={() => select(r)}>
                 详情
               </button>

@@ -8,6 +8,12 @@ import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
+export const denoiseConfig = z.object({
+  enabled: z.boolean(),
+  thresholdDb: z.number().int().min(-60).max(-5),
+})
+export type Denoise = z.infer<typeof denoiseConfig>
+export type Waveform = { durationMs: number; rms: number[]; peak: number[] }
 export const mediaInputs = {
   ...publishInputs,
   ...agentInputs,
@@ -15,6 +21,8 @@ export const mediaInputs = {
   ...clipInputs,
   ...managementInputs,
   subtitleInit: z.undefined(),
+  retryFailedAsr: id.optional(),
+  waveform: id,
   fillSubtitles: z.undefined(),
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
   directories: z.undefined(),
@@ -40,7 +48,7 @@ export const mediaInputs = {
     tags: z.array(short).max(100),
   }),
   thumbnail: id,
-  asr: z.object({ id, engine: asrEngine }),
+  asr: z.object({ id, engine: asrEngine, denoise: denoiseConfig.optional() }),
   transcript: id,
   importSubs: id,
   editCue: z.object({ id, text: z.string().trim().min(1).max(20000) }),
@@ -79,6 +87,8 @@ export type WaitingFile = {
 }
 export type InitState = {
   total: number
+  failed: number
+  failedItems: { recordingId: number; title: string; error: string | null }[]
   ready: number
   engine: Params<'automation'>['autoAsr']
   active: { title: string; progress: number } | null
@@ -131,6 +141,8 @@ export interface MediaResults
     NasResults,
     ManagementResults {
   subtitleInit: InitState
+  retryFailedAsr: number[]
+  waveform: Waveform
   fillSubtitles: void
   readWaiting: void
   directories: Directory[]

@@ -1,3 +1,4 @@
+import { Waveforms } from '../src/main/services/audio/waveform'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
@@ -68,6 +69,13 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     await ff(['-i', fragment, '-frames:v', '1', '-f', 'null', '-'])
     db.prepare("INSERT INTO recordings(id,title,duration_ms) VALUES(1,'测试',8000)").run()
     const service = new Extractor(db, root, tools, async () => mp4)
+    const saved = { recordingId: 1, range: { title: '收藏原声', startMs: 500, endMs: 4100 } }
+    const favoriteId = service.favoriteSave(saved)
+    assert.equal(service.favoriteSave(saved), favoriteId)
+    service.favoriteRename(favoriteId, '收藏第一段')
+    assert.deepEqual(service.favorites(), [{ ...saved.range, title: '收藏第一段', id: favoriteId, recordingId: 1, recordingTitle: '测试' }])
+    service.favoriteRemove(favoriteId)
+    assert.deepEqual(service.favorites(), [])
     new Subtitles(db, () => {}).save(1, 'imported', [
       { startMs: 500, endMs: 1800, text: '起点' },
       { startMs: 2400, endMs: 4100, text: '终点' },
@@ -171,5 +179,49 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     await server.stop()
     await tools.stop()
     db.close()
+  }
+})
+
+test('真实音量包络与缓存，MP4、FLV 和 TS 预览均应用分贝降噪', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-waveform-'))
+  const mp4 = join(root, '波形.mp4')
+  const flv = join(root, '波形.flv')
+  const ts = join(root, '波形.ts')
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const server = new MediaServer(tools, async (id) => ({
+    path: [mp4, flv, ts][id - 1],
+    audioCodec: 'aac',
+    durationMs: 4000,
+  }))
+  const ff = (args: string[]) => tools.run('ffmpeg', ['-v', 'error', ...args])
+  try {
+    await ff([
+      '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=4',
+      '-f', 'lavfi', '-i', 'sine=frequency=500:duration=4',
+      '-af', "volume='if(lt(t,2),0.03,2)':eval=frame",
+      '-c:v', 'libx264', '-g', '25', '-c:a', 'aac', mp4,
+    ])
+    for (const path of [flv, ts]) await ff(['-i', mp4, '-c', 'copy', path])
+    const waveforms = new Waveforms(root, tools)
+    const first = await waveforms.get(1, '原片', async () => ({ path: mp4, durationMs: 4000 }))
+    assert.equal(first.rms.length, 400)
+    assert.ok(first.rms[80] < -45 && first.rms[300] > -24)
+    assert.ok(first.peak[300] > first.rms[300])
+    assert.deepEqual(await new Waveforms(root, tools).get(1, '原片', async () => assert.fail('应直接读取磁盘缓存')), first)
+    await server.start()
+    const lowered = async (id: number) => {
+      const url = server.url(id) + '&denoise=-35'
+      const res = await fetch(url)
+      assert.equal(res.status, 200)
+      const clip = join(root, id + '-过滤后.mp4')
+      await writeFile(clip, Buffer.from(await res.arrayBuffer()))
+      const envelope = await waveforms.get(id + 1, '去背景音', async () => ({ path: clip, durationMs: 4000 }))
+      assert.ok(envelope.rms[80] < first.rms[80] - 6)
+      assert.ok(envelope.rms[300] > -32, '高音量区仍可听')
+    }
+    for (const id of [1, 2, 3]) await lowered(id)
+  } finally {
+    await server.stop()
+    await tools.stop()
   }
 })

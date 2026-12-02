@@ -46,7 +46,7 @@ export const batchAction = z.discriminatedUnion('type', [
 export const batchPlan = z.object({ recordingIds: idList, action: batchAction }).strict()
 const cleanupGroup = z
   .object({
-    kind: z.enum(['exact', 'suspected']),
+    kind: z.enum(['exact', 'suspected', 'format_variant']),
     keepLocationId: id,
     deleteLocationIds: idList,
   })
@@ -112,7 +112,7 @@ export type DuplicateCopy = {
 }
 export type DuplicateGroup = {
   id: string
-  kind: 'exact' | 'suspected'
+  kind: 'exact' | 'suspected' | 'format_variant'
   copies: DuplicateCopy[]
   keepLocationId: number
   estimatedBytes: number

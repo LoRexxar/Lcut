@@ -1,3 +1,4 @@
+import { Waveforms } from './audio/waveform'
 import { LibraryManagement } from './library/management'
 import type { Card } from '../../shared/ipc/agent'
 import { createHash } from 'node:crypto'
@@ -69,6 +70,7 @@ export function createMedia(
   }
   const aiSettings = new AgentSettings(db, new Vault(store.orm))
   const insights = new RecordingInsights(db)
+  const waveforms = new Waveforms(dataDir, tools)
   function queueAsr(input: Params<'asr'>, automatic = false, priority = 0) {
     const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
     if (revision === undefined) throw new Error('录像已移除')
@@ -88,7 +90,11 @@ export function createMedia(
           )
         return active.id
       }
-      if (!priority || JSON.parse(active.payload_json).revision === revision) return active.id
+      const running = JSON.parse(active.payload_json) as Params<'asr'> & { revision: number }
+      if (input.denoise?.enabled &&
+          (!running.denoise?.enabled || input.denoise.thresholdDb !== running.denoise.thresholdDb))
+        throw new Error('此录像正在转写，请等待任务结束后再重跑去背景音转写')
+      if (!priority || running.revision === revision) return active.id
     }
     db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
     return queue().enqueue('asr', payload, 1, priority)
@@ -303,7 +309,7 @@ export function createMedia(
     asr: {
       concurrency: 1,
       async run(job, p, signal) {
-        const { id, engine } = JSON.parse(job.payloadJson) as Params<'asr'>
+        const { id, engine, denoise } = JSON.parse(job.payloadJson) as Params<'asr'>
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
         try {
@@ -319,11 +325,15 @@ export function createMedia(
                   engine,
                   p,
                   signal,
+                  denoise,
                 )
-              : await asr.runRemote(path ?? (await sync.asrRemote(id, signal)), engine, p, signal, (d) =>
-                  db
-                    .prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?')
-                    .run(d, id),
+              : await asr.runRemote(
+                  path ?? (await sync.asrRemote(id, signal)),
+                  engine,
+                  p,
+                  signal,
+                  (d) => db.prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?').run(d, id),
+                  denoise,
                 )
           signal.throwIfAborted()
           db.transaction(() => {
@@ -506,6 +516,15 @@ export function createMedia(
     pull: (id) => schedule('pull', { action: 'pull', id }),
     evict: (id) => schedule('sync', { action: 'evict', id }),
     cacheClean: () => schedule('sync', { action: 'clean' }),
+    waveform(id) {
+      const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
+      if (!row) throw new Error('录像不存在')
+      return waveforms.get(id, JSON.stringify(row), async () => {
+        const path = await source(id)
+        if (!path) throw new Error('原片离线，请先拉取或检查目录连接')
+        return { path, durationMs: extractor.recording(id).durationMs }
+      })
+    },
     async playback(id) {
       const path = await source(id)
       const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
@@ -520,6 +539,10 @@ export function createMedia(
       }
     },
     clips: (id) => extractor.list(id),
+    favorites: () => extractor.favorites(),
+    favoriteSave: (input) => extractor.favoriteSave(input),
+    favoriteRename: ({ id, title }) => extractor.favoriteRename(id, title),
+    favoriteRemove: (id) => extractor.favoriteRemove(id),
     async extract(input) {
       const jobs = await extractor.plan(input)
       return queue().enqueueBatch('extract', jobs, 1)
@@ -579,6 +602,14 @@ export function createMedia(
       ready: Number(
         db.prepare('SELECT count(DISTINCT recording_id) FROM transcripts WHERE is_active').pluck().get(),
       ),
+      failed: Number(db.prepare("SELECT count(*) FROM recordings WHERE asr_status='failed'").pluck().get()),
+      failedItems: db.prepare(`
+        SELECT r.id recordingId,r.title,
+          (SELECT substr(j.last_error,1,300) FROM jobs j
+           WHERE j.type='asr' AND j.status='failed' AND json_extract(j.payload_json,'$.id')=r.id
+           ORDER BY j.id DESC LIMIT 1) error
+        FROM recordings r WHERE r.asr_status='failed' ORDER BY r.recorded_at DESC,r.id DESC LIMIT 100
+      `).all() as MediaResults['subtitleInit']['failedItems'],
       active:
         (db
           .prepare(
@@ -589,6 +620,15 @@ export function createMedia(
       waiting: [...library.waiting(), ...sync.waiting()],
       directories: library.directories().length + storage.dirs().length,
     }),
+    retryFailedAsr(id) {
+      const { defaultAsr } = aiSettings.read()
+      return db.prepare(`
+        SELECT r.id FROM recordings r WHERE r.asr_status='failed' AND (? IS NULL OR r.id=?)
+        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.type='asr' AND j.status IN ('pending','running')
+          AND json_extract(j.payload_json,'$.id')=r.id)
+        ORDER BY r.recorded_at DESC,r.id DESC
+      `).pluck().all(id ?? null, id ?? null).map((recordingId) => queueAsr({ id: Number(recordingId), engine: defaultAsr }))
+    },
     readWaiting: (x) =>
       storage.dirs().some((d) => d.id === x.dir)
         ? sync.exclusive(() => sync.checkNas(x.dir, x.file, true))

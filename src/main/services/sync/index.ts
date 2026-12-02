@@ -143,18 +143,23 @@ export class Sync {
     if (!file) throw new Error('副本路径为空')
     if (dir.kind !== 'zspace') {
       const path = await localPath(dir.path, file)
-      const st = await lstat(path)
-      if (!st.isFile()) throw new Error('副本不是普通文件')
       const handle = await open(path, 'r')
-      await handle.close()
-      return {
-        identity: 'local:' + (await realpath(path)).toLowerCase(),
-        size: st.size,
-        mtime: st.mtimeMs,
-        hash: hash ? await fingerprint(path, st.size) : null,
-        path,
-        fs: null,
-        file,
+      try {
+        const st = await handle.stat()
+        if (!st.isFile()) throw new Error('副本不是普通文件')
+        const { dev, ino } = await handle.stat({ bigint: true })
+        return {
+          identity: 'local:' + (await realpath(path)).toLowerCase(),
+          size: st.size,
+          mtime: st.mtimeMs,
+          fileId: ino ? String(dev) + ':' + ino : null,
+          hash: hash ? await fingerprint(path, st.size) : null,
+          path,
+          fs: null,
+          file,
+        }
+      } finally {
+        await handle.close()
       }
     }
     const connected = await this.storage.connect(dir.connectionId!, dir.path, signal)
@@ -173,9 +178,13 @@ export class Sync {
     const full = [dir.path, file].filter(Boolean).join('/')
     const identity = 'remote:' + root + '/' + full.normalize('NFC').toLowerCase()
     let localIdentity: string | null = null
+    let fileId: string | null = null
     if (connected.protocol === 'SMB') {
       try {
-        localIdentity = 'local:' + (await realpath(await localPath(smbRoot(connection), full))).toLowerCase()
+        const path = await localPath(smbRoot(connection), full)
+        localIdentity = 'local:' + (await realpath(path)).toLowerCase()
+        const st = await lstat(path, { bigint: true })
+        fileId = st.ino ? String(st.dev) + ':' + st.ino : null
       } catch (error) {
         if (
           !['ENOENT', 'EACCES', 'EPERM', 'UNKNOWN', 'ENOTDIR', 'ENETUNREACH', 'EIO'].includes(
@@ -187,6 +196,7 @@ export class Sync {
     }
     return {
       identity: localIdentity ?? identity,
+      fileId,
       size: item.Size,
       mtime: Date.parse(item.ModTime),
       hash: hash ? await this.hash(fs, file, item.Size, signal) : null,

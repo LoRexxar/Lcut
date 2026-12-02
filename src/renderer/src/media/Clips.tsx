@@ -1,9 +1,10 @@
+import { cueRange, Transcript } from './ClipTranscript'
 import { Segments, Pill } from '../ui'
 import { FolderOpen, Copy, Trash2, ExternalLink } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Asset, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
+import type { Asset, Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { ClipPlayer, preciseTime } from './ClipPlayer'
@@ -43,88 +44,19 @@ export function ClipPreferences() {
   )
 }
 
-function Transcript({
-  cues,
-  now,
-  seek,
-  select,
-}: {
-  cues: Cue[]
-  now: number
-  seek: (ms: number) => void
-  select: (c: Cue, edge: 'startMs' | 'endMs') => void
-}) {
-  let lo = 0,
-    hi = cues.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (cues[mid].startMs <= now) lo = mid + 1
-    else hi = mid
-  }
-  const active = lo && now < cues[lo - 1].endMs ? lo - 1 : -1
-  const [page, setPage] = useState(0),
-    list = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (active >= 0) setPage(Math.floor(active / 60))
-  }, [active])
-  useEffect(() => {
-    const box = list.current,
-      row = box?.querySelector<HTMLElement>('[aria-current=true]')
-    if (box && row)
-      box.scrollTop +=
-        row.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
-  }, [page, active])
-  return (
-    <section className="panel clip-cues">
-      <header>
-        <span>按时间排列</span>
-        <small>{cues.length} 句</small>
-      </header>
-      <div ref={list} className="clip-cue-scroll">
-        {cues.slice(page * 60, page * 60 + 60).map((c, i) => (
-          <div className="clip-cue" key={c.id} aria-current={page * 60 + i === active}>
-            <button className="cue-jump" onClick={() => seek(c.startMs)}>
-              <time>{preciseTime(c.startMs)}</time>
-              {c.text}
-            </button>
-            <div className="buttons">
-              <button onClick={() => select(c, 'startMs')} title="从此句开始">
-                起
-              </button>
-              <button onClick={() => select(c, 'endMs')} title="至此句结束">
-                止
-              </button>
-            </div>
-          </div>
-        ))}
-        {!cues.length && <p>此录像暂无字幕，可在录像库导入或转写。</p>}
-      </div>
-      {cues.length > 60 && (
-        <div className="buttons">
-          <button disabled={!page} onClick={() => setPage(page - 1)}>
-            上一页
-          </button>
-          {page + 1} / {Math.ceil(cues.length / 60)}
-          <button disabled={(page + 1) * 60 >= cues.length} onClick={() => setPage(page + 1)}>
-            下一页
-          </button>
-        </div>
-      )}
-    </section>
-  )
-}
-
 export function Clips({
   recordingId,
   startMs,
   jobs,
   choose,
+  openRecording,
   active,
 }: {
   recordingId: number
   startMs: number
   jobs: Job[]
   choose: () => void
+  openRecording: (id: number, time: number) => void
   active: boolean
 }) {
   const [info, setInfo] = useState<Playback>(),
@@ -141,6 +73,8 @@ export function Clips({
     { act, setNotice, busy } = useActions()
   const [side, setSide] = useState('字幕'),
     [bottom, setBottom] = useState('区间')
+  const [favorites, setFavorites] = useState<Favorite[]>([])
+  const [favoriteEdit, setFavoriteEdit] = useState<{ id: number; title: string }>()
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
   const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
@@ -156,11 +90,13 @@ export function Clips({
       media('playback', recordingId),
       media('transcript', recordingId),
       media('clipSettings', undefined),
+      media('favorites', undefined),
     ]).then(
-      ([p, c, s]) => {
+      ([p, c, s, saved]) => {
         if (live) {
           setInfo(p)
           setCues(c)
+          setFavorites(saved)
           setDefault(s.directory)
           if (!initialized.current) {
             setDraft({
@@ -197,6 +133,26 @@ export function Clips({
   const jump = (ms: number) => {
     setNow(ms)
     seek({ ms })
+  }
+  const apply = (range: Interval) => {
+    setDraft(range)
+    setBottom('区间')
+    jump(range.startMs)
+  }
+  const refreshFavorites = async () => setFavorites(await media('favorites', undefined))
+  const favorite = (range: Interval) => void act(async () => {
+    await media('favoriteSave', { recordingId, range })
+    await refreshFavorites()
+    setNotice('已收藏片段')
+  })
+  const exportOne = (range: Interval, id = recordingId) => void act(async () => {
+    const [job] = await media('extract', { recordingId: id, ranges: [range], mode: 'lossless', subtitles: srt })
+    setNotice('已用默认目录安排无损快剪 · 任务 #' + job)
+  })
+  const favoriteCurrent = () => {
+    const cue = cues.findLast((c) => c.startMs <= now && c.endMs > now)
+    if (cue) favorite(cueRange([cue]))
+    else setNotice('当前播放位置没有字幕，请定位到字幕后再收藏')
   }
   const attach = (clipId?: number) =>
     void act(async () => {
@@ -239,6 +195,7 @@ export function Clips({
                 clip={draft}
                 ranges={ranges}
                 highlights={insights.data.highlights}
+                onFavorite={favoriteCurrent}
                 mark={(edge) => setDraft({ ...draft, [edge]: now })}
               />
             )}
@@ -250,11 +207,16 @@ export function Clips({
                 choices={[
                   ['字幕', '联动字幕'],
                   ['高光', 'AI 高光与摘要'],
+                  ['收藏', '收藏片段'],
                 ]}
               />
               {side === '字幕' ? (
                 <Transcript
                   cues={cues}
+                  favorite={favorite}
+                  exportOne={exportOne}
+                  apply={apply}
+                  busy={busy}
                   now={now}
                   seek={jump}
                   select={(c, edge) => {
@@ -266,6 +228,41 @@ export function Clips({
                     })
                   }}
                 />
+              ) : side === '收藏' ? (
+                <section className="panel clip-cues">
+                  <header><b>收藏片段</b><small>{favorites.length} 段</small></header>
+                  <div className="clip-cue-scroll">
+                    {!favorites.length && <p>在联动字幕中收藏单句或选中的字幕区间。</p>}
+                    {favorites.map((f) => <div className="favorite-row" key={f.id}>
+                      {favoriteEdit?.id === f.id ? (
+                        <form className="buttons" onSubmit={(e) => {
+                          e.preventDefault()
+                          void act(async () => {
+                            await media('favoriteRename', favoriteEdit)
+                            setFavoriteEdit(undefined)
+                            await refreshFavorites()
+                          })
+                        }}>
+                          <input aria-label="收藏标题" maxLength={160} required value={favoriteEdit.title}
+                            onChange={(e) => setFavoriteEdit({ ...favoriteEdit, title: e.target.value })} />
+                          <button disabled={busy}>保存</button>
+                          <button type="button" onClick={() => setFavoriteEdit(undefined)}>取消</button>
+                        </form>
+                      ) : <b title={f.title}>{f.title}</b>}
+                      <small>{f.recordingTitle} · {preciseTime(f.startMs)} — {preciseTime(f.endMs)}</small>
+                      <div className="buttons">
+                        <button className="sm ghost" onClick={() => f.recordingId === recordingId ? jump(f.startMs) : openRecording(f.recordingId, f.startMs)}>跳转</button>
+                        <button className="sm ghost" onClick={() => f.recordingId === recordingId ? apply(f) : openRecording(f.recordingId, f.startMs)}> {f.recordingId === recordingId ? '填入区间' : '打开原录像'}</button>
+                        <button className="sm" disabled={busy} onClick={() => exportOne(f, f.recordingId)}>直接导出</button>
+                        <button className="sm ghost" onClick={() => setFavoriteEdit(f)}>编辑标题</button>
+                        <button className="sm danger" disabled={busy} onClick={() => void act(async () => {
+                          await media('favoriteRemove', f.id)
+                          await refreshFavorites()
+                        })}>取消收藏</button>
+                      </div>
+                    </div>)}
+                  </div>
+                </section>
               ) : (
                 <Highlights
                   id={recordingId}

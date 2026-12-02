@@ -32,7 +32,7 @@ export class RecordingInsights {
     const { summary } = this.recording(id)
     const rows = this.db
       .prepare(
-        "SELECT id,title,start_ms startMs,end_ms endMs,reason,score,tags_json tags,status,source FROM highlights WHERE recording_id=? AND status<>'dismissed' ORDER BY start_ms,id",
+        "SELECT id,title,start_ms startMs,end_ms endMs,reason,score,tags_json tags,status,source FROM highlights WHERE recording_id=? AND source<>'favorite' AND status<>'dismissed' ORDER BY start_ms,id",
       )
       .all(id) as (Omit<Highlight, 'tags'> & { tags: string | null })[]
     return {
@@ -67,7 +67,7 @@ export class RecordingInsights {
     })()
   }
   mark(id: number, status: 'accepted' | 'dismissed') {
-    if (!this.db.prepare('UPDATE highlights SET status=? WHERE id=?').run(status, id).changes)
+    if (!this.db.prepare("UPDATE highlights SET status=? WHERE id=? AND source<>'favorite'").run(status, id).changes)
       throw new Error('高光不存在')
   }
   window(id: number, startMs: number, endMs: number) {

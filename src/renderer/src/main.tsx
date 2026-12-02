@@ -526,6 +526,7 @@ function App() {
                 startMs={clip.ms}
                 jobs={jobs}
                 choose={() => setPage('录像库')}
+                openRecording={viewClip}
               />
             </div>
           )}

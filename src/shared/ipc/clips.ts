@@ -11,6 +11,10 @@ const interval = z
 export const clipInputs = {
   playback: id,
   clips: id,
+  favorites: z.undefined(),
+  favoriteSave: z.object({ recordingId: id, range: interval }),
+  favoriteRename: z.object({ id, title: z.string().trim().min(1).max(160) }),
+  favoriteRemove: id,
   extract: z.object({
     recordingId: id,
     ranges: z.array(interval).min(1).max(200),
@@ -24,6 +28,7 @@ export const clipInputs = {
   clipPreference: z.object({ key: z.enum(['directory', 'editor']), reset: z.boolean() }),
 }
 export type Interval = z.infer<typeof interval>
+export type Favorite = Interval & { id: number; recordingId: number; recordingTitle: string }
 export type ExtractInput = z.infer<typeof clipInputs.extract>
 export type Asset = {
   id: number
@@ -49,6 +54,10 @@ export type Playback = {
 export interface ClipResults {
   playback: Playback
   clips: Asset[]
+  favorites: Favorite[]
+  favoriteSave: number
+  favoriteRename: void
+  favoriteRemove: void
   extract: number[]
   attachClip: boolean
   assetAction: void

@@ -1,3 +1,4 @@
+import { SearchPreview } from './SearchPreview'
 import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
 import { Segments, Pill, Empty } from '../ui'
 import { useEffect, useState } from 'react'
@@ -33,6 +34,7 @@ export function SearchPage({
       (e) => setNotice(String(e)),
     )
   }, [])
+  const [preview, setPreview] = useState<SearchHit>()
   const [init, update] = useState<InitState>()
   const refresh = async () => update(await media('subtitleInit', undefined))
   useEffect(() => {
@@ -53,6 +55,11 @@ export function SearchPage({
       clearInterval(timer)
     }
   }, [])
+  const retry = (id?: number) => void act(async () => {
+    const jobs = await media('retryFailedAsr', id)
+    setNotice(jobs.length ? '已重新安排 ' + jobs.length + ' 条转写任务' : '当前没有可重试的失败项')
+    await refresh()
+  })
   const addLocal = () =>
     act(async () => {
       const path = await media('chooseFolder', undefined)
@@ -116,6 +123,16 @@ export function SearchPage({
             </div>
           </div>
           {init.active && <progress max={100} value={init.active.progress} />}
+          {!!init.failed && (
+            <details className="asr-failures">
+              <summary><Pill tone="bad">转写失败 {init.failed} 场</Pill></summary>
+              <button className="sm retry-asr" disabled={busy} onClick={() => retry()}>一键重试全部失败项</button>
+              {init.failedItems.map((item) => <div className="media-row" key={item.recordingId}>
+                <div><b>{item.title}</b><small>{item.error || '尚无失败详情'}</small></div>
+                <button className="sm" disabled={busy} onClick={() => retry(item.recordingId)}>重试</button>
+              </div>)}
+            </details>
+          )}
           {!init.directories && (
             <div className="buttons">
               <button onClick={() => void addLocal()}>添加本地录像目录</button>
@@ -160,6 +177,7 @@ export function SearchPage({
               b = to ? new Date(to + 'T00:00:00') : undefined
             if (b) b.setDate(b.getDate() + 1)
             if (a && b && a >= b) throw new Error('日期范围无效')
+            setPreview(undefined)
             show(await media('search', { ...q, from: a?.getTime(), until: b?.getTime() }))
           })
         }}
@@ -229,6 +247,7 @@ export function SearchPage({
         </Empty>
       )}
       {hits && <h2>命中 {hits.length} 个片段</h2>}
+      {preview && <SearchPreview key={preview.recordingId} hit={preview} close={() => setPreview(undefined)} viewClip={viewClip} />}
       {hits?.map((h) => (
         <article className="panel media-box search-hit" key={h.cue.id}>
           <div className="media-row">
@@ -245,7 +264,7 @@ export function SearchPage({
             </div>
           </div>
           <p>
-            <time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}
+            <button className="sm ghost hit-play" title="在此处内联预览" onClick={() => setPreview(h)}><time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}</button>
           </p>
           <details>
             <summary>前后字幕</summary>
@@ -255,6 +274,7 @@ export function SearchPage({
               </div>
             ))}
           </details>
+          <button className="sm" onClick={() => setPreview(h)}>预览与波形</button>
           <button onClick={() => viewClip(h.recordingId, h.cue.startMs)} className="hit-action">
             从此处提取
             <ArrowUpRight size={14} />

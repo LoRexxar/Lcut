@@ -1,3 +1,4 @@
+import { selectDedupe } from '../../../shared/dedupe-selection'
 import { useEffect, useState } from 'react'
 import { Drawer, Pill, Segments, notify } from '../ui'
 import { media, useActions } from './common'
@@ -375,11 +376,20 @@ type Decision = { keep: number; remove: number[] }
 export function DedupePanel({ close, refresh }: { close: () => void; refresh: () => void }) {
   const [groups, set] = useState<DuplicateGroup[]>()
   const [decisions, setDecisions] = useState<Record<string, Decision>>({})
+  const [scope, setScope] = useState<'all' | 'cross' | 'local' | 'zspace'>('all')
+  const [kind, setKind] = useState<'all' | DuplicateGroup['kind']>('all')
+  const [directories, setDirectories] = useState<DirectoryPriority[]>([])
+  const [targets, setTargets] = useState(new Set<number>())
+  const [format, setFormat] = useState('mp4')
   const [result, show] = useState<BatchResult>()
   const { act, busy } = useActions()
   const load = () =>
     act(async () => {
-      const data = await media('libraryDuplicates', undefined)
+      const [data, dirs] = await Promise.all([
+        media('libraryDuplicates', undefined),
+        media('directoryPriorities', undefined),
+      ])
+      setDirectories(dirs)
       set(data)
       setDecisions(
         Object.fromEntries(
@@ -388,7 +398,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
             {
               keep: g.keepLocationId,
               remove:
-                g.kind === 'exact' ? g.copies.filter((c) => c.id !== g.keepLocationId).map((c) => c.id) : [],
+                g.kind === 'exact' && !targets.size ? g.copies.filter((c) => c.id !== g.keepLocationId).map((c) => c.id) : [],
             },
           ]),
         ),
@@ -398,20 +408,46 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
     void load()
   }, [])
   const exact = groups?.filter((g) => g.kind === 'exact').length ?? 0
-  const chosen = (groups ?? []).flatMap((g) => g.copies.filter((c) => decisions[g.id]?.remove.includes(c.id)))
+  const variants = groups?.filter((g) => g.kind === 'format_variant').length ?? 0
+  const visible = (groups ?? []).filter((g) => {
+    const nas = g.copies.filter((c) => c.kind === 'zspace').length
+    const local = g.copies.length - nas
+    return (kind === 'all' || kind === g.kind) &&
+      (scope === 'all' || (scope === 'cross' ? !!nas && !!local : scope === 'local' ? !nas : !local)) &&
+      (!targets.size || g.copies.some((c) => targets.has(c.directoryId)))
+  })
+  const chosen = visible.flatMap((g) => g.copies.filter((c) => decisions[g.id]?.remove.includes(c.id)))
+  const retain = new Set(visible.flatMap((g) => decisions[g.id]?.remove.length ? [decisions[g.id].keep] : []))
+  const conflict = chosen.some((c) => retain.has(c.id)) || new Set(chosen.map((c) => c.id)).size !== chosen.length
+  function chooseByDirectory(variantsOnly: boolean) {
+    const assigned = new Set<number>()
+    setDecisions(Object.fromEntries(visible.map((g) => {
+      const choice = selectDedupe(g, targets, variantsOnly && format !== 'priority' ? format : undefined)
+      const inclusive = g.kind !== 'suspected' || kind === 'suspected'
+      if ((!inclusive || (variantsOnly && g.kind !== 'format_variant')) ||
+          [choice.keep, ...choice.remove].some((id) => assigned.has(id))) {
+        return [g.id, { keep: choice.keep, remove: [] }]
+      }
+      if (choice.remove.length) for (const id of [choice.keep, ...choice.remove]) assigned.add(id)
+      return [g.id, choice]
+    }).concat((groups ?? []).filter((g) => !visible.includes(g)).map((g) => [
+      g.id, { keep: g.keepLocationId, remove: [] },
+    ]))))
+  }
   const bytes = (kind: 'local' | 'zspace') =>
     chosen
       .filter((c) => (kind === 'zspace' ? c.kind === 'zspace' : c.kind !== 'zspace'))
       .reduce((n, c) => n + (c.size ?? 0), 0)
   function change(g: DuplicateGroup, id: number, keep: boolean) {
     const d = decisions[g.id]
+    const keepCopy = g.copies.find((c) => c.id === id)!
     const next = keep
       ? {
           keep: id,
           remove:
             g.kind === 'exact'
-              ? g.copies.filter((c) => c.id !== id).map((c) => c.id)
-              : d.remove.filter((i) => i !== id),
+              ? g.copies.filter((c) => c.id !== id && (!targets.size || targets.has(c.directoryId))).map((c) => c.id)
+              : d.remove.filter((i) => i !== id && (g.kind !== 'format_variant' || g.copies.find((c) => c.id === i)!.format !== keepCopy.format)),
         }
       : { ...d, remove: d.remove.includes(id) ? d.remove.filter((x) => x !== id) : [...d.remove, id] }
     setDecisions({ ...decisions, [g.id]: next })
@@ -421,7 +457,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
       return
     void act(async () => {
       const plan: DedupePlan = {
-        groups: (groups ?? []).flatMap((g) => {
+        groups: visible.flatMap((g) => {
           const d = decisions[g.id]
           return d.remove.length
             ? [{ kind: g.kind, keepLocationId: d.keep, deleteLocationIds: d.remove }]
@@ -443,29 +479,57 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
       <div className="media-stack">
         <div className="media-stack">
           <b>
-            精确重复 {exact} 组 · 疑似重复 {(groups?.length ?? 0) - exact} 组
+            精确重复 {exact} 组 · 同文件不同后缀 {variants} 组 · 疑似重复 {(groups?.length ?? 0) - exact - variants} 组
           </b>
           <small>
             勾选 {chosen.length} 份 · 预计本地 {sizeLabel(bytes('local'))} · 极空间{' '}
             {sizeLabel(bytes('zspace'))}
           </small>
+          <Segments label="来源范围" value={scope} change={setScope}
+            choices={[[ 'all', '全部' ], [ 'cross', '跨本地与极空间' ], [ 'local', '仅本地' ], [ 'zspace', '仅极空间' ]]} />
+          <Segments label="重复类型" value={kind} change={setKind}
+            choices={[[ 'all', '全部类型' ], [ 'exact', '精确重复' ], [ 'format_variant', '同文件不同后缀' ], [ 'suspected', '同标题疑似重复' ]]} />
+          <details className="dedupe-directories" open>
+            <summary>指定清理目录{targets.size ? ' · 已选 ' + targets.size + ' 项' : ''}</summary>
+            <div className="buttons">
+              {directories.map((d) => <label key={d.id} className="buttons">
+                <input type="checkbox" checked={targets.has(d.id)} onChange={(e) => {
+                  const next = new Set(targets)
+                  if (e.target.checked) next.add(d.id)
+                  else next.delete(d.id)
+                  setTargets(next)
+                  setDecisions((old) => Object.fromEntries(Object.entries(old).map(([id, decision]) => [id, { ...decision, remove: [] }])))
+                }} />
+                {d.name} · {d.kind === 'zspace' ? '极空间' : '本地'}
+              </label>)}
+            </div>
+            <button disabled={!targets.size || busy || !visible.length} onClick={() => chooseByDirectory(false)}>按指定目录勾选清理</button>
+          </details>
+          <div className="buttons">
+            <label htmlFor="dedupe-format">优先保留后缀</label>
+            <select id="dedupe-format" value={format} onChange={(e) => setFormat(e.target.value)}>
+              {['mp4', 'mkv', 'flv', 'ts', 'mov', 'priority'].map((value) => <option key={value} value={value}>{value === 'priority' ? '按目录优先级' : value.toUpperCase()}</option>)}
+            </select>
+            <button disabled={busy || !visible.some((g) => g.kind === 'format_variant')} onClick={() => chooseByDirectory(true)}>勾选不同后缀版本</button>
+          </div>
+          {conflict && <p role="alert">部分副本同时被选为保留和清理，请调整勾选后再执行。</p>}
           <div className="buttons">
             <button disabled={busy} onClick={() => void load()}>
               重新扫描
             </button>
-            <button className="danger" disabled={busy || !chosen.length} onClick={clean}>
+            <button className="danger" disabled={busy || !chosen.length || conflict} onClick={clean}>
               清理勾选副本
             </button>
           </div>
         </div>
         {result && <ResultSummary result={result} />}
         {busy && !groups && <p role="status">正在扫描副本并比对指纹…</p>}
-        {!busy && groups?.length === 0 && <p>未发现重复副本。</p>}
-        {groups?.map((g) => (
+        {!busy && groups && !visible.length && <p>当前范围内未发现重复副本。</p>}
+        {visible.map((g) => (
           <details className="duplicate-group" key={g.id} open>
             <summary>
               <Pill tone={g.kind === 'exact' ? 'info' : 'warn'}>
-                {g.kind === 'exact' ? '精确重复' : '疑似重复（需人工核对）'}
+                {{ exact: '精确重复', format_variant: '同文件不同后缀', suspected: '疑似重复（需人工核对）' }[g.kind]}
               </Pill>{' '}
               {g.copies[0].title} · {g.copies.length} 份
             </summary>
@@ -473,7 +537,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
               <div className="duplicate-copy" key={c.id}>
                 <div>
                   <b>
-                    {c.directory} · {c.kind === 'zspace' ? '极空间' : '本地'} · 优先级 {c.priority}
+                    <Pill tone={c.kind === 'zspace' ? 'info' : 'neutral'}>{c.kind === 'zspace' ? '极空间' : '本地'}</Pill> {c.directory} · 优先级 {c.priority}
                   </b>
                   <small>{c.file}</small>
                   <small>
@@ -496,7 +560,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
                     <input
                       type="checkbox"
                       checked={decisions[g.id]?.remove.includes(c.id) ?? false}
-                      disabled={busy || decisions[g.id]?.keep === c.id}
+                      disabled={busy || (!!targets.size && !targets.has(c.directoryId)) || decisions[g.id]?.keep === c.id || (g.kind === 'format_variant' && g.copies.find((x) => x.id === decisions[g.id]?.keep)?.format === c.format)}
                       onChange={() => change(g, c.id, false)}
                     />
                     清理

@@ -1,6 +1,7 @@
+import { selectDedupe } from '../src/shared/dedupe-selection'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rename, stat } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rename, stat, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -188,6 +189,36 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
       subs.list(r).map((c) => c.text),
       ['字幕甲', '字幕乙'],
     )
+    const variantNative = record('保留封装', 420), variantOriginal = record('旧版封装', 430)
+    const native = await file(variantNative, high, a, '归档片段.mp4', '完整 MP4')
+    const original = await file(variantOriginal, low, b, '归档片段.flv', '完整 FLV')
+    const nasVersion = await file(record('远端封装', 435), remote, nas, '归档片段.ts', '可访问的远端 TS')
+    subs.save(variantOriginal, 'imported', [{ startMs: 100, endMs: 900, text: '转换前字幕' }])
+    const variant = (await manager.duplicates(signal)).find((g) => g.kind === 'format_variant' && g.copies.some((c) => c.id === native))!
+    assert.deepEqual(selectDedupe(variant, new Set([low])), { keep: nasVersion, remove: [original] })
+    assert.deepEqual(selectDedupe(variant, new Set([low]), 'flv'), { keep: nasVersion, remove: [] })
+    const byDirectories = selectDedupe(variant, new Set([low, remote]), 'mp4')
+    assert.equal(byDirectories.keep, native)
+    assert.deepEqual(new Set(byDirectories.remove), new Set([original, nasVersion]))
+    const variants = { groups: [{ kind: variant.kind, keepLocationId: native, deleteLocationIds: byDirectories.remove }] }
+    await rename(join(a, '归档片段.mp4'), join(a, '暂时不可用.mp4'))
+    assert.equal((await manager.cleanup(variants, signal)).failed, 2)
+    await rename(join(a, '暂时不可用.mp4'), join(a, '归档片段.mp4'))
+    const variantsCleaned = await manager.cleanup(variants, signal)
+    assert.equal(variantsCleaned.succeeded, 2, JSON.stringify(variantsCleaned))
+    assert.deepEqual(subs.list(variantNative).map((c) => c.text), ['转换前字幕'])
+    await assert.rejects(stat(join(nas, '归档片段.ts')), { code: 'ENOENT' })
+    assert.ok(await stat(join(a, '归档片段.mp4')))
+
+    await link(join(a, '归档片段.mp4'), join(b, '硬链接.mp4'))
+    const hardStat = await stat(join(b, '硬链接.mp4'))
+    const hard = Number(db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path,observed_size,observed_mtime) VALUES(?,?,?,?,?)')
+      .run(variantNative, low, '硬链接.mp4', hardStat.size, hardStat.mtimeMs).lastInsertRowid)
+    const aliases = await manager.cleanup({ groups: [{ kind: 'exact', keepLocationId: native, deleteLocationIds: [hard] }] }, signal)
+    assert.equal(aliases.failed, 1)
+    assert.match(aliases.errors[0].message, /同一个物理文件/)
+    assert.ok(await stat(join(b, '硬链接.mp4')))
+
     const recordsOnly = await manager.batch(
       { recordingIds: [suspect], action: { type: 'delete', mode: 'records' } },
       signal,
@@ -212,7 +243,7 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     const gone = await manager.batch({ recordingIds: [r], action: { type: 'delete', mode: 'files' } }, signal)
     assert.equal(gone.succeeded, 1, JSON.stringify(gone))
     await assert.rejects(stat(join(nas, '原片归档.mp4')), { code: 'ENOENT' })
-    assert.equal(recycled, 2)
+    assert.equal(recycled, 3)
   } finally {
     await queue.stop()
     await sync.stopMonitoring()

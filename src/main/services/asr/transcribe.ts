@@ -1,3 +1,5 @@
+import { denoiseFilter } from '../audio/denoise'
+import type { Denoise } from '../../../shared/ipc/media'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { independentAudio, type AgentSettings } from '../agent/runtime'
@@ -133,6 +135,7 @@ export class Transcriber {
     progress: (n: number) => void,
     signal: AbortSignal,
     onDuration: (duration: number) => void,
+    denoise?: Denoise,
   ) {
     const root = join(this.dir, 'asr-tmp')
     await mkdir(root, { recursive: true })
@@ -167,7 +170,7 @@ export class Transcriber {
       )
       if (!(duration > 0)) throw new Error('远端录像缺少可识别音轨')
       onDuration(duration)
-      return await this.run(audio, duration, engine, progress, signal)
+      return await this.run(audio, duration, engine, progress, signal, denoise)
     } finally {
       await rm(temp, { recursive: true, force: true })
     }
@@ -178,6 +181,7 @@ export class Transcriber {
     engine: 'offline' | 'cloud' | 'audio',
     progress: (n: number) => void,
     signal: AbortSignal,
+    denoise?: Denoise,
   ) {
     const config = this.settings.read()
     if (engine === 'offline' && !(await this.model.status()).ready)
@@ -218,6 +222,7 @@ export class Transcriber {
             '1',
             '-ar',
             '16000',
+            ...(denoise?.enabled ? ['-af', denoiseFilter(denoise.thresholdDb)] : []),
             '-c:a',
             'pcm_s16le',
             block,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { Pause, Play, RotateCcw, RotateCw } from 'lucide-react'
+import { Pause, Play, RotateCcw, RotateCw, Star } from 'lucide-react'
 import type { Interval, Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
 import { streamPlayback } from './remux'
@@ -14,10 +14,12 @@ type Props = {
   clip: Interval
   highlights: Interval[]
   ranges: Interval[]
-  mark: (edge: 'startMs' | 'endMs') => void
+  spacePlayback?: boolean
+  onFavorite?: () => void
+  mark?: (edge: 'startMs' | 'endMs') => void
 }
 
-export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark }: Props) {
+export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
@@ -80,6 +82,24 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
       }
     }
   }, [info, target])
+  const toggle = () => {
+    const video = ref.current
+    if (!video) return
+    if (!video.paused) video.pause()
+    else void video.play().catch((error) => setError(String(error)))
+  }
+  useEffect(() => {
+    if (!spacePlayback || !info.url) return
+    const onKey = (event: KeyboardEvent) => {
+      const focused = document.activeElement as HTMLElement | null
+      if (event.code !== 'Space' || event.repeat || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+          focused?.isContentEditable || focused?.closest('input, textarea, select, [role="menu"]')) return
+      event.preventDefault()
+      toggle()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [spacePlayback, info.url])
   const jump = (n: number) => seek(Math.min(info.durationMs, Math.max(0, n)))
   const marker = (r: Interval, i: number, kind: 'range' | 'highlight' | 'selection') => (
     <i
@@ -145,11 +165,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
           <button
             disabled={!info.url}
             aria-label={playing ? '暂停' : '播放'}
-            onClick={() => {
-              const v = ref.current!
-              if (!v.paused) v.pause()
-              else void v.play().catch((e) => setError(String(e)))
-            }}
+            onClick={toggle}
           >
             {playing ? <Pause size={15} /> : <Play size={15} />}
           </button>
@@ -166,8 +182,11 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
               </option>
             ))}
           </select>
-          <button onClick={() => mark('startMs')}>设入点</button>
-          <button onClick={() => mark('endMs')}>设出点</button>
+          {mark && <>
+            <button onClick={() => mark('startMs')}>设入点</button>
+            <button onClick={() => mark('endMs')}>设出点</button>
+          </>}
+          {onFavorite && <button onClick={onFavorite}><Star size={14} /> 收藏当前字幕</button>}
         </div>
       </div>
     </section>

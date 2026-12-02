@@ -1,3 +1,4 @@
+import type { Favorite } from '../../../shared/ipc/clips'
 import { sourceExtension, sourceInput, type Source } from '../source'
 import { randomUUID } from 'node:crypto'
 import { mkdir, stat, rename, rm, writeFile } from 'node:fs/promises'
@@ -42,6 +43,34 @@ export class Extractor {
       .run(JSON.stringify(prefs))
     return this.settings()
   }
+  favorites() {
+    return this.db.prepare(`
+      SELECT h.id,h.recording_id recordingId,r.title recordingTitle,h.title,h.start_ms startMs,h.end_ms endMs
+      FROM highlights h JOIN recordings r ON r.id=h.recording_id
+      WHERE h.source='favorite' ORDER BY h.id DESC
+    `).all() as Favorite[]
+  }
+
+  favoriteSave({ recordingId, range }: { recordingId: number; range: Pick<Favorite, 'title' | 'startMs' | 'endMs'> }) {
+    const { durationMs } = this.recording(recordingId)
+    if (durationMs && range.endMs > durationMs) throw new Error('收藏区间超出录像时长')
+    const existing = this.db.prepare("SELECT id FROM highlights WHERE recording_id=? AND source='favorite' AND start_ms=? AND end_ms=?")
+      .pluck().get(recordingId, range.startMs, range.endMs)
+    if (existing !== undefined) return Number(existing)
+    return Number(this.db.prepare(`
+      INSERT INTO highlights(recording_id,source,title,start_ms,end_ms) VALUES(?,'favorite',?,?,?)
+    `).run(recordingId, range.title, range.startMs, range.endMs).lastInsertRowid)
+  }
+
+  favoriteRename(id: number, title: string) {
+    if (!this.db.prepare("UPDATE highlights SET title=? WHERE id=? AND source='favorite'").run(title, id).changes)
+      throw new Error('收藏片段不存在')
+  }
+
+  favoriteRemove(id: number) {
+    this.db.prepare("DELETE FROM highlights WHERE id=? AND source='favorite'").run(id)
+  }
+
   recording(id: number) {
     const row = this.db
       .prepare(

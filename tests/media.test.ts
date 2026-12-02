@@ -181,7 +181,16 @@ test('真实 FFmpeg 与 SenseVoice INT8 识别指定中文样音', async () => {
       signal,
     )
     assert.match(lines.map((c) => c.text).join(''), /早上.*下午/)
-    console.log('真实离线转写', lines)
+    const filtered = await engine.run(
+      sample,
+      Math.ceil(Number(info.format.duration) * 1000),
+      'offline',
+      () => {},
+      signal,
+      { enabled: true, thresholdDb: -45 },
+    )
+    assert.match(filtered.map((c) => c.text).join(''), /早上.*下午/)
+    console.log('真实离线转写与去背景音重跑', lines, filtered)
   } finally {
     await manager.stop()
     db.sqlite.close()

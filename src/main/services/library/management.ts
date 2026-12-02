@@ -50,18 +50,25 @@ const normalize = (value: string) =>
     .normalize('NFKC')
     .toLocaleLowerCase('zh-CN')
     .replace(/[\p{P}\p{Z}\s]+/gu, '')
-const base = (c: DuplicateCopy) => normalize(basename(c.file, extname(c.file)))
+const base = (c: DuplicateCopy) => basename(c.file, extname(c.file)).normalize('NFC').toLowerCase()
+const formatVariant = (a: Copy, b: Copy) => base(a) !== '' && base(a) === base(b) && a.format !== b.format
 function suspected(a: Copy, b: Copy) {
-  if (a.recordingId === b.recordingId) return false
   return (
-    (base(a) !== '' && base(a) === base(b) && a.format !== b.format) ||
-    (normalize(a.title) !== '' &&
-      normalize(a.title) === normalize(b.title) &&
-      a.duration !== null &&
-      b.duration !== null &&
-      Math.abs(a.duration - b.duration) <= 5000)
+    a.recordingId !== b.recordingId &&
+    !formatVariant(a, b) &&
+    normalize(a.title) !== '' &&
+    normalize(a.title) === normalize(b.title) &&
+    a.duration !== null &&
+    b.duration !== null &&
+    Math.abs(a.duration - b.duration) <= 5000
   )
 }
+
+const sameFile = (a: Replica, b: Replica) =>
+  a.identity === b.identity || (a.fileId !== null && a.fileId === b.fileId)
+type Replica = Awaited<ReturnType<Sync['safeReplica']>>
+const matchesGroup = (kind: DuplicateGroup['kind'], a: Copy, b: Copy) =>
+  kind === 'format_variant' ? formatVariant(a, b) : suspected(a, b)
 
 export class LibraryManagement {
   constructor(
@@ -411,13 +418,18 @@ export class LibraryManagement {
       exact.push(more)
     }
     const candidates = new Map<string, Copy[]>()
+    const names = new Map<string, Copy[]>()
     for (const copy of copies) {
-      for (const key of ['title:' + normalize(copy.title), 'file:' + base(copy)]) {
-        const group = candidates.get(key) ?? []
-        group.push(copy)
-        candidates.set(key, group)
+      const title = normalize(copy.title)
+      const name = base(copy)
+      for (const [key, map] of [[title, candidates], [name, names]] as const) {
+        if (!key) continue
+        const group = map.get(key)
+        if (group) group.push(copy)
+        else map.set(key, [copy])
       }
     }
+    const variants = [...names.values()].filter((group) => new Set(group.map((c) => c.format)).size > 1)
     const potential: Copy[][] = []
     const seen = new Set<string>()
     for (const group of candidates.values()) {
@@ -448,7 +460,11 @@ export class LibraryManagement {
         rest = tail.filter((c) => !used.has(c))
       }
     }
-    return [...exact.map((c) => this.group('exact', c)), ...potential.map((c) => this.group('suspected', c))]
+    return [
+      ...exact.map((c) => this.group('exact', c)),
+      ...variants.map((c) => this.group('format_variant', c)),
+      ...potential.map((c) => this.group('suspected', c)),
+    ]
   }
   private group(kind: DuplicateGroup['kind'], copies: Copy[]): DuplicateGroup {
     const { dedupePolicy } = this.policies()
@@ -499,8 +515,8 @@ export class LibraryManagement {
       const remove = item.deleteLocationIds.map((id) => {
         const target = indexed.get(id)
         if (!target) throw new Error('待删副本已失效，请重新扫描')
-        if (item.kind === 'suspected' && !suspected(keep, target))
-          throw new Error('待清理副本不属于同一疑似重复组')
+        if (item.kind !== 'exact' && !matchesGroup(item.kind, keep, target))
+          throw new Error('待清理副本不属于所选的重复分组')
         if (item.kind === 'exact' && keep.recordingId !== target.recordingId && keep.size !== target.size)
           throw new Error('副本大小不一致')
         return target
@@ -542,21 +558,22 @@ export class LibraryManagement {
             result.skipped += group.deleteLocationIds.length - targets.length
             if (!targets.length) continue
             const exact = group.kind === 'exact'
+            const mergeRecords = exact || (group.kind === 'format_variant' && !this.subtitles?.list(keep.recordingId).length)
+            let retention: Replica
             const prepared: { target: Copy; replica: Awaited<ReturnType<Sync['safeReplica']>> }[] = []
             try {
               for (const id of new Set([keep.recordingId, ...targets.map((t) => t.recordingId)]))
                 this.checkIdle(id)
-              const retained = await this.verify(keep, signal, exact)
+              retention = await this.verify(keep, signal, exact)
               for (const target of targets) {
                 const replica = await this.verify(target, signal, exact)
                 if (
-                  replica.identity === retained.identity ||
-                  prepared.some((p) => p.replica.identity === replica.identity)
+                  sameFile(replica, retention) || prepared.some((p) => sameFile(p.replica, replica))
                 )
                   throw new Error('目录配置指向同一个物理文件，已保留全部副本')
                 if (
-                  (exact && (replica.size !== retained.size || replica.hash !== retained.hash)) ||
-                  (!exact && !suspected(keep, target))
+                  (exact && (replica.size !== retention.size || replica.hash !== retention.hash)) ||
+                  (!exact && !matchesGroup(group.kind, keep, target))
                 )
                   throw new Error('待删副本与保留副本的分组校验失败')
                 prepared.push({ target, replica })
@@ -568,8 +585,11 @@ export class LibraryManagement {
             }
             for (const [index, { target, replica }] of prepared.entries()) {
               signal.throwIfAborted()
+              let retained: Replica
               try {
-                await this.verify(keep, signal, false)
+                retained = await this.verify(keep, signal, false)
+                if (retained.identity !== retention.identity || retained.fileId !== retention.fileId)
+                  throw new Error('保留副本的文件身份已变化，请重新扫描')
               } catch (error) {
                 signal.throwIfAborted()
                 fail(result, keep.id, error, prepared.length - index)
@@ -577,12 +597,13 @@ export class LibraryManagement {
               }
               try {
                 const current = await this.verify(target, signal, false)
-                if (current.identity !== replica.identity) throw new Error('副本路径已变化，请重新扫描')
+                if (current.identity !== replica.identity || current.fileId !== replica.fileId || sameFile(current, retained))
+                  throw new Error('副本路径或文件身份已变化，请重新扫描')
                 await this.sync.deleteReplica(current, this.trash, signal)
                 const mergedThumb = this.db.transaction(() => {
                   this.dropCopy(target.id)
                   if (
-                    exact &&
+                    mergeRecords &&
                     target.recordingId !== keep.recordingId &&
                     !this.copies(target.recordingId).length
                   )

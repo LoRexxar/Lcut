@@ -1,3 +1,4 @@
+import { denoiseFilter } from './audio/denoise'
 import { sourceExtension, sourceInput, type Source as MediaSource } from './source'
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -80,7 +81,13 @@ export class MediaServer {
       return
     }
     if (res.destroyed) return
-    if (nativeContainer(src.path) && typeof src.path !== 'string') {
+    const noise = url.searchParams.get('denoise')
+    const threshold = Number(noise)
+    if (noise !== null && (!Number.isInteger(threshold) || threshold < -60 || threshold > -5)) {
+      res.writeHead(400).end()
+      return
+    }
+    if (noise === null && nativeContainer(src.path) && typeof src.path !== 'string') {
       const controller = new AbortController()
       res.once('close', () => controller.abort())
       const remote = await fetch(src.path.url, {
@@ -101,7 +108,7 @@ export class MediaServer {
       else res.end()
       return
     }
-    if (typeof src.path === 'string' && nativeContainer(src.path)) {
+    if (noise === null && typeof src.path === 'string' && nativeContainer(src.path)) {
       const file = await open(src.path, 'r')
       try {
         const { size } = await file.stat()
@@ -137,6 +144,7 @@ export class MediaServer {
     const controller = new AbortController()
     res.once('close', () => controller.abort())
     const copyAudio =
+      noise === null &&
       src.audioCodec &&
       ['aac', 'mp3', 'opus'].includes(src.audioCodec) &&
       url.searchParams.get('audio') !== 'aac'
@@ -156,7 +164,8 @@ export class MediaServer {
         'copy',
         '-c:a',
         copyAudio ? 'copy' : 'aac',
-        ...(src.audioCodec === 'aac' && sourceExtension(src.path) === '.ts'
+        ...(noise !== null ? ['-af', denoiseFilter(threshold)] : []),
+        ...(copyAudio && src.audioCodec === 'aac' && sourceExtension(src.path) === '.ts'
           ? ['-bsf:a', 'aac_adtstoasc']
           : []),
         '-avoid_negative_ts',
