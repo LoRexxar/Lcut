@@ -9,6 +9,7 @@ export const xiaohongshu: CreatorSite = {
   risk: '.slide-verify,[class*="captcha-modal"]',
   login: '.login-container,.login-box',
   button: '发布',
+  scheduleLabels: ['定时发布', '定时发表'],
   cookie: ['web_session', 'access-token-creator'],
   responseOrigins: ['https://edith.xiaohongshu.com'],
   receipt: '^https://(?:www\\.)?xiaohongshu\\.com/(?:explore|discovery/item)/([a-fA-F0-9]+)',

@@ -1,6 +1,6 @@
-import type { Copy } from '../../../shared/ipc/publish'
+import type { Copy, Delivery } from '../../../shared/ipc/publish'
 export type Profile = { uid: string; nickname: string }
-export type UploadInput<Options> = Copy & { file: string; cover: string | null; options: Options }
+export type UploadInput<Options> = Copy & Partial<Delivery> & { file: string; cover: string | null; options: Options }
 export interface PlatformUploader<Options> {
   reserve?(id: number): boolean
   clear?(account: number): Promise<void>
@@ -13,5 +13,6 @@ export interface PlatformUploader<Options> {
     signal: AbortSignal,
     accepted: (id: string, url: string) => void,
     taskId: number,
+    draftSaved?: () => void,
   ): Promise<void>
 }

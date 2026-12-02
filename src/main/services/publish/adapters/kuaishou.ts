@@ -11,6 +11,7 @@ export const kuaishou: CreatorSite = {
   risk: '.captcha-box,#captcha-box',
   login: '[class*="login-panel"],[class*="login-qrcode"]',
   button: '发布',
+  scheduleLabels: ['定时发布', '定时发表'],
   cookie: ['kuaishou.web.cp.api_st', 'kuaishou.server.web_st'],
   receipt: '^https://(?:www\\.)?kuaishou\\.com/short-video/([A-Za-z0-9_-]+)',
   response: '/rest/(?:cp|infra)/[^?]*(?:publishVideo|photo/publish|video/publish)/?$',

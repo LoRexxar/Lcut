@@ -156,7 +156,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 32px;
+  min-height: 34px;
   padding: 5px 12px;
   white-space: nowrap;
   line-height: 1.35;
@@ -190,7 +190,7 @@ button.primary {
   color: var(--inverse);
   background: var(--action);
   border-color: var(--action);
-  min-height: 36px;
+  min-height: 34px;
   font-weight: 600;
 }
 button.primary:hover:not(:disabled) {
@@ -215,7 +215,7 @@ button.sm {
   padding: 4px 9px;
 }
 button.icon {
-  width: 32px;
+  width: 34px;
   padding: 5px;
 }
 button.icon.sm {
@@ -227,7 +227,7 @@ a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-input:not([type='checkbox']):not([type='range']),
+input:where(:not([type='checkbox'],[type='radio'],[type='range'],[type='color'])),
 select,
 textarea {
   display: block;
@@ -708,7 +708,7 @@ main {
   background: var(--soft);
 }
 .segments button {
-  padding: 5px 10px;
+  padding: 3px 9px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
@@ -935,3 +935,10 @@ main {
 .update-proxy .inline { margin-top: 8px; flex-wrap: wrap; }
 .update-proxy input { width: min(260px, 100%); }
 .update-proxy .update-error, .form-error { color: var(--bad); overflow-wrap: anywhere; }
+
+.drawer.drawer-wide { width: min(950px, 96vw); }
+.drawer-body :is(.buttons,.media-row) { min-width: 0; }
+.drawer-body :is(input:not([type="checkbox"]):not([type="radio"]),select,textarea) { max-width: 100%; }
+.settings .row > div:last-child { flex: none; }
+.settings .row :is(code,small), .task :is(code,p), .engine-row :is(code,small) { overflow-wrap: anywhere; }
+.settings .row { gap: 16px; align-items: center; }

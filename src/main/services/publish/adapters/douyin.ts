@@ -9,6 +9,7 @@ export const douyin: CreatorSite = {
   risk: '[id*="captcha_container"],.captcha_verify_container',
   login: '[class*="login-panel"],[class*="qrcode-login"]',
   button: '发布',
+  scheduleLabels: ['定时发布', '预约发布'],
   cookie: ['sessionid', 'sessionid_ss'],
   receipt: '^https://(?:www\\.)?douyin\\.com/video/(\\d+)',
   response: '(?:/web/api/media/aweme/create(?:_v2)?|/aweme/v1/(?:web/)?(?:aweme/)?create)/?$',

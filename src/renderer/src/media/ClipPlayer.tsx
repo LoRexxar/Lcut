@@ -161,7 +161,8 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
           }}
           disabled={!info.url}
         />
-        <div className="buttons">
+        <div className="transport-actions">
+          <div className="buttons transport-playback">
           <button
             disabled={!info.url}
             aria-label={playing ? '暂停' : '播放'}
@@ -182,11 +183,14 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
               </option>
             ))}
           </select>
+          </div>
+          {(mark || onFavorite) && <div className="buttons transport-edit">
           {mark && <>
             <button onClick={() => mark('startMs')}>设入点</button>
             <button onClick={() => mark('endMs')}>设出点</button>
           </>}
           {onFavorite && <button onClick={onFavorite}><Star size={14} /> 收藏当前字幕</button>}
+          </div>}
         </div>
       </div>
     </section>

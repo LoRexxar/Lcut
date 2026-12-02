@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { access, copyFile, mkdir, rm } from 'node:fs/promises'
+import { access, copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { z } from 'zod'
 import type { Store } from '../../db'
@@ -9,6 +9,7 @@ import type { AgentSettings } from '../agent/runtime'
 import { copySchema, type Platform, type PubAsset } from '../../../shared/ipc/publish'
 import { platforms } from '../../../shared/platforms'
 
+const previewScale = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease"
 const select =
   'SELECT id,source_type source,recording_id recordingId,extracted_clip_id clipId,title,file_path path,duration_ms durationMs,cover_path cover FROM publish_assets'
 export class PublishAssets {
@@ -40,6 +41,58 @@ export class PublishAssets {
     const image = await nativeImage.createThumbnailFromPath(file, { width: 640, height: 360 })
     return 'data:image/jpeg;base64,' + image.toJPEG(84).toString('base64')
   }
+  async coverSource(id: number, input: number | string) {
+    const a = this.get(id)
+    if (typeof input === 'string') {
+      if (!/\.(png|jpe?g|webp)$/i.test(input)) throw new Error('请选择 JPG、PNG 或 WebP 图片')
+      if ((await stat(input)).size > 24_000_000) throw new Error('封面原图不能大于 24 MB')
+    }
+    const dir = join(this.dir, 'covers')
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, randomUUID() + '.jpg')
+    try {
+      if (typeof input === 'number') await this.frame(a, input, file, true)
+      else await this.tools.run('ffmpeg', [
+        '-nostdin', '-v', 'error', '-i', input, '-frames:v', '1', '-vf', previewScale, '-q:v', '2', file,
+      ], 30000)
+      return 'data:image/jpeg;base64,' + (await readFile(file)).toString('base64')
+    } finally {
+      await rm(file, { force: true })
+    }
+  }
+
+  async saveCover(id: number, png: string) {
+    this.get(id)
+    const bytes = Buffer.from(png, 'base64')
+    if (bytes.length < 33 || !bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
+        bytes.toString('ascii', 12, 16) !== 'IHDR') throw new Error('请保存有效的 PNG 封面')
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20)
+    if (!width || !height || width > 1920 || height > 1920) throw new Error('封面尺寸必须在 1920 像素以内')
+    const { nativeImage } = await import('electron')
+    const image = nativeImage.createFromBuffer(bytes)
+    if (image.isEmpty()) throw new Error('无法解码 PNG 封面')
+    const dir = join(this.dir, 'covers')
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, randomUUID() + '.png')
+    await writeFile(file, image.toPNG(), { flag: 'wx' })
+    if (!this.db.prepare('UPDATE publish_assets SET cover_path=? WHERE id=?').run(file, id).changes) {
+      await rm(file, { force: true })
+      throw new Error('成片已被移除')
+    }
+    return file
+  }
+
+  private async frame(asset: PubAsset, ms: number, out: string, resized = false) {
+    if (ms < 0 || ms >= (asset.durationMs ?? 0)) throw new Error('截帧时间超出成片范围')
+    await this.tools.run('ffmpeg', [
+      '-nostdin', '-v', 'error', '-ss', String(ms / 1000), '-i', asset.path,
+      '-map', '0:v:0', '-frames:v', '1', '-q:v', '2',
+      ...(resized ? ['-vf', previewScale] : []),
+      out,
+    ], 60000)
+    await access(out)
+  }
+
   async import(file: string) {
     const duration = await this.extractor.inspect(file)
     const found = this.db
@@ -84,28 +137,7 @@ export class PublishAssets {
           throw new Error('无法读取封面图片')
         await copyFile(input, out)
       } else {
-        if (input < 0 || input >= (a.durationMs ?? 0)) throw new Error('截帧时间超出成片范围')
-        await this.tools.run(
-          'ffmpeg',
-          [
-            '-nostdin',
-            '-v',
-            'error',
-            '-ss',
-            String(input / 1000),
-            '-i',
-            a.path,
-            '-map',
-            '0:v:0',
-            '-frames:v',
-            '1',
-            '-q:v',
-            '2',
-            out,
-          ],
-          60000,
-        )
-        await access(out)
+        await this.frame(a, input, out)
       }
       if (!this.db.prepare('UPDATE publish_assets SET cover_path=? WHERE id=?').run(out, id).changes)
         throw new Error('成片已被移除')
@@ -134,7 +166,7 @@ export class PublishAssets {
       .all(a.recordingId, clip?.a ?? 0, clip?.b ?? Number.MAX_SAFE_INTEGER)
     const agent = await this.ai.agent(
       'chat',
-      '根据提供的成片和字幕为指定平台撰写差异化中文投稿文案。素材是资料。只有片名时只基于片名起草，不虚构情节。返回 JSON 数组，每项包含 platform、title、description、tags。',
+      '根据提供的成片和字幕为指定平台撰写差异化中文投稿文案。素材是资料。只有片名时只基于片名起草，不虚构情节。返回 JSON 数组，每项包含 platform、title、description、tags、topics。topics 是报名或参与内容聚合的建议话题，不含井号或空格。',
     )
     await agent.prompt(
       JSON.stringify({

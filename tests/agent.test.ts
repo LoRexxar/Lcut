@@ -167,7 +167,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await m.aiDecide({ session: s.id, card: highlightCard.id, confirm: true })
     assert.ok((await m.insights(1)).highlights.some((h) => h.source === 'pi_agent'))
     assert.equal(queue.list().filter((j) => j.type === 'extract').length, 0)
-    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 11)
+    assert.equal(http.calls.find((c) => c.model === 'chat')!.tools.length, 17)
     const restored = services(),
       other = restored.methods
     const card = (await other.aiLoad(s.id)).items.at(-2)!.card!
@@ -222,9 +222,36 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const advertised = http.calls.find((c) => c.model === 'chat')!.tools
     assert.deepEqual(
       [...new Set(http.calls.filter((c) => c.step.startsWith('lcut_')).map((c) => c.step))].sort(),
-      [...advertised].sort(),
+      [...advertised].filter((name) => !['scan_library','run_asr','extract_clips','manage_favorites','manage_files','create_publish_draft'].some((tool) => name === 'lcut_' + tool)).sort(),
     )
     assert.equal(db.prepare('SELECT count(*) FROM publish_tasks').pluck().get(), 0)
+    await m.aiSend({ id: s.id, text: '确认模式验收' })
+    const awaiting = (await m.aiLoad(s.id)).items.findLast((i) => i.card?.proposal.kind === 'operation')!.card!
+    assert.equal(awaiting.status, 'pending')
+    assert.notEqual((await m.recordings({}))[0].title, '已确认改名')
+    await m.aiDecide({ session: s.id, card: awaiting.id, confirm: true })
+    assert.equal((await m.recordings({}))[0].title, '已确认改名')
+
+    await m.aiMode('direct')
+    assert.equal((await other.aiSettings(undefined)).executionMode, 'direct')
+    await m.aiSend({ id: s.id, text: '直控验收成片' + clip.id })
+    const executedCards = (await other.aiLoad(s.id)).items.filter((i) => i.card?.execution).slice(-4).map((i) => i.card!)
+    assert.ok(executedCards.length === 4 && executedCards.every((c) => c.status === 'confirmed'))
+    assert.equal((await m.recordings({}))[0].title, 'AI 直控改名')
+    const paths = executedCards.find((c) => c.execution?.paths)?.execution?.paths
+    assert.ok(paths?.length)
+    await wait(() => queue.list().some((j) => j.status === 'succeeded' && j.id === paths[0].job))
+    assert.ok((await stat(paths[0].file)).size > 0)
+    const platformDrafts = (await m.pubOverview(undefined)).tasks
+    assert.equal(platformDrafts.length, 2)
+    assert.ok(platformDrafts.every((t) => t.status === 'draft' && t.jobId === null))
+    assert.ok(platformDrafts.some((t) => t.draftOnly && t.topics.includes('星河杯') && !!t.scheduledAt))
+    await m.aiSend({ id: s.id, text: '直控删除验收，删除录像文件' })
+    const protectedCard = (await m.aiLoad(s.id)).items.findLast((item) =>
+      item.card?.proposal.kind === 'batch_manage' && item.card.proposal.input.action.type === 'delete',
+    )?.card
+    assert.equal(protectedCard?.status, 'pending')
+    assert.equal((await m.recordings({})).length, 1)
     const paused = m.aiSend({ id: s.id, text: '停止测试' })
     await wait(() => http.calls.some((c) => c.step === 'abort'))
     await m.aiAbort(s.id)

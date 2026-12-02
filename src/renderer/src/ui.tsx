@@ -48,10 +48,12 @@ export function Drawer({
   title,
   close,
   children,
+  wide = false,
 }: {
   title: string
   close: () => void
   children: ReactNode
+  wide?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
@@ -62,7 +64,7 @@ export function Drawer({
   return (
     <dialog
       ref={ref}
-      className="drawer"
+      className={wide ? 'drawer drawer-wide' : 'drawer'}
       aria-label={title}
       onCancel={close}
       onClick={(e) => {

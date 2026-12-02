@@ -3,6 +3,7 @@ import { clipInputs } from './clips'
 import type { PublicEndpoint } from './media'
 import { batchPlan, dedupePlan, type BatchPreview, type BatchResult } from './management'
 import { endpoint } from './endpoint'
+import { copySchema, publishTarget } from './publish'
 
 const id = z.number().int().positive()
 const ms = z.number().int().nonnegative()
@@ -20,7 +21,6 @@ export const highlightSchema = z
   .refine((h) => h.endMs > h.startMs, '高光出点必须晚于入点')
 import { platforms } from '../platforms'
 export const extractProposal = clipInputs.extract
-  .omit({ directory: true })
   .extend({
     mode: z.enum(['lossless', 'accurate']).default('lossless'),
     subtitles: z.boolean().default(false),
@@ -33,7 +33,7 @@ export const publishProposal = z
     assetId: id.optional(),
     drafts: z
       .array(
-        z.strictObject({
+        copySchema.extend({
           platform: z.enum(Object.keys(platforms) as [keyof typeof platforms, ...(keyof typeof platforms)[]]),
           title,
           description: z.string().trim().min(1).max(4000),
@@ -44,8 +44,41 @@ export const publishProposal = z
       .max(5),
   })
   .refine((x) => new Set(x.drafts.map((d) => d.platform)).size === x.drafts.length, '平台重复')
+export const denoiseConfig = z.object({
+  enabled: z.boolean(),
+  thresholdDb: z.number().int().min(-60).max(-5),
+})
+export type Denoise = z.infer<typeof denoiseConfig>
+export const asrEngine = z.enum(['offline', 'audio', 'cloud'])
+export type AsrEngine = z.infer<typeof asrEngine>
+export const aiExecutionMode = z.enum(['direct', 'confirm'])
+export const revealTarget = z.strictObject({ kind: z.enum(['recording', 'asset', 'extract']), id })
+export const operationInputs = {
+  scan: z.strictObject({ op: z.literal('scan'), directoryId: id.optional() }),
+  asr: z.strictObject({ op: z.literal('asr'), recordingId: id, engine: asrEngine.optional(), denoise: denoiseConfig.optional() }),
+  retry: z.strictObject({ op: z.literal('retry_asr'), recordingId: id.optional() }),
+  favorite: clipInputs.favoriteSave.extend({ op: z.literal('favorite_save') }).strict(),
+  unfavorite: z.strictObject({ op: z.literal('favorite_remove'), id }),
+  rename: z.strictObject({ op: z.literal('rename'), recordingId: id, title }),
+  priority: z.strictObject({ op: z.literal('priority'), directoryId: id, priority: z.number().int().min(-999999).max(999999) }),
+  reveal: revealTarget.extend({ op: z.literal('reveal') }),
+  draft: z.strictObject({ op: z.literal('publish_draft'), asset: id, targets: z.array(publishTarget).min(1).max(25) }),
+}
+export const libraryOperations = z.discriminatedUnion('op', [
+  operationInputs.scan, operationInputs.asr, operationInputs.retry, operationInputs.favorite,
+  operationInputs.unfavorite, operationInputs.rename, operationInputs.priority, operationInputs.reveal, operationInputs.draft,
+])
+export type LibraryOperation = z.infer<typeof libraryOperations>
+export type Execution = {
+  recordingId?: number
+  asset?: number
+  paths?: { job: number; file: string }[]
+  drafts?: number[]
+  message?: string
+}
 export const proposalSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('extract'), input: extractProposal }),
+  z.object({ kind: z.literal('operation'), input: libraryOperations }),
   z.object({ kind: z.literal('pull'), input: pullProposal }),
   z.object({ kind: z.literal('publish'), input: publishProposal }),
   z.object({ kind: z.literal('batch_manage'), input: batchPlan }),
@@ -68,6 +101,7 @@ export type Card = {
     bytes: number
   }[]
   result?: BatchResult
+  execution?: Execution
   snapshot?: string
 }
 export type Highlight = z.infer<typeof highlightSchema> & { id: number; source: string; status: string }
@@ -84,8 +118,6 @@ export type SessionRow = { id: string; title: string }
 export type SessionView = SessionRow & { items: ChatItem[]; busy: boolean; partial: string }
 export type AgentEvent = { id: string; partial?: string }
 const session = z.uuid()
-export const asrEngine = z.enum(['offline', 'audio', 'cloud'])
-export type AsrEngine = z.infer<typeof asrEngine>
 export const engineMode = z.enum(['off', ...asrEngine.options])
 const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().min(1).max(500) })
 export type ModelChoice = z.infer<typeof choice>
@@ -123,6 +155,8 @@ export const agentInputs = {
     autoSummary: z.boolean().optional(),
   }),
   aiSettings: z.undefined(),
+  aiMode: aiExecutionMode,
+  aiReveal: revealTarget,
   aiSaveSettings: z.object({
     chat: endpoint,
     background: endpoint,
@@ -151,6 +185,7 @@ export type AiSettings = {
   autoAsr: z.infer<typeof engineMode>
   defaultAsr: AsrEngine
   autoSummary: boolean
+  executionMode: z.infer<typeof aiExecutionMode>
 }
 export interface AgentResults {
   aiLogin: void
@@ -165,6 +200,8 @@ export interface AgentResults {
   automation: void
   aiDrafts: Card[]
   aiSettings: AiSettings
+  aiMode: void
+  aiReveal: void
   aiSaveSettings: void
   aiList: SessionRow[]
   aiCreate: SessionRow

@@ -103,14 +103,6 @@ export function SearchPreview({
       <section className="preview-wave">
         <div className="media-row">
           <h3><AudioLines size={17} /> 音量波形</h3>
-          <label className="preview-noise">
-            <input type="checkbox" role="switch" checked={denoise} disabled={!info?.url}
-              onChange={(e) => {
-                seek(current.current)
-                setFilterThreshold(threshold)
-                setDenoise(e.target.checked)
-              }} /> 智能去背景音
-          </label>
         </div>
         <div className="waveform-tools">
           <label>分贝阈值
@@ -127,6 +119,14 @@ export function SearchPreview({
           </label>
           <Segments label="波形筛选" value={mode} change={setMode}
             choices={[[ 'all', '全部波形' ], ['voice', '高亮说话区'], ['background', '筛选背景音区']]} />
+          <label className="preview-noise">
+            <input type="checkbox" role="switch" checked={denoise} disabled={!info?.url}
+              onChange={(e) => {
+                seek(current.current)
+                setFilterThreshold(threshold)
+                setDenoise(e.target.checked)
+              }} /> 智能去背景音
+          </label>
         </div>
         {data ? <>
           <Waveform data={data} threshold={threshold} mode={mode} now={now} start={cue.startMs} end={cue.endMs} seek={seek} />

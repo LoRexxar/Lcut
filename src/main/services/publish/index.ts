@@ -2,7 +2,7 @@ import { access } from 'node:fs/promises'
 import type { Store } from '../../db'
 import type { Job } from '../../../shared/ipc'
 import type { Params } from '../../../shared/ipc/media'
-import type { BiliOptions, Ledger, Platform } from '../../../shared/ipc/publish'
+import { defaultDelivery, type BiliOptions, type Delivery, type Ledger, type Platform } from '../../../shared/ipc/publish'
 import type { PublishAssets } from './assets'
 import type { Accounts } from './accounts'
 import type { JobQueue } from '../queue'
@@ -18,6 +18,7 @@ export const defaultBili: BiliOptions = {
   limit: 3,
   dtime: null,
 }
+const draftUncertain = '请在创作者后台核对草稿，核对后可标记为已存草稿'
 const uncertain = '投稿结果待核对，请到创作中心确认是否已收稿，再决定是否重新提交'
 export class Publishing {
   constructor(
@@ -37,11 +38,18 @@ export class Publishing {
       tagsJson: string | null
       extra: string | null
     })[]
-    return rows.map(({ tagsJson, extra, ...r }) => ({
-      ...r,
-      tags: JSON.parse(tagsJson ?? '[]') as string[],
-      bili: { ...defaultBili, ...JSON.parse(extra ?? '{}') } as BiliOptions,
-    }))
+    return rows.map(({ tagsJson, extra, ...r }) => {
+      const { delivery, topics, ...bili } = JSON.parse(extra ?? '{}') as Partial<BiliOptions> & {
+        delivery?: Delivery; topics?: string[]
+      }
+      return {
+        ...r,
+        tags: JSON.parse(tagsJson ?? '[]') as string[],
+        topics: topics ?? [],
+        bili: { ...defaultBili, ...bili },
+        ...(delivery ?? { ...defaultDelivery, scheduledAt: r.platform === 'bilibili' && bili.dtime ? bili.dtime * 1000 : null }),
+      }
+    })
   }
   task(id: number) {
     const t = this.list(id)[0]
@@ -61,6 +69,11 @@ export class Publishing {
         seen.add(key)
         const account = t.account === null ? null : this.accounts.get(t.account)
         if (account && account.platform !== t.platform) throw new Error('账号平台不匹配')
+        const delivery = t.delivery ?? x.delivery ?? {
+          ...defaultDelivery,
+          scheduledAt: t.platform === 'bilibili' && x.bili.dtime ? x.bili.dtime * 1000 : null,
+        }
+        this.validateDelivery(t.platform, delivery)
         const fields = [
           x.asset,
           t.account,
@@ -70,7 +83,7 @@ export class Publishing {
           t.copy.description,
           JSON.stringify(t.copy.tags),
           a.cover,
-          JSON.stringify(x.bili),
+          JSON.stringify({ ...x.bili, dtime: null, delivery, topics: t.copy.topics ?? [] }),
         ]
         let id: number
         if (x.edit) {
@@ -101,20 +114,34 @@ export class Publishing {
       }),
     )()
   }
+  private validateDelivery(platform: Platform, delivery: Delivery) {
+    if (delivery.scheduledAt !== null && delivery.scheduledAt <= Date.now())
+      throw new NeedsAction('定时发布时间必须晚于当前时间')
+    if (platform === 'bilibili' && delivery.scheduledAt !== null && delivery.scheduledAt <= Date.now() + 14400000)
+      throw new NeedsAction('B站定时投稿须至少提前四小时')
+  }
+
+  private uploadOptions(t: Ledger) {
+    return { ...t.bili, dtime: t.scheduledAt === null ? null : Math.floor(t.scheduledAt / 1000) }
+  }
+
   submit(id: number, reviewed = false) {
     return this.db.transaction(() => {
       const t = this.task(id)
       if (t.status === 'needs_user_action' && !reviewed) throw new NeedsAction(uncertain)
       if (!['draft', 'failed', 'needs_user_action'].includes(t.status)) throw new Error('此任务不可重复提交')
+      this.validateDelivery(t.platform, t)
+      if (t.platform === 'bilibili' && t.draftOnly)
+        throw new NeedsAction('B站仅支持直接或定时投稿。请在B站创作中心手动保存草稿')
       if (!t.account || this.accounts.isBusy(t.account) || this.accounts.get(t.account).auth !== 'valid')
         throw new Error('请先完成目标账号登录与体检')
       if (t.platform === 'bilibili')
-        uploadArgs({ ...t, options: t.bili, file: this.assets.get(t.asset).path, cover: null })
+        uploadArgs({ ...t, options: this.uploadOptions(t), file: this.assets.get(t.asset).path, cover: null })
       this.closeHeld(id)
       const job = this.queue().enqueue('publish', { id }, 2)
       this.db
-        .prepare("UPDATE publish_tasks SET status='queued',job_id=?,error_message=NULL WHERE id=?")
-        .run(job, id)
+        .prepare("UPDATE publish_tasks SET status='queued',job_id=?,cover_path=?,error_message=NULL WHERE id=?")
+        .run(job, this.assets.get(t.asset).cover, id)
       return job
     })()
   }
@@ -139,9 +166,25 @@ export class Publishing {
   }
   record(id: number, remote: string, url: string) {
     const t = this.task(id)
-    if (t.status !== 'needs_user_action') throw new Error('仅可登记待核对作品')
+    if (t.status !== 'needs_user_action' || t.draftOnly) throw new Error('仅可登记待核对作品')
     this.accept(id, t.jobId!, remote, workUrl(t.platform, url))
     this.closeHeld(id)
+  }
+  draftSaved(id: number) {
+    const t = this.task(id)
+    if (!t.draftOnly || t.status !== 'needs_user_action' || t.jobId === null)
+      throw new Error('仅可标记待核对的平台草稿')
+    this.acceptDraft(id, t.jobId)
+    this.closeHeld(id)
+  }
+
+  private acceptDraft(id: number, job: number) {
+    this.db.transaction(() => {
+      const result = this.db.prepare(
+        "UPDATE publish_tasks SET status='draft_saved',error_message=NULL WHERE id=? AND job_id=? AND status IN ('uploading','needs_user_action')",
+      ).run(id, job)
+      if (result.changes) this.queue().completeReviewed(job)
+    })()
   }
   private accept(id: number, job: number, remote: string, url: string) {
     this.db.transaction(() => {
@@ -167,7 +210,7 @@ export class Publishing {
         .run(uncertain)
       this.db
         .prepare(
-          "UPDATE jobs SET status='succeeded',progress=100 WHERE status IN ('running','pending') AND id IN (SELECT job_id FROM publish_tasks WHERE status='published')",
+          "UPDATE jobs SET status='succeeded',progress=100 WHERE status IN ('running','pending') AND id IN (SELECT job_id FROM publish_tasks WHERE status IN ('published','draft_saved'))",
         )
         .run()
     })()
@@ -175,11 +218,14 @@ export class Publishing {
   async run(job: Job, progress: (n: number) => void, signal: AbortSignal) {
     const { id, plugin = null } = JSON.parse(job.payloadJson),
       t = this.task(id)
-    if (t.status === 'published') return
+    if (t.status === 'published' || t.status === 'draft_saved') return
     if (t.jobId !== job.id || t.status !== 'queued') throw new NeedsAction('请在作品台账检查当前任务')
     let sending = false,
       accepted = false
     try {
+      this.validateDelivery(t.platform, t)
+      if (t.platform === 'bilibili' && t.draftOnly)
+        throw new NeedsAction('B站请在创作中心手动保存草稿')
       if (plugin) throw new NeedsAction('旧版本投稿需核对后重新提交')
       if (!t.account || this.accounts.get(t.account).auth !== 'valid')
         throw new NeedsAction('目标账号需要重新登录')
@@ -192,18 +238,21 @@ export class Publishing {
       signal.throwIfAborted()
       this.set(id, 'uploading')
       sending = true
-      const input = { ...t, options: t.bili, file: a.path, cover }
+      const input = { ...t, options: this.uploadOptions(t), file: a.path, cover }
       const receipt = (remote: string, url: string) => {
         accepted = true
         this.accept(id, job.id, remote, url)
       }
-      await this.adapter(t.platform).upload(t.account, input, progress, signal, receipt, id)
+      await this.adapter(t.platform).upload(t.account, input, progress, signal, receipt, id, () => {
+        accepted = true
+        this.acceptDraft(id, job.id)
+      })
     } catch (e) {
       if (accepted) throw new NeedsAction('平台已收稿，本地清理出错，请检查临时目录')
       const msg = e instanceof Error ? e.message : String(e)
       if (e instanceof NeedsAction || (signal.aborted && sending)) {
-        this.set(id, 'needs_user_action', signal.aborted ? uncertain : msg)
-        throw new NeedsAction(signal.aborted ? uncertain : msg)
+        this.set(id, 'needs_user_action', signal.aborted ? (t.draftOnly ? draftUncertain : uncertain) : msg)
+        throw new NeedsAction(signal.aborted ? (t.draftOnly ? draftUncertain : uncertain) : msg)
       }
       if (!signal.aborted) this.set(id, job.attempts < job.maxAttempts ? 'queued' : 'failed', msg)
       throw e

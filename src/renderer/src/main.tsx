@@ -302,6 +302,7 @@ function Tasks({
 }
 
 function App() {
+  const [publishDraft, setPublishDraft] = useState<number>()
   const [agentSelection, setAgentSelection] = useState<RecordingSelection[]>([])
   const [page, setPage] = useState<Page>('系统状态概览')
   const content = useRef<HTMLDivElement>(null)
@@ -400,7 +401,7 @@ function App() {
                   key={name}
                   aria-label={name}
                   aria-current={name === page ? 'page' : undefined}
-                  onClick={() => setPage(name)}
+                  onClick={() => { setPublishDraft(undefined); setPage(name) }}
                 >
                   <Icon size={17} />
                   {name}
@@ -635,11 +636,13 @@ function App() {
                 const job = jobs.find((j) => j.id === id)
                 return job ? labels[job.status as keyof typeof labels] : ''
               }}
+              jobReady={(id) => jobs.some((job) => job.id === id && job.status === 'succeeded')}
+              publish={(id) => { setPublishDraft(id); setPage('多平台发布') }}
               tasks={() => setPage('任务中心')}
               clip={viewClip}
             />
           )}
-          {page === '多平台发布' && <PublishPage jobs={jobs} viewClip={viewClip} />}
+          {page === '多平台发布' && <PublishPage jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}
         </div>
       </main>
       <Toasts />

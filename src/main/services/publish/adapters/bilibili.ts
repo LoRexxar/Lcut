@@ -29,6 +29,7 @@ const units: Record<string, number> = {
 }
 const amount = /(\d+(?:\.\d+)?)\s*(B|[KMGT]i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*(B|[KMGT]i?B)/g
 export function uploadArgs(input: UploadInput<BiliOptions>) {
+  if (input.draftOnly) throw new NeedsAction('B站不支持自动保存平台草稿，请在创作中心手动保存')
   const b = input.options
   if (b.dtime !== null && (b.dtime <= Date.now() / 1000 + 14400 || String(b.dtime).length !== 10))
     throw new NeedsAction('定时发布需使用距离当前超过四小时的时间，请调整草稿')
@@ -42,7 +43,7 @@ export function uploadArgs(input: UploadInput<BiliOptions>) {
     '--tid',
     String(b.tid),
     '--tag',
-    input.tags.join(','),
+    [...new Set([...input.tags, ...(input.topics ?? [])])].join(','),
     '--copyright',
     String(b.copyright),
     '--limit',

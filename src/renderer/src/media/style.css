@@ -442,9 +442,6 @@ legend {
 .transport select {
   padding-right: 26px;
 }
-.transport .buttons button:nth-last-child(2) {
-  margin-left: auto;
-}
 .clip-track {
   position: relative;
   height: 5px;
@@ -900,4 +897,55 @@ legend {
   .recordings.list .recording { grid-template-columns: 34px 96px minmax(0, 1fr) 154px; }
   .recordings.list footer { flex-wrap: wrap; }
   .preview-columns { grid-template-columns: minmax(0, 1.5fr) minmax(130px, 1fr); }
+}
+
+.transport-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; }
+.transport-actions .buttons { flex-wrap: nowrap; }
+.transport-actions :is(button,select) { min-height: 28px; }
+.transport-edit { padding-left: 9px; border-left: 1px solid var(--line); }
+.library-filters { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(106px, .41fr) minmax(100px, .35fr) minmax(116px, .41fr) minmax(110px, .4fr) auto; }
+.library-filters > *, .library-filters .search-input, .library-filters input[aria-label="主播"] { width: 100%; max-width: none; }
+.library-filters .segments { width: auto; margin-left: 0; white-space: nowrap; flex-wrap: nowrap; }
+.library-selection.media-row { padding: 0; min-height: 0; }
+.recordings.small footer { min-height: 42px; flex-wrap: nowrap; justify-content: flex-end; }
+.recordings.small .retry-asr { width: 28px; flex: none; padding: 0; }
+.recordings.small .retry-asr span { display: none; }
+.recordings.small footer .ghost { margin-right: auto; }
+.clip-fields.media-form { grid-template-columns: minmax(0, 1fr) 106px 106px auto; gap: 10px; align-items: end; }
+.search-form > .search-input { min-width: 0; }
+.search-form .search-input input { width: 100%; }
+.search-form .segments { flex-wrap: nowrap; }
+.preview-context { display: flex; flex-direction: column; align-items: start; }
+.waveform-tools .segments { margin-left: auto; }
+.media-form > :is(label,fieldset), .media-form fieldset > label { min-width: 0; }
+.media-form .wide, .media-form label:has(textarea) { grid-column: 1/-1; }
+.publish-grid { grid-template-columns: minmax(270px,.88fr) minmax(0,1.3fr); }
+.publish-grid > * { min-width: 0; }
+.publish-topics { display: grid; gap: 6px; min-width: 0; }
+.publish-topics .tags { flex-wrap: wrap; }
+.publish-topics button { color: var(--accent); background: var(--accent-bg); }
+.delivery-fields > .buttons { justify-content: start; gap: 6px 15px; }
+.delivery-fields > .buttons label { display: flex; gap: 6px; align-items: center; }
+.publish-grid .delivery-fields input[type="checkbox"] { width: 16px; height: 16px; flex: none; }
+.cover-edit { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); gap: 20px; align-items: start; }
+.cover-edit-stage { display: grid; grid-template-columns: minmax(0,1fr); min-width: 0; overflow: hidden; justify-items: center; gap: 10px; background: var(--soft); padding: 10px; border-radius: 10px; position: sticky; top: 0; }
+.cover-edit-stage canvas { max-width: 100%; max-height: min(62vh, 570px); width: auto; height: auto; border-radius: 7px; }
+.cover-edit .cover-time { flex-wrap: nowrap; width: 100%; align-self: stretch; }
+.cover-edit .media-form .cover-time input[type="number"] { width: 84px; flex: none; }
+.cover-edit .media-form .cover-time input[type="range"] { width: 0; min-width: 70px; flex: 1; }
+.cover-edit .media-form > label { gap: 4px; }
+.ledger-row .grow > small { display: block; }
+@media (max-width: 1160px) {
+  .library-filters { grid-template-columns: minmax(220px, 1fr) repeat(4,minmax(92px,.41fr)) auto; }
+  .library-filters :is(select,input) { padding-inline-start: 8px; }
+}
+@media (max-width: 1000px) {
+  .library-filters { display: flex; flex-wrap: wrap; }
+  .library-filters > :is(input,select) { flex: 1 1 90px; width: auto; }
+  .library-filters .search-input { flex: 1 1 220px; min-width: 220px; }
+  .library-filters .segments { margin-left: auto; }
+}
+@media (max-width: 800px) {
+  .publish-grid, .cover-edit { grid-template-columns: 1fr; }
+  .cover-edit-stage { position: static; }
 }

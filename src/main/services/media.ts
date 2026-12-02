@@ -225,6 +225,7 @@ export function createMedia(
     queue,
     (id) => schedule('pull', { action: 'pull', id }),
     management,
+    () => methods,
   )
   const sessions = new PiSessions(dataDir, aiSettings, agentTools, (e) =>
     window()?.webContents.send('agent-changed', e),
@@ -396,6 +397,17 @@ export function createMedia(
       return r.canceled ? null : assets.import(r.filePaths[0])
     },
     pubCoverPreview: (id) => assets.preview(id),
+    pubCoverSave: ({ asset, png }) => assets.saveCover(asset, png),
+    pubDraftSaved: (id) => publisher.draftSaved(id),
+    async pubCoverSource({ asset, ms }) {
+      if (ms !== undefined) return assets.coverSource(asset, ms)
+      const r = await dialog.showOpenDialog(window(), {
+        title: '导入封面底图',
+        properties: ['openFile'],
+        filters: [{ name: '封面图片', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+      })
+      return r.canceled ? null : assets.coverSource(asset, r.filePaths[0])
+    },
     async pubCover({ asset, ms }) {
       if (ms !== undefined) return assets.cover(asset, ms)
       const r = await dialog.showOpenDialog(window(), {
@@ -469,6 +481,14 @@ export function createMedia(
     },
     aiDrafts: () => agentTools.drafts(),
     aiSettings: () => aiSettings.public(),
+    aiMode: (mode) => { aiSettings.executionMode(mode) },
+    async aiReveal({ kind, id }) {
+      const job = kind === 'extract' ? db.prepare("SELECT payload_json FROM jobs WHERE id=? AND type='extract' AND status='succeeded'").pluck().get(id) as string | undefined : undefined
+      const path = kind === 'asset' ? assets.get(id).path : kind === 'recording' ? await library.source(id, false) : job ? (JSON.parse(job) as ClipJob).file : null
+      if (!path) throw new Error('没有可在资源管理器中打开的本地文件')
+      await access(path)
+      shell.showItemInFolder(path)
+    },
     aiSaveSettings: (input) => aiSettings.save(input),
     aiSummary: queueSummary,
     insights: (id) => insights.get(id),

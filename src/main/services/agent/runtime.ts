@@ -7,7 +7,7 @@ import type { AiSettings, Catalog, ProviderLogin } from '../../../shared/ipc/age
 import type { Params } from '../../../shared/ipc/media'
 
 type Role = 'chat' | 'background'
-type Saved = Omit<AiSettings, Role> & Record<Role, { baseUrl: string; model: string }>
+type Saved = Omit<AiSettings, Role | 'executionMode'> & Record<Role, { baseUrl: string; model: string }>
 const defaults: Saved = {
   chat: { baseUrl: '', model: '' },
   background: { baseUrl: '', model: '' },
@@ -32,13 +32,18 @@ export class AgentSettings {
       defaultAsr: previous.defaultAsr ?? (previous.autoAsr === 'off' ? 'offline' : previous.autoAsr),
     }
   }
+  executionMode(mode?: AiSettings['executionMode']): AiSettings['executionMode'] {
+    if (mode) this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('agent_mode',?)").run(mode)
+    return this.db.prepare("SELECT value FROM media_settings WHERE key='agent_mode'").pluck().get() === 'direct'
+      ? 'direct' : 'confirm'
+  }
   public(): AiSettings {
     const prefs = this.read()
     const endpoint = (r: Role) => ({
       ...prefs[r],
       hasKey: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('ai.' + r),
     })
-    return { ...prefs, chat: endpoint('chat'), background: endpoint('background') }
+    return { ...prefs, chat: endpoint('chat'), background: endpoint('background'), executionMode: this.executionMode() }
   }
   save(input: Params<'aiSaveSettings'>) {
     this.loading = undefined

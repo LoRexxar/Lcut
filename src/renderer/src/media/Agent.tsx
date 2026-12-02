@@ -13,9 +13,9 @@ import {
   Download,
   FileText,
 } from 'lucide-react'
-import { Pill, Empty } from '../ui'
+import { Pill, Empty, Segments } from '../ui'
 import { useEffect, useRef, useState } from 'react'
-import type { AiSettings, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
+import type { LibraryOperation, AiSettings, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
 import { platforms } from '../../../shared/platforms'
 import { media, useActions } from './common'
 import { preciseTime } from './ClipPlayer'
@@ -75,6 +75,7 @@ const actionName = {
   highlights: '高光草案',
   batch_manage: '批量治理草案',
   dedupe_cleanup: '去重清理草案',
+  operation: '工作台操作',
 }
 const confirmation = {
   extract: '确认提取',
@@ -83,9 +84,34 @@ const confirmation = {
   highlights: '保存高光',
   batch_manage: '确认执行',
   dedupe_cleanup: '确认清理',
+  operation: '确认执行',
 }
 
-type Links = { jobStatus: (id: number) => string; tasks: () => void; clip: (id: number, ms?: number) => void }
+const operations: Record<LibraryOperation['op'], string> = {
+  scan: '扫描录像目录', asr: '转写字幕', retry_asr: '重试失败的转写',
+  favorite_save: '保存收藏', favorite_remove: '移除收藏记录',
+  rename: '重命名录像', priority: '调整目录优先级', reveal: '打开所在目录', publish_draft: '创建多平台草稿',
+}
+function OperationDetails({ input }: { input: LibraryOperation }) {
+  switch (input.op) {
+    case 'rename': return <p>新标题 · {input.title}</p>
+    case 'scan': return <p>{input.directoryId ? '目录 #' + input.directoryId : '所有已启用目录'}</p>
+    case 'priority': return <p>目录 #{input.directoryId} · 优先级 {input.priority}</p>
+    case 'asr': return <p>{input.engine ?? '默认语音引擎'}{input.denoise?.enabled ? ' · 降噪 ' + input.denoise.thresholdDb + ' dBFS' : ''}</p>
+    case 'retry_asr': return <p>{input.recordingId ? '指定录像' : '全部失败项'}</p>
+    case 'favorite_save': return <p>{input.range.title} · {preciseTime(input.range.startMs)}–{preciseTime(input.range.endMs)}</p>
+    case 'favorite_remove': return <p>收藏 #{input.id}</p>
+    case 'reveal': return <p>{({ recording: '录像', asset: '成片', extract: '导出任务' })[input.kind]} #{input.id}</p>
+    case 'publish_draft': return <div className="ai-operations">
+      <small>成片 #{input.asset}</small>
+      {input.targets.map((t, i) => <div key={i}>
+        <b>{platforms[t.platform]} · {t.copy.title}</b>
+        <small>{[...(t.copy.topics ?? []).map((topic) => '#' + topic), ...(t.delivery?.scheduledAt ? [new Date(t.delivery.scheduledAt).toLocaleString()] : []), ...(t.delivery?.draftOnly ? ['仅上传为草稿'] : [])].join(' · ')}</small>
+      </div>)}
+    </div>
+  }
+}
+type Links = { jobStatus: (id: number) => string; jobReady: (id: number) => boolean; tasks: () => void; clip: (id: number, ms?: number) => void; publish: (id: number) => void }
 function ProposalCard({
   card,
   decide,
@@ -98,8 +124,11 @@ function ProposalCard({
   copy: (s: string) => void
 }) {
   const p = card.proposal
-  const risk = p.kind === 'dedupe_cleanup' || (p.kind === 'batch_manage' && p.input.action.type === 'delete')
-  const recordingId = 'recordingId' in p.input ? p.input.recordingId : undefined
+  const risk = p.kind === 'dedupe_cleanup' || (p.kind === 'batch_manage' && ['delete', 'evict'].includes(p.input.action.type))
+  const recordingId = card.execution?.recordingId ?? ('recordingId' in p.input ? p.input.recordingId : undefined)
+  const { act } = useActions()
+  const title = p.kind === 'operation' ? operations[p.input.op]
+    : card.status === 'confirmed' && p.kind === 'extract' ? '片段导出' : actionName[p.kind]
   return (
     <section className="ai-card">
       <header>
@@ -110,12 +139,20 @@ function ProposalCard({
         ) : (
           <FileText size={17} />
         )}
-        <b>{actionName[p.kind]}</b>
+        <b>{title}</b>
         <Pill tone={card.status === 'pending' ? 'warn' : card.status === 'confirmed' ? 'good' : 'neutral'}>
-          {{ pending: '待确认', confirmed: '已确认', ignored: '已忽略' }[card.status]}
+          {{ pending: '待确认', confirmed: '已执行', ignored: '已忽略' }[card.status]}
         </Pill>
       </header>
       {recordingId !== undefined && <small>录像 #{recordingId}</small>}
+      {p.kind === 'operation' && <OperationDetails input={p.input} />}
+      {card.execution?.message && <p className="execution-result">{card.execution.message}</p>}
+      {card.execution?.paths?.map(({ job, file }) => <div className="execution-file" key={job}>
+        <small>#{job} · {links.jobStatus(job) || '待刷新'}</small>
+        <code>{file}</code>
+        <button className="sm" disabled={!links.jobReady(job)} onClick={() => void act(() => media('aiReveal', { kind: 'extract', id: job }))}>打开所在目录</button>
+      </div>)}
+      {card.execution?.drafts?.map((id) => <button className="sm" key={id} onClick={() => links.publish(id)}>去发布页 · 草稿 #{id}</button>)}
       {p.kind === 'highlights' && <p>{p.input.highlights.map((h) => h.title).join('、')}</p>}
       {p.kind === 'batch_manage' && (
         <>
@@ -198,6 +235,7 @@ function ProposalCard({
           ))}
         </>
       )}
+      {p.kind === 'extract' && p.input.directory && <code>{p.input.directory}</code>}
       {p.kind === 'pull' && <p>将原片拉回本地缓存。</p>}
       {p.kind === 'publish' &&
         p.input.drafts.map((d) => (
@@ -206,14 +244,15 @@ function ProposalCard({
               {platforms[d.platform]} · {d.title}
             </b>
             <p>{d.description}</p>
-            <small>{d.tags.join(' · ')}</small>
+            <small>{[...d.tags, ...(d.topics ?? []).map((topic) => '#' + topic)].join(' · ')}</small>
             <button
-              onClick={() => copy([d.title, d.description, d.tags.map((t) => '#' + t).join(' ')].join('\n'))}
+              onClick={() => copy([d.title, d.description, [...d.tags, ...(d.topics ?? [])].map((t) => '#' + t).join(' ')].join('\n'))}
             >
               复制文案
             </button>
           </section>
         ))}
+      {!!card.jobs.length && !card.execution?.paths && <small>{card.jobs.map((n) => '#' + n + ' ' + (links.jobStatus(n) || '待刷新')).join(' · ')}</small>}
       <div className="buttons">
         {card.status === 'pending' ? (
           <>
@@ -224,8 +263,8 @@ function ProposalCard({
           </>
         ) : (
           card.jobs.length > 0 && (
-            <button onClick={links.tasks}>
-              任务中心 · {card.jobs.map((n) => '#' + n + ' ' + links.jobStatus(n)).join('、')}
+            <button className="sm" onClick={links.tasks}>
+              查看 {card.jobs.length} 项任务
             </button>
           )
         )}
@@ -273,6 +312,25 @@ function Message({ m }: { m: ChatItem }) {
       </div>
     </div>
   )
+}
+function ExecutionMode() {
+  const [mode, set] = useState<AiSettings['executionMode']>('confirm')
+  const { act, busy } = useActions()
+  useEffect(() => {
+    let live = true
+    void act(async () => {
+      const next = await media('aiSettings', undefined)
+      if (live) set(next.executionMode)
+    })
+    return () => { live = false }
+  }, [])
+  return <div className="ai-mode">
+    <small>执行模式</small>
+    <Segments label="执行模式" value={mode}
+      change={(next) => { if (!busy) void act(async () => { await media('aiMode', next); set(next) }) }}
+      choices={[['confirm', '确认后执行'], ['direct', '直接执行']]} />
+    {mode === 'direct' && <small>物理删除与冷释放仍需确认</small>}
+  </div>
 }
 export function AgentPage(links: Links & { selection: RecordingSelection[]; clearSelection: () => void }) {
   const [rows, setRows] = useState<SessionRow[]>([]),
@@ -440,6 +498,7 @@ export function AgentPage(links: Links & { selection: RecordingSelection[]; clea
         <header>
           <h2>{drafts ? '已保存文案' : view?.title || '新会话'}</h2>
           <ModelPicker role="chat" label="对话模型" />
+          <ExecutionMode />
         </header>
         <div
           className="ai-thread"

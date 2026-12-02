@@ -28,6 +28,7 @@ async function run() {
   await fs.writeFile(file, 'video-bytes')
   await fs.writeFile(cover, 'cover-bytes')
   const posts = []
+  const drafts = []
   const server = http.createServer(async (req, res) => {
     const identity = req.headers.cookie?.match(/sessionid=(\w+)/)?.[1]
     if (req.url.startsWith('/signin/')) {
@@ -51,6 +52,13 @@ async function run() {
       res.end(JSON.stringify({ code: 0, data: { item_id: String(700 + posts.length) } }))
       return
     }
+    if (req.url === '/draft') {
+      const parts = []
+      for await (const part of req) parts.push(part)
+      drafts.push({ identity, ...JSON.parse(Buffer.concat(parts)) })
+      res.end('OK')
+      return
+    }
     const name = '<span class="nickname" data-user-id="' + identity + '">' + identity + '</span>'
     if (req.url === '/home') {
       res.end(name)
@@ -58,7 +66,14 @@ async function run() {
     }
     res.end(
       name +
-        `<input type=file accept="video/mp4" id=video><input type=file accept="image/jpeg" id=cover><input placeholder="填写作品标题" id=title><div class=zone-container contenteditable=true id=description></div><button id=publish>发布</button><script>
+        `<input type=file accept="video/mp4" id=video><input type=file accept="image/jpeg" id=cover><input placeholder="填写作品标题" id=title><div class=zone-container contenteditable=true id=description></div><button id=publish>发布</button><button id=schedule>定时发布</button><span id=datebox></span>
+  ${req.url === '/manual-draft' ? '' : '<button id=saveDraft>保存草稿</button>'}<div role=status id=receipt></div><script>
+  schedule.onclick=()=>datebox.innerHTML='<input id=scheduled type=datetime-local>'
+  if(window.saveDraft) saveDraft.onclick=async()=>{
+    await fetch('/draft',{method:'POST',body:JSON.stringify({title:title.value,description:description.textContent,scheduled:window.scheduled?.value,video:await video.files[0].text()})})
+    receipt.textContent='草稿保存成功'
+  }
+
    let verified=false;publish.onclick=async()=>{if(title.value==='人工核对'&&!verified){const v=document.createElement('div');v.className='captcha_verify_container';v.innerHTML='<button id="manual">人工校验</button>';document.body.appendChild(v);manual.onclick=()=>{verified=true;v.remove()};return}
     await fetch('/post',{method:'POST',body:JSON.stringify({title:title.value,description:description.textContent,video:await video.files[0].text(),cover:await cover.files[0].text()})})}
   </script>`,
@@ -149,6 +164,30 @@ async function run() {
     await wait(() => svc.task(manual).status === 'published')
     assert.equal(posts[1].identity, 'beta')
     assert.equal(queue.list().find((j) => j.id === svc.task(manual).jobId).status, 'succeeded')
+    const scheduledAt = Math.floor((Date.now() + 7200000) / 60000) * 60000
+    const [draft] = svc.create({ asset: 1, bili: defaultBili, submit: true, targets: [{
+      ...target('平台草稿', ids[0]), copy: { title: '平台草稿', description: '测试简介', tags: ['创作'], topics: ['赛事'] },
+      delivery: { draftOnly: true, scheduledAt },
+    }] })
+    await wait(() => svc.task(draft).status === 'draft_saved')
+    assert.equal(posts.length, 2)
+    const local = new Date(scheduledAt)
+    assert.deepEqual(drafts, [{
+      identity: 'alpha', title: '平台草稿', description: '测试简介\n#创作 #赛事',
+      scheduled: new Date(scheduledAt - local.getTimezoneOffset()*60000).toISOString().slice(0,16), video: 'video-bytes',
+    }])
+    assert.equal(svc.task(draft).scheduledAt, scheduledAt)
+    assert.equal(svc.task(draft).remoteId, null)
+    const manualDraftWeb = new WebRunner({ ...douyin, home: base + '/home', upload: base + '/manual-draft' }, (id) => accounts.get(id).uid)
+    try {
+      await assert.rejects(manualDraftWeb.upload(ids[0], {
+        file, cover, title: '人工草稿', description: '填写之后交给用户', tags: [], options: defaultBili, draftOnly: true,
+      }, () => {}, new AbortController().signal, () => assert.fail('禁止发布'), 12345), /手动保存草稿/)
+      assert.ok(manualDraftWeb.has(12345))
+      assert.equal(posts.length, 2)
+    } finally {
+      manualDraftWeb.stop()
+    }
     await accounts.remove(ids[0])
     assert.equal((await partition.cookies.get({})).length, 0)
     const reader = new BrowserWindow({ show: false, webPreferences: { session: partition, sandbox: true } })

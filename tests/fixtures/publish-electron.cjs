@@ -1,4 +1,4 @@
-const { app } = require('electron')
+const { app, nativeImage } = require('electron')
 require('tsx/cjs')
 const assert = require('node:assert/strict'),
   fs = require('node:fs/promises'),
@@ -105,11 +105,23 @@ async function verify() {
     const asset = await assets.import(file)
     assert.equal(assets.get(asset).durationMs, 1000)
     await assets.cover(asset, 300)
+    const base = await assets.coverSource(asset, 100)
+    const original = path.join(root, '导入底图.webp')
+    await tools.run('ffmpeg', ['-v', 'error', '-i', file, '-frames:v', '1', original])
+    const imported = await assets.coverSource(asset, original)
+    assert.deepEqual(nativeImage.createFromDataURL(imported).getSize(), { width: 160, height: 96 })
+    const png = nativeImage.createFromDataURL(base).toPNG().toString('base64')
+    const cover = await assets.saveCover(asset, png)
+    assert.equal(assets.get(asset).cover, cover)
+    assert.match(await assets.preview(asset), /^data:image\/jpeg;base64,/)
+    await assert.rejects(assets.saveCover(asset, Buffer.from('不是 PNG').toString('base64')), /PNG/)
+
     const texts = await assets.generate(asset, ['bilibili', 'douyin'])
     assert.deepEqual(
       texts.map((t) => t.platform),
       ['bilibili', 'douyin'],
     )
+    assert.deepEqual(texts[0].topics, ['星河杯'])
     const ids = []
     for (const uid of [103, 107]) {
       await fs.writeFile(path.join(root, 'uid'), String(uid))
@@ -138,8 +150,18 @@ async function verify() {
     const make = (title, account = ids[0]) => ({
       account,
       platform: 'bilibili',
-      copy: { title, description: '简介', tags: ['验收'] },
+      copy: { title, description: '简介', tags: ['验收'], topics: ['星河杯'] },
     })
+    const [draftOnly] = svc.create({ asset, bili, submit: false, targets: [
+      { ...make('仅平台草稿'), delivery: { scheduledAt: Date.now() + 21600000, draftOnly: true } },
+    ] })
+    assert.equal(svc.task(draftOnly).draftOnly, true)
+    assert.deepEqual(svc.task(draftOnly).topics, ['星河杯'])
+    assert.throws(() => svc.submit(draftOnly), /手动保存草稿/)
+    assert.throws(() => svc.create({ asset, bili, submit: true, targets: [
+      { ...make('未来时间不足'), delivery: { scheduledAt: Date.now() + 90000, draftOnly: false } },
+    ] }), /四小时/)
+    assert.equal(queue.list().length, 0)
     queue.start()
     const [one, two, draft] = svc.create({
       asset,
@@ -161,6 +183,9 @@ async function verify() {
     )
     assert.ok(progress.has(25))
     assert.ok(calls[0].args.includes('--dtime'))
+    assert.ok(calls[0].args.includes('验收,星河杯'))
+    assert.equal(svc.task(one).scheduledAt, bili.dtime * 1000)
+    assert.equal(svc.task(draft).scheduledAt, null)
     assert.ok(calls[0].args.includes('验收来源'))
     const [missing] = svc.create({ asset, submit: true, bili, targets: [make('回执缺失')] })
     await wait(() => svc.task(missing).status === 'needs_user_action')

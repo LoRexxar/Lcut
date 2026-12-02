@@ -1,6 +1,6 @@
 import { BatchEditor, DedupePanel, DirectoryPriorities, sizeLabel } from './Management'
 import type { RecordingSelection } from '../../../shared/ipc/management'
-import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, Film, ArrowUpRight, Search } from 'lucide-react'
+import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, RotateCw, Film, ArrowUpRight, Search } from 'lucide-react'
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
 import { NasDirectories, ReplicaPanel } from './Nas'
@@ -485,29 +485,6 @@ export function LibraryPage({
           </button>
         </div>
       </div>
-      <div className="library-selection media-row">
-        <div className="buttons">
-          <button
-            disabled={busy}
-            onClick={() =>
-              void act(async () => {
-                const { offset: _, ...filter } = query
-                const all = await media('librarySelect', filter)
-                choose((prev) => ({ ...prev, ...Object.fromEntries(all.map((r) => [r.id, r])) }))
-                notify('已选中当前筛选下的 ' + all.length + ' 条录像', 'good')
-              })
-            }
-          >
-            全选当前筛选结果
-          </button>
-          {chosen.length > 0 && <button onClick={() => choose({})}>清空选择</button>}
-        </div>
-        {chosen.length > 0 && (
-          <small>
-            {chosen.length} 条已选 · {sizeLabel(chosen.reduce((n, r) => n + (r.size ?? 0), 0))}
-          </small>
-        )}
-      </div>
       {chosen.length > 0 && (
         <div className="bulk-bar" aria-label="批量操作栏">
           <div>
@@ -556,7 +533,7 @@ export function LibraryPage({
           )}
         </Drawer>
       )}
-      <div className="media-filters">
+      <div className="media-filters library-filters">
         <label className="search-input">
           <Search size={16} />
           <input
@@ -631,6 +608,29 @@ export function LibraryPage({
           ]}
         />
       </div>
+      <div className="library-selection media-row">
+        <div className="buttons">
+          <button
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                const { offset: _, ...filter } = query
+                const all = await media('librarySelect', filter)
+                choose((prev) => ({ ...prev, ...Object.fromEntries(all.map((r) => [r.id, r])) }))
+                notify('已选中当前筛选下的 ' + all.length + ' 条录像', 'good')
+              })
+            }
+          >
+            全选当前筛选结果
+          </button>
+          {chosen.length > 0 && <button onClick={() => choose({})}>清空选择</button>}
+        </div>
+        {chosen.length > 0 && (
+          <small>
+            {chosen.length} 条已选 · {sizeLabel(chosen.reduce((n, r) => n + (r.size ?? 0), 0))}
+          </small>
+        )}
+      </div>
       {error && <p role="alert">{error}</p>}
       {selected && (
         <Detail
@@ -674,11 +674,11 @@ export function LibraryPage({
               </div>
             </div>
             <footer>
-              {r.asrStatus === 'failed' && <button className="sm retry-asr" disabled={busy} onClick={() => void act(async () => {
+              {r.asrStatus === 'failed' && <button className="sm retry-asr" aria-label="重试转写" title="重试转写" disabled={busy} onClick={() => void act(async () => {
                 const jobs = await media('retryFailedAsr', r.id)
                 notify(jobs.length ? '已重新安排转写 · 任务 #' + jobs[0] : '该录像已在队列中或不再需要重试')
                 bump((n) => n + 1)
-              })}>重试转写</button>}
+              })}><RotateCw size={13} /><span>重试转写</span></button>}
               <button className="sm ghost" onClick={() => select(r)}>
                 详情
               </button>

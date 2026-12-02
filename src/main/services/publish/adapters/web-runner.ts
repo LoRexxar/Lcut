@@ -21,6 +21,8 @@ export interface CreatorSite {
   login: string
   risk: string
   button: string
+  draftLabels?: string[]
+  scheduleLabels?: string[]
   cookie: string[]
   receipt: string
   response: string
@@ -33,6 +35,7 @@ type Snapshot = {
   video: boolean
   form: boolean
   submit: boolean
+  draftReceipt: boolean
   percent: number | null
   profile: Profile | null
   link: string
@@ -55,6 +58,21 @@ const visible = el => el.getClientRects().length > 0 &&
 const field = selector => all(selector).find(visible)
 const button = label => all('button,[role=button]').find(el => visible(el) &&
   el.textContent.trim() === label && !el.disabled && el.getAttribute('aria-disabled') !== 'true')
+const draftButton = () => (cfg.draftLabels || ['保存草稿', '存草稿', '存为草稿', '保存到草稿箱']).map(button).find(Boolean)
+const draftReceipt = () => all('[role=status],[role=alert],.success,[class*="toast"],[class*="message"]').some(el =>
+  visible(el) && /草稿保存成功|保存草稿成功|已保存(?:至|到)?草稿|草稿已保存|已存入草稿箱/.test(el.textContent))
+function write(el, value) {
+  el.focus()
+  if (el.matches('input,textarea')) {
+    const win = el.ownerDocument.defaultView
+    const proto = el.tagName === 'INPUT' ? win.HTMLInputElement.prototype : win.HTMLTextAreaElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value)
+  } else el.textContent = value
+  el.dispatchEvent(new Event('input', {bubbles: true}))
+  el.dispatchEvent(new Event('change', {bubbles: true}))
+  el.blur()
+  return (el.value ?? el.textContent) === value
+}
 const blocked = () => field(cfg.risk + ',iframe[src*="captcha"],[class*="captcha-dialog"],input[autocomplete="one-time-code"]') ||
   all('[role=dialog],.weui-desktop-dialog').some(el => visible(el) && /安全验证|滑块|短信验证|扫码验证|管理员.*验证|人机验证/.test(el.innerText))
 `
@@ -81,7 +99,7 @@ const editor = field(cfg.description)
 return {
   login: !!field(cfg.login) || /\/(?:login|signin)(?:[/?#]|$)/i.test(location.pathname),
   risk: !!blocked(), video, form: !!editor && (cfg.combined || !!field(cfg.title)),
-  submit: !!button(cfg.button), percent: percent == null ? null : Number(percent),
+  submit: !!button(cfg.button), draftReceipt: draftReceipt(), percent: percent == null ? null : Number(percent),
   profile: nickname ? {nickname, uid: uid || 'name:' + nickname} : null,
   link: success?.querySelector('a[href]')?.href || '', marker: !!name || video || !!editor || !!button('发表视频')
 }
@@ -90,20 +108,36 @@ const fill = String.raw`
 if (blocked()) return false
 const heading = field(cfg.title), editor = field(cfg.description)
 if (!editor || (!cfg.combined && !heading)) return false
-function write(el, value) {
-  el.focus()
-  if (el.matches('input,textarea')) {
-    const win = el.ownerDocument.defaultView
-    const proto = el.tagName === 'INPUT' ? win.HTMLInputElement.prototype : win.HTMLTextAreaElement.prototype
-    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value)
-  } else el.textContent = value
-  el.dispatchEvent(new Event('input', {bubbles: true}))
-  el.dispatchEvent(new Event('change', {bubbles: true}))
-  el.blur()
-  return (el.value ?? el.textContent) === value
-}
-const description = [heading ? '' : input.title, input.description, input.tags.map(tag => '#' + tag).join(' ')]
+const description = [heading ? '' : input.title, input.description, [...new Set([...input.tags, ...input.topics])].map(tag => cfg.platform === 'xiaohongshu' ? '#' + tag + ' ' : '#' + tag).join(' ')]
 return (!heading || write(heading, input.title)) && write(editor, description.filter(Boolean).join('\n'))
+`
+
+const enableSchedule = String.raw`
+if (blocked()) return false
+const fields = () => field('input[type="datetime-local"]') ||
+  (field('input[type="date"]') && field('input[type="time"]'))
+if (!fields()) {
+  const labels = cfg.scheduleLabels || ['定时发布', '定时发表', '定时投稿']
+  const choice = all('label,button,[role=radio],[role=switch]').find(el => visible(el) &&
+    labels.includes(el.textContent.trim()) && !el.disabled)
+  if (!choice) return false
+  if (choice.getAttribute('aria-checked') !== 'true' && !choice.querySelector('input:checked')) choice.click()
+}
+return true
+`
+const setSchedule = String.raw`
+if (blocked()) return false
+const dt = field('input[type="datetime-local"]')
+if (dt) return write(dt, input)
+const date = field('input[type="date"]'), time = field('input[type="time"]')
+return !!date && !!time && write(date, input.slice(0, 10)) && write(time, input.slice(11))
+`
+const verifySchedule = String.raw`
+if (blocked()) return false
+const dt = field('input[type="datetime-local"]')
+if (dt) return dt.value === input
+return field('input[type="date"]')?.value === input.slice(0, 10) &&
+  field('input[type="time"]')?.value === input.slice(11)
 `
 
 export class WebRunner implements PlatformUploader<BiliOptions> {
@@ -203,6 +237,7 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
         video: false,
         form: false,
         submit: false,
+        draftReceipt: false,
         percent: null,
         profile: null,
         link: '',
@@ -314,6 +349,7 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
     signal: AbortSignal,
     accepted: (id: string, url: string) => void,
     task: number,
+    draftSaved?: () => void,
   ) {
     const op = this.create(account, false),
       wc = op.win.webContents,
@@ -367,6 +403,13 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
       })
     }
     const readReceipt = async (s: Snapshot) => {
+      if (input.draftOnly) {
+        if (s.draftReceipt) {
+          draftSaved?.()
+          return true
+        }
+        return false
+      }
       const result = receipt ?? this.receipt(s.link)
       if (result) {
         accepted(result.id, result.url)
@@ -422,7 +465,7 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
       if (!(await this.inject(op, this.site.video, input.file)))
         throw new NeedsAction('视频上传框已变化，请人工选片')
       await wait((s) => s.form, 180000, '尚未找到投稿表单，请在窗口检查上传结果')
-      if (!(await evaluate(fill, { title: input.title, description: input.description, tags: input.tags })))
+      if (!(await evaluate(fill, { title: input.title, description: input.description, tags: input.tags, topics: input.topics ?? [] })))
         throw new NeedsAction('文案未能完整填写，请人工检查')
       if (input.cover) {
         const cover = 'input[type=file][accept*="image"],input[type=file][accept*=".jpg"]'
@@ -436,11 +479,30 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
           )
         }
       }
+      let scheduled = ''
+      if (input.scheduledAt) {
+        const date = new Date(input.scheduledAt)
+        scheduled = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+        if (!(await evaluate(enableSchedule)))
+          throw new NeedsAction('请在验证窗口开启定时发布，并核对时间 ' + scheduled.replace('T', ' '))
+        await delay(450, undefined, { signal: combined })
+        if (!(await evaluate(setSchedule, scheduled)))
+          throw new NeedsAction('请在验证窗口填写定时发布的日期和时间 ' + scheduled.replace('T', ' '))
+      }
       await wait(
-        (s) => s.submit && (s.percent === null || s.percent >= 100),
+        (s) => (input.draftOnly || s.submit) && (s.percent === null || s.percent >= 100),
         1800000,
         '视频上传或处理超时，请人工核对',
       )
+      if (scheduled && !(await evaluate(verifySchedule, scheduled)))
+        throw new NeedsAction('请核对平台上的定时时间 ' + scheduled.replace('T', ' '))
+      if (input.draftOnly) {
+        if (!(await evaluate('const b=draftButton();if(!b||blocked())return false;b.click();return true')))
+          throw new NeedsAction('表单已填写。请在打开的创作窗口手动保存草稿')
+        const result = await wait((s) => s.draftReceipt, 12000, '请确认平台草稿已经保存')
+        await readReceipt(result)
+        return
+      }
       watching = true
       submitted = await evaluate(
         'const b=button(cfg.button);if(!b||blocked())return false;b.click();return true',
@@ -456,7 +518,7 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
       if (signal.aborted || op.win.isDestroyed()) throw new NeedsAction('投稿窗口已关闭，请先核对创作者后台')
       this.held.set(task, op)
       this.show(op)
-      watching = true
+      watching = !input.draftOnly
       // 接管后只观察收稿结果；提交按钮仅由用户操作。
       void (async () => {
         while (!op.closed.signal.aborted) {
@@ -472,6 +534,8 @@ export class WebRunner implements PlatformUploader<BiliOptions> {
       throw new NeedsAction(
         e instanceof NeedsAction
           ? e.message
+          : input.draftOnly
+            ? '请在验证窗口检查视频和文案，再手动保存草稿'
           : submitted
             ? '提交结果未知，请人工核对'
             : '创作者页面无法完成操作，请在验证窗口核对',

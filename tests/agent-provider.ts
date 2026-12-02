@@ -51,6 +51,7 @@ export async function modelEndpoint() {
           title: p.name + ' · ' + request.title,
           description: '成片回顾',
           tags: ['回顾'],
+          topics: ['星河杯'],
         })),
       )
     } else if (!names.length) {
@@ -68,7 +69,21 @@ export async function modelEndpoint() {
         typeof m.content === 'string'
           ? m.content
           : (m.content as { text: string }[]).map((c) => c.text).join('')
-      const turns: [string, unknown][] = prompt.includes('批量治理测试')
+      const turns: [string, unknown][] = prompt.includes('直控验收成片')
+        ? [
+            ['manage_files', { op: 'rename', recordingId: 1, title: 'AI 直控改名' }],
+            ['extract_clips', { recordingId: 1, ranges: [{ title: 'AI 直控片段', startMs: 100, endMs: 950 }] }],
+            ['create_publish_draft', { op: 'publish_draft', asset: Number(/成片(\d+)/.exec(prompt)?.[1]), targets: [
+              { platform: 'douyin', account: null, copy: { title: '直控平台草稿', description: '回顾', tags: ['剪辑'], topics: ['星河杯'] }, delivery: { draftOnly: true, scheduledAt: Date.now() + 3600000 } },
+              { platform: 'xiaohongshu', account: null, copy: { title: '直控平台草稿', description: '回顾', tags: ['剪辑'] } },
+            ] }],
+            ['scan_library', {}],
+          ]
+        : prompt.includes('直控删除验收')
+          ? [['propose_batch_manage', { recordingIds: [1], action: { type: 'delete', mode: 'files' } }]]
+        : prompt.includes('确认模式验收')
+          ? [['manage_files', { op: 'rename', recordingId: 1, title: '已确认改名' }]]
+        : prompt.includes('批量治理测试')
         ? [
             ['query_recordings', { limit: 60, sort: 'newest' }],
             [

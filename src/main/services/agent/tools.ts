@@ -3,9 +3,14 @@ import { z } from 'zod'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
 import { batchPlan, dedupePlan, recordingQuery } from '../../../shared/ipc/management'
 import type { LibraryManagement } from '../library/management'
-import { mediaInputs } from '../../../shared/ipc/media'
+import { mediaInputs, type MediaResults, type Params } from '../../../shared/ipc/media'
+import { defaultBili } from '../publish'
 import {
   extractProposal,
+  operationInputs as ops,
+  type Execution,
+  type LibraryOperation,
+  type AiSettings,
   publishProposal,
   pullProposal,
   proposalSchema,
@@ -39,6 +44,9 @@ function tool<S extends z.ZodType>(
   }
 }
 
+type OperationName = 'scanLibrary' | 'asr' | 'retryFailedAsr' | 'favoriteSave' | 'favoriteRemove' | 'favorites' | 'transcript' | 'aiReveal' | 'pubCreate' | 'setDirectoryPriority' | 'aiSettings'
+type Operations = { [K in OperationName]: (input: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
+
 export class AgentTools {
   constructor(
     readonly insights: RecordingInsights,
@@ -48,12 +56,13 @@ export class AgentTools {
     private queue: () => JobQueue,
     private pull: (id: number) => number,
     private management: LibraryManagement,
+    private methods: () => Operations,
   ) {}
   selection(ids: number[]) {
     return ids.length ? this.management.preview(ids).recordings : []
   }
   private validate(proposal: Proposal) {
-    if (proposal.kind === 'batch_manage' || proposal.kind === 'dedupe_cleanup') return
+    if (proposal.kind === 'batch_manage' || proposal.kind === 'dedupe_cleanup' || proposal.kind === 'operation') return
     const record = this.insights.recording(proposal.input.recordingId)
     if (proposal.kind === 'pull' && record.syncStatus !== 'nas_only')
       throw new Error('此录像当前并非仅存于极空间')
@@ -72,13 +81,72 @@ export class AgentTools {
     )
       throw new Error('成片与录像不匹配')
   }
-  definitions(userText = '') {
+  definitions(userText = '', session = '', mode: AiSettings['executionMode'] = 'confirm') {
     const insights = this.insights
     const propose = (proposal: Proposal) => {
       this.validate(proposal)
       return { id: randomUUID(), proposal, status: 'pending', jobs: [] } satisfies Card
     }
+    const finish = async (card: Card) => {
+      const p = card.proposal
+      const physical = p.kind === 'dedupe_cleanup' ||
+        (p.kind === 'batch_manage' && ['delete', 'evict'].includes(p.input.action.type))
+      return mode === 'direct' && !physical ? this.decide(session, card, true) : card
+    }
+    const action = (input: LibraryOperation) => finish(propose({ kind: 'operation', input }))
+    const extract = (input: Params<'extract'>) => {
+      if (input.directory && !userText.replaceAll('\\', '/').toLowerCase().includes(input.directory.replaceAll('\\', '/').toLowerCase()))
+        throw new Error('自定义导出目录必须由用户在本轮明确指定')
+      return finish(propose({ kind: 'extract', input }))
+    }
     return [
+      tool('scan_library', '扫描指定启用目录或全部启用的本地和极空间录像目录', z.strictObject({ directoryId: id.optional() }),
+        (input) => action({ op: 'scan', ...input })),
+      tool('run_asr', '转写指定录像，可选引擎和降噪；或重试单条或全部失败项', z.union([ops.asr, ops.retry]), action),
+      tool('extract_clips', '按毫秒时间区间或字幕首尾 ID 提取片段。导出目录默认使用应用设置；只可使用用户指定的自定义路径',
+        extractProposal.extend({
+          ranges: extractProposal.shape.ranges.optional(),
+          cues: z.array(z.strictObject({ firstCueId: id, lastCueId: id, title: z.string().trim().max(160).optional() })).max(200).optional(),
+        }).refine((x) => !!x.ranges?.length !== !!x.cues?.length, '请选择时间区间或字幕区间'),
+        async ({ cues, ranges, ...input }) => {
+          if (ranges) return extract({ ...input, ranges })
+          const transcript = await this.methods().transcript(input.recordingId)
+          const byId = new Map(transcript.map((cue) => [cue.id, cue]))
+          return extract({
+            ...input,
+            ranges: cues!.map(({ firstCueId, lastCueId, title }) => {
+              const first = byId.get(firstCueId), last = byId.get(lastCueId)
+              if (!first || !last || first.startMs > last.startMs) throw new Error('字幕不属于当前录像或起止顺序无效')
+              return { startMs: first.startMs, endMs: last.endMs, title: title || first.text.slice(0, 160) }
+            }),
+          })
+        }),
+      tool('manage_favorites', '列出、收藏、移除收藏记录或导出已收藏片段',
+        z.union([
+          ops.favorite, ops.unfavorite,
+          z.strictObject({ op: z.literal('list'), recordingId: id }),
+          z.strictObject({ op: z.literal('export'), id, subtitles: z.boolean().default(false) }),
+        ]),
+        async (input) => {
+          if (input.op === 'favorite_save' || input.op === 'favorite_remove') return action(input)
+          const favorites = await this.methods().favorites(undefined)
+          if (input.op === 'list') return favorites.filter((favorite) => favorite.recordingId === input.recordingId)
+          const favorite = favorites.find((f) => f.id === input.id)
+          if (!favorite) throw new Error('收藏片段不存在')
+          const { recordingId, title, startMs, endMs } = favorite
+          return extract({ recordingId, ranges: [{ title, startMs, endMs }], mode: 'lossless', subtitles: input.subtitles })
+        }),
+      tool('manage_files', '重命名录像标题、调整目录优先级、打开本地文件位置、批量设置元数据、备份、拉取或确认后冷释放',
+        z.union([ops.rename, ops.priority, ops.reveal, z.strictObject({ op: z.literal('batch'), plan: batchPlan })]),
+        async (input) => {
+          if (input.op !== 'batch') return action(input)
+          if (input.plan.action.type === 'delete') throw new Error('删除操作请使用带快照的清理草案工具')
+          const batchPreview = this.management.preview(input.plan.recordingIds)
+          if (!batchPreview.total) throw new Error('所选录像不存在')
+          return finish({ ...propose({ kind: 'batch_manage', input: input.plan }), batchPreview })
+        }),
+      tool('create_publish_draft', '按目标平台和可选账号创建本地投稿草稿。支持标题、简介、标签、话题和定时；此工具不会向平台投稿',
+        ops.draft, action),
       tool(
         'query_recordings',
         '按目录、存储状态、主播、分类、转写状态、关键词、时间和排序查询录像，最多 200 条',
@@ -104,12 +172,12 @@ export class AgentTools {
             throw new Error('只有用户在此轮明确要求删除时才可生成删除草案')
           const batchPreview = this.management.preview(input.recordingIds)
           if (!batchPreview.total) throw new Error('所选录像不存在')
-          return {
+          return finish({
             ...propose({ kind: 'batch_manage', input }),
             batchPreview,
             snapshot:
               input.action.type === 'delete' ? this.management.snapshot(input.recordingIds) : undefined,
-          } satisfies Card
+          } satisfies Card)
         },
       ),
       tool(
@@ -184,16 +252,15 @@ export class AgentTools {
         'save_highlights',
         '生成高光草案，用户确认后保存，评分 0 至 100',
         z.strictObject({ recordingId: id, highlights: candidates.min(1) }),
-        (input) => propose({ kind: 'highlights', input }),
+        (input) => finish(propose({ kind: 'highlights', input })),
       ),
-      tool('propose_extract_clips', '生成需用户确认的片段提取草案，默认无损', extractProposal, (input) =>
-        propose({ kind: 'extract', input }),
+      tool('propose_extract_clips', '生成需用户确认的片段提取草案，默认无损', extractProposal, extract,
       ),
       tool('propose_nas_pull', '生成需用户确认的极空间拉回草案', pullProposal, (input) =>
-        propose({ kind: 'pull', input }),
+        finish(propose({ kind: 'pull', input })),
       ),
       tool('propose_publish_drafts', '按所选平台生成差异化文案草案，供用户保存', publishProposal, (input) =>
-        propose({ kind: 'publish', input }),
+        finish(propose({ kind: 'publish', input })),
       ),
     ]
   }
@@ -208,13 +275,48 @@ export class AgentTools {
       jobs: [],
     }))
   }
+  private async execute(op: LibraryOperation): Promise<{ jobs?: number[]; execution: Execution }> {
+    const m = this.methods()
+    switch (op.op) {
+      case 'scan': return { jobs: await m.scanLibrary(op.directoryId), execution: { message: '已加入目录扫描' } }
+      case 'asr': {
+        const engine = op.engine ?? (await m.aiSettings(undefined)).defaultAsr
+        return { jobs: [await m.asr({ id: op.recordingId, engine, denoise: op.denoise })], execution: { recordingId: op.recordingId, message: '已加入字幕转写' } }
+      }
+      case 'retry_asr':
+        return { jobs: await m.retryFailedAsr(op.recordingId), execution: { recordingId: op.recordingId, message: '已处理失败转写请求' } }
+      case 'favorite_save':
+        return { execution: { recordingId: op.recordingId, message: '已保存收藏 #' + await m.favoriteSave({ recordingId: op.recordingId, range: op.range }) } }
+      case 'favorite_remove':
+        await m.favoriteRemove(op.id)
+        return { execution: { message: '已移除收藏记录 #' + op.id } }
+      case 'rename':
+        if (!this.insights.db.prepare('UPDATE recordings SET title=? WHERE id=?').run(op.title, op.recordingId).changes)
+          throw new Error('录像不存在')
+        return { execution: { recordingId: op.recordingId, message: '已更新录像标题' } }
+      case 'priority':
+        await m.setDirectoryPriority({ id: op.directoryId, priority: op.priority })
+        return { execution: { message: '已更新目录优先级' } }
+      case 'reveal':
+        await m.aiReveal({ kind: op.kind, id: op.id })
+        return { execution: { message: '已在资源管理器中打开文件位置' } }
+      case 'publish_draft':
+        return { execution: {
+          asset: op.asset,
+          drafts: await m.pubCreate({ asset: op.asset, targets: op.targets, submit: false, bili: defaultBili }),
+          message: '已创建发布草稿',
+        } }
+    }
+  }
   decision(session: string, card: Card): Card {
     const row = this.insights.db
       .prepare('SELECT status,jobs,result FROM agent_decisions WHERE session=? AND card=?')
       .get(session, card.id) as { status: Card['status']; jobs: string; result: string | null } | undefined
     if (!row) return card
-    const result = row.result ? (JSON.parse(row.result) as Card['result']) : undefined
-    return { ...card, status: row.status, jobs: [...JSON.parse(row.jobs), ...(result?.jobs ?? [])], result }
+    const stored = row.result ? JSON.parse(row.result) as NonNullable<Card['result']> | { execution: Execution } : undefined
+    const result = stored && !('execution' in stored) ? stored : undefined
+    const execution = stored && 'execution' in stored ? stored.execution : card.execution
+    return { ...card, status: row.status, jobs: [...JSON.parse(row.jobs), ...(result?.jobs ?? [])], result, execution }
   }
   async decide(session: string, card: Card, confirm: boolean) {
     const current = this.decision(session, card)
@@ -222,6 +324,7 @@ export class AgentTools {
     const p = proposalSchema.parse(card.proposal)
     if (confirm) this.validate(p)
     const jobs = confirm && p.kind === 'extract' ? await this.extractor.plan(p.input) : null
+    const performed = confirm && p.kind === 'operation' ? await this.execute(p.input) : undefined
     return this.insights.db.transaction(() => {
       const prior = this.decision(session, card)
       if (prior.status !== 'pending') return prior
@@ -241,16 +344,22 @@ export class AgentTools {
             ? this.queue().enqueueBatch('extract', jobs, 1)
             : confirm && p.kind === 'pull'
               ? [this.pull(p.input.recordingId)]
-              : []
-      const result: Card = { ...card, status: confirm ? 'confirmed' : 'ignored', jobs: ids }
+              : performed?.jobs ?? []
+      const execution = performed?.execution ?? (jobs && p.kind === 'extract' ? {
+        recordingId: p.input.recordingId,
+        paths: jobs.map((job, i) => ({ job: ids[i], file: job.file })),
+        message: '已加入片段导出',
+      } : undefined)
+      const result: Card = { ...card, status: confirm ? 'confirmed' : 'ignored', jobs: ids, execution }
       this.insights.db
-        .prepare('INSERT INTO agent_decisions(card,session,status,jobs,draft) VALUES(?,?,?,?,?)')
+        .prepare('INSERT INTO agent_decisions(card,session,status,jobs,draft,result) VALUES(?,?,?,?,?,?)')
         .run(
           card.id,
           session,
           result.status,
           JSON.stringify(ids),
           confirm && p.kind === 'publish' ? JSON.stringify(p.input) : null,
+          execution ? JSON.stringify({ execution }) : null,
         )
       return result
     })()

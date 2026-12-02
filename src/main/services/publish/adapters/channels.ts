@@ -10,6 +10,7 @@ export const channels: CreatorSite = {
   risk: '.weui-desktop-dialog [class*="verify"],iframe[src*="secure_verify"]',
   login: 'iframe[src*="qrconnect"],iframe[src*="login-for-iframe"],img.qrcode',
   button: '发表',
+  scheduleLabels: ['定时发表', '定时发布'],
   cookie: ['sessionid', 'wxuin', 'finderuin'],
   receipt:
     '^https://channels\\.weixin\\.qq\\.com/platform/post/detail\\?(?:[^#]*&)?(?:objectId|id)=([\\w-]+)',

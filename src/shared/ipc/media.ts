@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { publishInputs, type PublishResults } from './publish'
-import { asrEngine, agentInputs, type AgentResults } from './agent'
+import { asrEngine, denoiseConfig, agentInputs, type AgentResults } from './agent'
 import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
 import { managementInputs, recordingFilter, type ManagementResults } from './management'
@@ -8,11 +8,7 @@ import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
-export const denoiseConfig = z.object({
-  enabled: z.boolean(),
-  thresholdDb: z.number().int().min(-60).max(-5),
-})
-export type Denoise = z.infer<typeof denoiseConfig>
+export type { Denoise } from './agent'
 export type Waveform = { durationMs: number; rms: number[]; peak: number[] }
 export const mediaInputs = {
   ...publishInputs,

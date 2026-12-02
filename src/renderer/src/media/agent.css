@@ -1,6 +1,6 @@
 .ai-workbench {
   display: grid;
-  grid-template-columns: 195px minmax(0, 1fr);
+  grid-template-columns: 236px minmax(0, 1fr);
   gap: 0;
   overflow: hidden;
   background: var(--paper);
@@ -255,3 +255,15 @@
   display: block;
   margin: 8px 4px;
 }
+
+.ai-chat > header { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, auto); gap: 8px 14px; padding: 11px 18px; }
+.ai-chat > header h2 { min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-mode { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.ai-mode .segments { flex-wrap: nowrap; }
+.ai-operations { display: grid; gap: 6px; }
+.ai-operations div { display: grid; gap: 3px; }
+.execution-file { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; align-items: center; padding: 7px; background: var(--soft); border-radius: 7px; }
+.execution-file small { grid-column: 1/-1; }
+.execution-result { margin-block: 6px; color: var(--good); }
+.ai-card :is(code,small) { overflow-wrap: anywhere; }
+.ai-selection { width: min(820px, calc(100% - 32px)); margin: 0 auto; }

@@ -1,3 +1,5 @@
+import { CoverEditor } from './CoverEditor'
+import { defaultDelivery } from '../../../shared/ipc/publish'
 import { Image, Film, Sparkles, FileText } from 'lucide-react'
 import { Segments, Pill, PlatformBadge, Empty } from '../ui'
 import { useEffect, useState } from 'react'
@@ -9,6 +11,7 @@ import type {
   Copy,
   Ledger,
   BiliOptions,
+  Delivery,
   Account,
   LoginState,
 } from '../../../shared/ipc/publish'
@@ -16,7 +19,8 @@ import { lines, platforms } from '../../../shared/platforms'
 import { changedJobs, media, time, useActions } from './common'
 const keys = Object.keys(platforms) as Platform[]
 const status = {
-  draft: '草稿',
+  draft: '本地草稿',
+  draft_saved: '已存平台草稿',
   queued: '排队中',
   uploading: '投稿中',
   published: '已发布',
@@ -37,11 +41,12 @@ const sources: Record<string, string> = {
 const defaults: BiliOptions = { tid: 171, copyright: 1, source: '', line: '', limit: 3, dtime: null }
 const blank: Copy = { title: '', description: '', tags: [] }
 type PlatformCopy = Copy & { platform: Platform }
-type FormText = { title: string; description: string; tags: string }
+type FormText = { title: string; description: string; tags: string; topics: string[] }
 const formText = (c: Copy): FormText => ({
   title: c.title,
   description: c.description,
   tags: c.tags.join('，'),
+  topics: c.topics ?? [],
 })
 const toCopy = (f: FormText): Copy => ({
   ...f,
@@ -50,6 +55,48 @@ const toCopy = (f: FormText): Copy => ({
     .map((x) => x.trim())
     .filter(Boolean),
 })
+function Topics({ topics, change }: { topics: string[]; change: (values: string[]) => void }) {
+  const [text, set] = useState('')
+  const add = (value: string) => {
+    change([...new Set([...topics, ...value.split(/[\s,，]+/).map((item) => item.replaceAll('#', '').trim()).filter(Boolean)])].slice(0, 20))
+    set('')
+  }
+  return <div className="wide publish-topics">
+    <label>话题
+      <input value={text} maxLength={80} placeholder="输入 #赛事回顾 后按回车"
+        onChange={(e) => /[,，]/.test(e.target.value) ? add(e.target.value) : set(e.target.value)}
+        onBlur={() => { if (text.trim()) add(text) }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); add(text) }
+        }} />
+    </label>
+    {!!topics.length && <div className="tags">{topics.map((topic) => <button className="sm" key={topic}
+      aria-label={'移除话题 ' + topic} onClick={() => change(topics.filter((x) => x !== topic))}>#{topic} ×</button>)}</div>}
+  </div>
+}
+function localDate(ms: number) {
+  const d = new Date(ms)
+  return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+function DeliveryFields({ value, change, bili }: { value: Delivery; change: (next: Delivery) => void; bili: boolean }) {
+  const earliest = () => Date.now() + (bili ? 14400000 : 0) + 120000
+  return <fieldset className="wide media-form delivery-fields">
+    <legend>发布时间与方式</legend>
+    <div className="buttons wide">
+      <label><input type="checkbox" checked={value.scheduledAt !== null} onChange={(e) =>
+        change({ ...value, scheduledAt: e.target.checked ? earliest() : null })} /> 开启定时发布</label>
+      <label><input type="checkbox" checked={value.draftOnly} onChange={(e) =>
+        change({ ...value, draftOnly: e.target.checked })} /> 仅上传为草稿（不直接发布）</label>
+    </div>
+    {value.scheduledAt !== null && <label className="wide">定时发布日期与时间（本地时间）
+      <input type="datetime-local" min={localDate(earliest())} value={value.scheduledAt ? localDate(value.scheduledAt) : ''}
+        onChange={(e) => change({ ...value, scheduledAt: e.target.value ? new Date(e.target.value).getTime() : 0 })} />
+    </label>}
+    {bili && (value.draftOnly || value.scheduledAt !== null) && <small className="wide">
+      {value.draftOnly ? 'B站可保存 Lcut 本地草稿。上传至 B站草稿箱需要在创作中心手动操作。' : 'B站定时投稿须至少提前四小时。'}
+    </small>}
+  </fieldset>
+}
 function Fields({ value, change }: { value: FormText; change: (x: FormText) => void }) {
   return (
     <>
@@ -61,6 +108,7 @@ function Fields({ value, change }: { value: FormText; change: (x: FormText) => v
         标签（逗号分隔）
         <input value={value.tags} onChange={(e) => change({ ...value, tags: e.target.value })} />
       </label>
+      <Topics topics={value.topics} change={(topics) => change({ ...value, topics })} />
       <label className="wide">
         简介
         <textarea
@@ -263,7 +311,7 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
     </section>
   )
 }
-export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: number) => void }) {
+export function PublishPage({ jobs, viewClip, openDraft }: { jobs: Job[]; viewClip: (id: number) => void; openDraft?: number }) {
   const [tab, setTab] = useState('创建发布'),
     [data, setData] = useState<PublishResults['pubOverview']>({
       assets: [],
@@ -284,7 +332,9 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     [targets, setTargets] = useState<Platform[]>(['bilibili']),
     [accounts, setAccounts] = useState<number[]>([]),
     [bili, setBili] = useState(defaults),
-    [seconds, setSeconds] = useState('0')
+    [coverEdit, setCoverEdit] = useState(false),
+    [delivery, setDelivery] = useState<Delivery>(defaultDelivery),
+    [overrides, setOverrides] = useState<Partial<Record<Platform, Delivery>>>({})
   const { act, busy, setNotice } = useActions()
   const refresh = async () => setData(await media('pubOverview', undefined))
   const signature = changedJobs(jobs, ['publish'])
@@ -308,24 +358,35 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
     setEdit(0)
     setCommon(formText({ ...blank, title }))
     setSpecific({})
-    setSeconds('0')
+    setDelivery(defaultDelivery)
+    setOverrides({})
   }
   function load(t: Ledger) {
     select(t.asset, t.title)
     setEdit(t.id)
     setBili(t.bili)
+    setDelivery({ scheduledAt: t.scheduledAt, draftOnly: t.draftOnly })
     setTargets([t.platform])
     setAccounts(t.account ? [t.account] : [])
     setCommon(formText(t))
     setTab('创建发布')
   }
+  useEffect(() => {
+    if (!openDraft) return
+    void media('pubOverview', undefined).then((next) => {
+      setData(next)
+      const draft = next.tasks.find((task) => task.id === openDraft)
+      if (draft?.status === 'draft') load(draft)
+      else setTab('作品台账')
+    }).catch((error) => setNotice(String(error)))
+  }, [openDraft])
   function apply(ds: PlatformCopy[]) {
     setSpecific(Object.fromEntries(ds.map((d) => [d.platform, formText(d)])))
     setCopyTab(ds[0]?.platform ?? 'common')
     setTargets(ds.map((d) => d.platform))
   }
   async function save(submit: boolean) {
-    if (submit && !confirm('将向勾选的账号投稿，确认入队？')) return
+
     const batch = targets.flatMap((platform) =>
       (data.accounts.some((a) => a.platform === platform && accounts.includes(a.id))
         ? accounts.filter((id) => data.accounts.some((a) => a.id === id && a.platform === platform))
@@ -334,8 +395,19 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
         account,
         platform,
         copy: toCopy(specific[platform] ?? common),
+        delivery: overrides[platform] ?? delivery,
       })),
     )
+    for (const target of batch) {
+      const { scheduledAt, draftOnly } = target.delivery
+      if (scheduledAt !== null && scheduledAt <= Date.now() + (target.platform === 'bilibili' ? 14400000 : 0))
+        throw new Error(platforms[target.platform] + ' 的定时发布时间不在可用范围内')
+      if (submit && target.account && target.platform === 'bilibili' && draftOnly)
+        throw new Error('B站仅可在创作中心手动保存平台草稿')
+    }
+    if (submit && !confirm(batch.every((t) => !t.account || t.delivery.draftOnly)
+      ? '将上传到所选平台的草稿箱。确认入队？'
+      : '确认按各平台的发布方式向已选账号提交？')) return
     await media('pubCreate', {
       edit: edit || undefined,
       reviewed: !!edit && data.tasks.some((t) => t.id === edit && t.status === 'needs_user_action'),
@@ -407,7 +479,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                                   : 'info'
                         }
                       >
-                        {status[state]}
+                        {state === 'needs_user_action' && t.draftOnly ? '待确认草稿' : status[state]}
                       </Pill>
                     </div>
                     <b>{t.title}</b>
@@ -415,6 +487,8 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                       {t.nickname || '未绑定账号'} · {t.assetTitle}
                       {t.published ? ' · ' + new Date(t.published).toLocaleString() : ''}
                     </small>
+                    {t.scheduledAt !== null && <small>定时于 {localDate(t.scheduledAt).replace('T', ' ')}</small>}
+                    {!!t.topics.length && <small>{t.topics.map((topic) => '#' + topic).join('　')}</small>}
                     {t.error && (
                       <p className={state === 'needs_user_action' ? 'action-required' : 'errorText'}>
                         {t.error}
@@ -434,7 +508,11 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                             打开验证窗口
                           </button>
                         )}
-                        <button
+                        {t.draftOnly ? <button onClick={() => void act(async () => {
+                          if (!confirm('已在创作中心核对平台草稿保存成功？')) return
+                          await media('pubDraftSaved', t.id)
+                          await refresh()
+                        })}>标记已存草稿</button> : <button
                           onClick={() => {
                             setRecord(t.id)
                             setRemoteId('')
@@ -442,8 +520,8 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                           }}
                         >
                           登记已核对作品
-                        </button>
-                        {record === t.id && (
+                        </button>}
+                        {!t.draftOnly && record === t.id && (
                           <div className="media-form">
                             <label>
                               作品编号
@@ -482,13 +560,13 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                     {['draft', 'failed'].includes(t.status) && <button onClick={() => load(t)}>编辑</button>}
                     {['draft', 'failed', 'needs_user_action'].includes(t.status) && (
                       <button
-                        disabled={busy}
+                        disabled={busy || (t.platform === 'bilibili' && t.draftOnly)}
                         onClick={() =>
                           void act(async () => {
                             const reviewed = t.status === 'needs_user_action'
                             if (
                               !confirm(
-                                reviewed
+                                t.draftOnly ? '确认向此账号上传草稿？' : reviewed
                                   ? '请先核对创作中心，确认没有已收稿作品并重新投稿？'
                                   : '确认向此账号投稿？',
                               )
@@ -499,7 +577,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                           })
                         }
                       >
-                        {t.status === 'draft'
+                        {t.draftOnly ? '上传至草稿箱' : t.status === 'draft'
                           ? '提交发布'
                           : t.status === 'failed'
                             ? '重试投稿'
@@ -574,35 +652,10 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                   <small className="wide">
                     {sources[a.source]} · {time(a.durationMs ?? 0)}
                   </small>
-                  <label>
-                    封面时间（秒）
-                    <input
-                      type="number"
-                      min="0"
-                      step=".1"
-                      value={seconds}
-                      onChange={(e) => setSeconds(e.target.value)}
-                    />
-                  </label>
-                  <div className="buttons">
-                    {(['截帧作封面', '选择封面图片'] as const).map((n, i) => (
-                      <button
-                        disabled={busy}
-                        key={n}
-                        onClick={() =>
-                          void act(async () => {
-                            await media('pubCover', {
-                              asset,
-                              ms: i ? undefined : Math.round(Number(seconds) * 1000),
-                            })
-                            await refresh()
-                          })
-                        }
-                      >
-                        {n}
-                      </button>
-                    ))}
+                  <div className="buttons wide">
+                    <button disabled={busy} onClick={() => setCoverEdit(true)}><Image size={15} /> 快捷编辑封面</button>
                   </div>
+                  {coverEdit && <CoverEditor key={a.id} asset={a} saved={refresh} close={() => setCoverEdit(false)} />}
                 </>
               )}
             </section>
@@ -696,7 +749,10 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                 />
               </div>
               {(copyTab === 'common' || !targets.includes(copyTab)) && (
-                <Fields value={common} change={setCommon} />
+                <>
+                  <Fields value={common} change={setCommon} />
+                  <DeliveryFields value={delivery} change={setDelivery} bili={targets.includes('bilibili')} />
+                </>
               )}
               {targets.map(
                 (k) =>
@@ -707,9 +763,9 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                         value={specific[k] ?? common}
                         change={(v) => setSpecific({ ...specific, [k]: v })}
                       />
-                      <button onClick={() => setSpecific({ ...specific, [k]: undefined })}>
-                        改用公共文案
-                      </button>
+                      <button onClick={() => setSpecific({ ...specific, [k]: undefined })}>改用公共文案</button>
+                      <DeliveryFields value={overrides[k] ?? delivery} change={(value) => setOverrides({ ...overrides, [k]: value })} bili={k === 'bilibili'} />
+                      {overrides[k] && <button onClick={() => setOverrides({ ...overrides, [k]: undefined })}>使用统一发布时间与方式</button>}
                     </fieldset>
                   ),
               )}
@@ -769,29 +825,6 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                           onChange={(e) => setBili({ ...bili, limit: Number(e.target.value) })}
                         />
                       </label>
-                      <label>
-                        定时发布（可选，至少四小时后）
-                        <input
-                          type="datetime-local"
-                          value={
-                            bili.dtime
-                              ? new Date(
-                                  (bili.dtime - new Date(bili.dtime * 1000).getTimezoneOffset() * 60) * 1000,
-                                )
-                                  .toISOString()
-                                  .slice(0, 16)
-                              : ''
-                          }
-                          onChange={(e) =>
-                            setBili({
-                              ...bili,
-                              dtime: e.target.value
-                                ? Math.floor(new Date(e.target.value).getTime() / 1000)
-                                : null,
-                            })
-                          }
-                        />
-                      </label>
                     </div>
                   </details>
                 )}
@@ -807,7 +840,7 @@ export function PublishPage({ jobs, viewClip }: { jobs: Job[]; viewClip: (id: nu
                   }
                   onClick={() => void act(() => save(true))}
                 >
-                  立即入队发布
+                  {targets.every((target) => (overrides[target] ?? delivery).draftOnly) ? '入队上传草稿' : '立即入队发布'}
                 </button>
                 {targets.some(
                   (k) => !data.accounts.some((a) => a.platform === k && accounts.includes(a.id)),
