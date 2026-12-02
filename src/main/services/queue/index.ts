@@ -101,6 +101,15 @@ export class JobQueue {
     }
   }
 
+  cancelPending(ids: number[]) {
+    if (!ids.length) return []
+    const rows = this.db.update(jobs).set({ status: 'cancelled', updatedAt: Date.now() })
+      .where(and(eq(jobs.status, 'pending'), sql`${jobs.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
+      .returning({ id: jobs.id }).all()
+    if (rows.length) queueMicrotask(this.changed)
+    return rows.map(({ id }) => id)
+  }
+
   private schedule() {
     if (!this.started || this.stopSignal.signal.aborted) return
     for (const [type, handler] of Object.entries(this.handlers)) {
@@ -126,6 +135,9 @@ export class JobQueue {
         .orderBy(
           ...(type === 'asr'
             ? [
+                // 本批的手选顺序持久化为入队顺序，重启后同样适用。
+                sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN 1 ELSE 0 END DESC`,
+                sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN ${jobs.id} END ASC`,
                 sql`coalesce((SELECT max(d.priority) FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
                   WHERE l.recording_id=json_extract(${jobs.payloadJson}, '$.id') AND l.state='present' AND d.enabled AND NOT d.is_cache),0) DESC`,
                 sql`CASE WHEN json_extract(${jobs.payloadJson}, '$.automatic')=1 THEN 0 ELSE ${jobs.priority} END DESC`,

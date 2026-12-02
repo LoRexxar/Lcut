@@ -1,3 +1,4 @@
+import { ZspaceSubtitles } from './asr/zspace'
 import { Waveforms } from './audio/waveform'
 import { LibraryManagement } from './library/management'
 import type { Card } from '../../shared/ipc/agent'
@@ -71,10 +72,11 @@ export function createMedia(
   const aiSettings = new AgentSettings(db, new Vault(store.orm))
   const insights = new RecordingInsights(db)
   const waveforms = new Waveforms(dataDir, tools)
-  function queueAsr(input: Params<'asr'>, automatic = false, priority = 0) {
+  const zspaceSubtitles = new ZspaceSubtitles(db)
+  function queueAsr(input: Params<'asr'>, automatic = false, priority = 0, zspaceInit?: number) {
     const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
     if (revision === undefined) throw new Error('录像已移除')
-    const payload = { ...input, automatic, revision }
+    const payload = { ...input, automatic, revision, zspaceInit }
     const active = db
       .prepare(
         "SELECT id,status,payload_json FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=? ORDER BY status='pending' DESC LIMIT 1",
@@ -82,7 +84,7 @@ export function createMedia(
       .get(input.id) as { id: number; status: string; payload_json: string } | undefined
     if (active) {
       if (active.status === 'pending') {
-        if (priority || !automatic)
+        if ((priority || !automatic) && (!automatic || JSON.parse(active.payload_json).zspaceInit === undefined))
           db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?').run(
             priority,
             JSON.stringify(payload),
@@ -639,7 +641,14 @@ export function createMedia(
       engine: aiSettings.read().autoAsr,
       waiting: [...library.waiting(), ...sync.waiting()],
       directories: library.directories().length + storage.dirs().length,
+      zspace: zspaceSubtitles.state(),
     }),
+    initZspaceSubtitles(input) {
+      const engine = input.engine ?? aiSettings.read().defaultAsr
+      return zspaceSubtitles.initialize(input, (id, directoryId) =>
+        queueAsr({ id, engine }, false, 0, directoryId))
+    },
+    pauseZspaceSubtitles: (directoryId) => zspaceSubtitles.pause(directoryId, (ids) => queue().cancelPending(ids)),
     retryFailedAsr(id) {
       const { defaultAsr } = aiSettings.read()
       return db.prepare(`

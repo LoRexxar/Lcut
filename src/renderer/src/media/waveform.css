@@ -1,0 +1,157 @@
+.audio-waveform {
+  min-width: 0;
+  display: grid;
+  gap: 9px;
+}
+.search-preview > .audio-waveform {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.audio-waveform.compact {
+  flex: none;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 8px 10px;
+  gap: 5px;
+}
+.wave-panel-head,
+.wave-panel-head h3,
+.preview-noise,
+.waveform-gain,
+.waveform-gain label,
+.waveform-tools,
+.waveform-caption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wave-panel-head { justify-content: space-between; flex-wrap: wrap; }
+.wave-panel-head h3 { flex: none; }
+.wave-panel-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 10px; }
+.workbench:has(.audio-waveform.compact) .clip-bottom { max-height: 26%; }
+
+.wave-panel-head h3 svg { color: var(--violet); }
+.preview-noise { font-size: 12px; white-space: nowrap; }
+.waveform-tools { justify-content: space-between; flex-wrap: wrap; gap: 5px 10px; }
+.waveform-tools .segments { align-self: center; }
+.waveform-gain { flex: 0 1 auto; min-width: 0; gap: 8px; }
+.waveform-gain label { flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; }
+.waveform-gain input[type='range'] { width: clamp(52px, 9vw, 130px); flex: 0 1 120px; min-width: 50px; }
+.waveform-gain .waveform-value { flex: none; color: var(--muted); font-size: 10px; }
+.waveform-value input { width: 56px; padding-inline: 7px; font-variant-numeric: tabular-nums; }
+.audio-waveform.compact .waveform-value input { min-height: 29px; padding-block: 3px; }
+.audio-waveform.compact .waveform-tools .segments button { padding-inline: 6px; font-size: 11px; min-height: 23px; }
+.audio-waveform.compact .waveform-actions { gap: 5px; }
+.audio-waveform.compact .waveform-actions button { padding-inline: 6px; font-size: 11px; }
+.waveform-view {
+  --wave-bg: linear-gradient(180deg,#f3f6fd 0%,#fff 50%,#f3f6fd 100%);
+  --wave-grid: #899bc323;
+  --wave-center: #8696bd71;
+  --wave-selection: #7266e22b;
+  --wave-queue: #4a9af928;
+  --wave-favorite: #bd70ec44;
+  --wave-highlight: #dca52c60;
+  --wave-head: #6056d9;
+  --wave-threshold: #a6681d;
+  --wave-tooltip: #fffdf7db;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 3px 8px 2px 0;
+  background: var(--wave-bg);
+}
+[data-theme='dark'] .waveform-view {
+  --wave-bg: linear-gradient(180deg,#1b2231 0%,#181d28 54%,#1a2130 100%);
+  --wave-grid: #a2b2db24;
+  --wave-center: #849dc882;
+  --wave-selection: #8b72fa39;
+  --wave-queue: #519fea40;
+  --wave-favorite: #cc8ff86a;
+  --wave-highlight: #ebc86867;
+  --wave-head: #bcadff;
+  --wave-threshold: #e5bb7c;
+  --wave-tooltip: #242a39e8;
+}
+.waveform-plot,
+.waveform-scale { position: relative; min-width: 0; }
+.waveform-scale small {
+  position: absolute;
+  right: 5px;
+  transform: translateY(-50%);
+  font-family: Consolas, monospace;
+  font-size: 9px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.waveform-scale .waveform-unit { bottom: 0; transform: none; font-size: 8px; }
+.waveform-plot canvas {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 107px;
+  cursor: crosshair;
+  touch-action: none;
+  border-radius: 6px;
+}
+.compact .waveform-plot canvas { height: 77px; }
+.waveform-guides { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 6px; }
+.waveform-guides i { position: absolute; inset-inline: 0; border-top: 1px solid var(--wave-grid); }
+.waveform-guides .waveform-baseline { top: 50%; border-color: var(--wave-center); }
+.waveform-guides .waveform-tick { inset: 0 auto 0 auto; border-left: 1px solid var(--wave-grid); border-top: 0; }
+.waveform-mark { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--wave-selection); }
+.waveform-mark.queued { top: auto; bottom: 7px; height: 7px; background: var(--wave-queue); border-top: 1px solid var(--accent); }
+.waveform-mark:is(.favorite,.highlight) { top: auto; height: 4px; background: var(--wave-highlight); border-radius: 4px 4px 0 0; }
+.waveform-mark.favorite { height: 7px; background: var(--wave-favorite); }
+.waveform-threshold, .waveform-head { position: absolute; pointer-events: none; }
+.waveform-threshold { inset-inline: 0; border-top: 1px dashed var(--wave-threshold); transition: top .16s ease; }
+.waveform-threshold span {
+  float: right;
+  transform: translateY(-52%);
+  margin-right: 2px;
+  color: var(--wave-threshold);
+  background: var(--warn-bg);
+  padding: 1px 5px;
+  border: 1px solid var(--wave-threshold);
+  border-radius: 8px;
+  font: 600 9px/1.2 Consolas, monospace;
+}
+.waveform-head { inset-block: 0; width: 1px; background: var(--wave-head); box-shadow: 0 0 5px var(--wave-head); }
+.waveform-head::before {
+  content: '';
+  display: block;
+  width: 7px;
+  height: 7px;
+  transform: translateX(-3px);
+  border-radius: 50%;
+  background: var(--wave-head);
+}
+.waveform-axis { grid-column: 2; display: flex; justify-content: space-between; padding: 2px 0 1px; }
+.waveform-axis small { font: 10px/1.3 Consolas, monospace; }
+.waveform-tooltip {
+  position: absolute;
+  z-index: 1;
+  bottom: 6px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: var(--wave-tooltip);
+  backdrop-filter: blur(9px);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow);
+  padding: 3px 7px;
+  border-radius: 7px;
+  font: 11px/1.4 Consolas, monospace;
+  white-space: nowrap;
+}
+.waveform-caption { color: var(--muted); font-size: 11px; flex-wrap: wrap; column-gap: 14px; }
+.waveform-caption > span { display: inline-flex; align-items: center; gap: 5px; }
+.wave-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.wave-dot.voice { background: #8174ee; }
+.wave-dot.ambient { background: #91a4bd; }
+.waveform-actions { flex-wrap: wrap; row-gap: 4px; }
+.waveform-actions .wave-select { color: var(--accent); background: var(--accent-bg); }
+
+.waveform-placeholder { color: var(--muted); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { .waveform-threshold { transition: none; } }

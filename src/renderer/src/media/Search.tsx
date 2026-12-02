@@ -1,9 +1,15 @@
+import { ZspaceSubtitles } from './ZspaceSubtitles'
 import { SearchPreview } from './SearchPreview'
 import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
 import { Segments, Pill, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Directory, Params, SearchHit, InitState } from '../../../shared/ipc/media'
 import { media, time, useActions } from './common'
+
+const sourceChoices = {
+  all: '全部来源', local: '包含本地', zspace: '包含极空间',
+  local_only: '仅本地', nas_only: '仅极空间', synced: '已同步双端',
+}
 
 function highlight(text: string, terms: string[]) {
   const words = new Set(terms.map((t) => t.toLocaleLowerCase()))
@@ -22,7 +28,7 @@ export function SearchPage({
   viewClip: (id: number, ms: number) => void
   openNas: () => void
 }) {
-  const [dirs, setDirs] = useState<Pick<Directory, 'id' | 'name'>[]>([]),
+  const [dirs, setDirs] = useState<{ local: Pick<Directory, 'id' | 'name'>[]; zspace: Pick<Directory, 'id' | 'name'>[] }>({ local: [], zspace: [] }),
     [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
     [from, start] = useState(''),
     [to, end] = useState('')
@@ -30,7 +36,7 @@ export function SearchPage({
     { busy, act, setNotice } = useActions()
   useEffect(() => {
     void Promise.all([media('directories', undefined), media('nasDirs', undefined)]).then(
-      ([l, n]) => setDirs([...l, ...n]),
+      ([local, zspace]) => setDirs({ local, zspace }),
       (e) => setNotice(String(e)),
     )
   }, [])
@@ -72,9 +78,18 @@ export function SearchPage({
         enabled: true,
         watchEnabled: true,
       })
-      setDirs([...(await media('directories', undefined)), ...(await media('nasDirs', undefined))])
+      setDirs({ local: await media('directories', undefined), zspace: dirs.zspace })
       await refresh()
     })
+  const search = (filter: Params<'search'>) => void act(async () => {
+    const a = from ? new Date(from + 'T00:00:00') : undefined
+    const b = to ? new Date(to + 'T00:00:00') : undefined
+    if (b) b.setDate(b.getDate() + 1)
+    if (a && b && a >= b) throw new Error('日期范围无效')
+    const found = await media('search', { ...filter, from: a?.getTime(), until: b?.getTime() })
+    setPreview(undefined)
+    show(found)
+  })
   return (
     <div className="media-stack">
       {init && (
@@ -123,6 +138,7 @@ export function SearchPage({
             </div>
           </div>
           {init.active && <progress max={100} value={init.active.progress} />}
+          {!!init.zspace.directories.length && <ZspaceSubtitles data={init.zspace} refresh={refresh} />}
           {!!init.failed && (
             <details className="asr-failures">
               <summary><Pill tone="bad">转写失败 {init.failed} 场</Pill></summary>
@@ -172,14 +188,7 @@ export function SearchPage({
         className="panel media-box media-form search-form"
         onSubmit={(e) => {
           e.preventDefault()
-          void act(async () => {
-            const a = from ? new Date(from + 'T00:00:00') : undefined,
-              b = to ? new Date(to + 'T00:00:00') : undefined
-            if (b) b.setDate(b.getDate() + 1)
-            if (a && b && a >= b) throw new Error('日期范围无效')
-            setPreview(undefined)
-            show(await media('search', { ...q, from: a?.getTime(), until: b?.getTime() }))
-          })
+          search(q)
         }}
       >
         <label className="search-input">
@@ -202,6 +211,17 @@ export function SearchPage({
             ['semantic', '语义'],
           ]}
         />
+        <label className="search-source">
+          <span>来源范围</span>
+          <select aria-label="来源范围" value={q.source ?? 'all'} disabled={busy}
+            onChange={(event) => {
+              const next = { ...q, source: event.target.value as keyof typeof sourceChoices }
+              set(next)
+              if (hits && next.query.trim()) search(next)
+            }}>
+            {Object.entries(sourceChoices).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+          </select>
+        </label>
         <button className="primary" disabled={busy}>
           搜索
         </button>
@@ -219,11 +239,9 @@ export function SearchPage({
                 onChange={(e) => set({ ...q, directoryId: Number(e.target.value) || undefined })}
               >
                 <option value="">所有目录</option>
-                {dirs.map((d) => (
-                  <option value={d.id} key={d.id}>
-                    {d.name}
-                  </option>
-                ))}
+                {(['local', 'zspace'] as const).map((kind) => <optgroup key={kind} label={kind === 'local' ? '本地目录' : '极空间目录'}>
+                  {dirs[kind].map((dir) => <option value={dir.id} key={dir.id}>{dir.name}</option>)}
+                </optgroup>)}
               </select>
             </label>
             <label>

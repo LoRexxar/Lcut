@@ -199,7 +199,7 @@ export class AgentTools {
       ),
       tool(
         'search_subtitles',
-        '跨录像检索字幕，from 和 until 为 Unix 毫秒时间',
+        '跨录像检索字幕，支持本地、极空间、双端同步等来源范围，from 和 until 为 Unix 毫秒时间',
         mediaInputs.search.strict(),
         async (q, signal) => (await this.search.find(q, signal)).slice(0, 12),
       ),

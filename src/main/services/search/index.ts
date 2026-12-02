@@ -8,6 +8,9 @@ const responseSchema = z.object({
   data: z.array(z.object({ index: z.number().int(), embedding: z.array(z.number()).min(1).max(8192) })),
 })
 const scope = `t.is_active=1 AND (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations loc WHERE loc.recording_id=r.id AND loc.directory_id=@dir))
+ AND (@source='all' OR r.sync_status=@source OR EXISTS(
+   SELECT 1 FROM recording_locations replica JOIN storage_directories dir ON dir.id=replica.directory_id
+   WHERE replica.recording_id=r.id AND replica.state='present' AND dir.kind=@source))
  AND (@stream='' OR r.streamer_name=@stream) AND (@from IS NULL OR r.recorded_at>=@from) AND (@until IS NULL OR r.recorded_at<@until)`
 
 export class SubtitleSearch {
@@ -114,6 +117,7 @@ export class SubtitleSearch {
   async find(f: Params<'search'>, signal = new AbortController().signal): Promise<SearchHit[]> {
     const filter = {
       dir: f.directoryId ?? null,
+      source: f.source ?? 'all',
       stream: f.streamer ?? '',
       from: f.from ?? null,
       until: f.until ?? null,

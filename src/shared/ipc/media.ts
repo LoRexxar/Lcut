@@ -17,6 +17,13 @@ export const mediaInputs = {
   ...clipInputs,
   ...managementInputs,
   subtitleInit: z.undefined(),
+  initZspaceSubtitles: z.object({
+    directoryId: id.optional(),
+    count: z.number().int().positive(),
+    order: z.enum(['newest', 'oldest', 'shortest']).optional(),
+    engine: asrEngine.optional(),
+  }),
+  pauseZspaceSubtitles: id.optional(),
   retryFailedAsr: id.optional(),
   waveform: id,
   fillSubtitles: z.undefined(),
@@ -52,6 +59,7 @@ export const mediaInputs = {
   search: filters.extend({
     query: short.min(1),
     mode: z.enum(['hybrid', 'keyword', 'semantic']),
+    source: z.enum(['all', 'local', 'zspace', 'local_only', 'nas_only', 'synced']).optional(),
     from: z.number().optional(),
     until: z.number().optional(),
   }),
@@ -81,6 +89,12 @@ export type WaitingFile = {
   since: number
   changed: number
 }
+type SubtitleCounts = { total: number; ready: number; pending: number; queued: number }
+export type ZspaceSubtitleState = SubtitleCounts & {
+  failed: number
+  pausable: number
+  directories: (SubtitleCounts & { id: number; name: string; enabled: boolean; pausable: number })[]
+}
 export type InitState = {
   total: number
   failed: number
@@ -90,6 +104,7 @@ export type InitState = {
   active: { title: string; progress: number } | null
   waiting: WaitingFile[]
   directories: number
+  zspace: ZspaceSubtitleState
 }
 export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
@@ -137,6 +152,8 @@ export interface MediaResults
     NasResults,
     ManagementResults {
   subtitleInit: InitState
+  initZspaceSubtitles: { queued: { id: number; title: string }[]; remaining: number; jobs: number[] }
+  pauseZspaceSubtitles: number
   retryFailedAsr: number[]
   waveform: Waveform
   fillSubtitles: void

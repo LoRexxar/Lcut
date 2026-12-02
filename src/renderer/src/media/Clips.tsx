@@ -1,7 +1,8 @@
+import { AudioWaveformPanel, useAudioPreview } from './AudioWaveformPanel'
 import { cueRange, Transcript } from './ClipTranscript'
 import { Segments, Pill } from '../ui'
 import { FolderOpen, Copy, Trash2, ExternalLink } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
 import type { Asset, Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
@@ -79,6 +80,10 @@ export function Clips({
   const initialized = useRef(false)
   const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
   const revision = changedJobs(jobs, ['extract'])
+  const queuedRanges = useMemo(() => jobs
+    .filter((job) => job.type === 'extract' && (job.status === 'pending' || job.status === 'running'))
+    .map((job) => JSON.parse(job.payloadJson) as Interval & { recordingId: number })
+    .filter((range) => range.recordingId === recordingId), [jobs, recordingId])
   const replicaRevision = changedJobs(jobs, ['pull', 'sync'])
   useEffect(() => {
     if (!active) seek({ ms: now })
@@ -88,14 +93,12 @@ export function Clips({
     let live = true
     Promise.all([
       media('playback', recordingId),
-      media('transcript', recordingId),
       media('clipSettings', undefined),
       media('favorites', undefined),
     ]).then(
-      ([p, c, s, saved]) => {
+      ([p, s, saved]) => {
         if (live) {
           setInfo(p)
-          setCues(c)
           setFavorites(saved)
           setDefault(s.directory)
           if (!initialized.current) {
@@ -116,6 +119,16 @@ export function Clips({
       live = false
     }
   }, [recordingId, startMs, active, replicaRevision])
+  const subtitleRevision = changedJobs(jobs, ['asr'])
+  useEffect(() => {
+    if (!active) return
+    let live = true
+    media('transcript', recordingId).then(
+      (rows) => { if (live) setCues(rows) },
+      (error) => { if (live) setNotice(String(error)) },
+    )
+    return () => { live = false }
+  }, [recordingId, active, subtitleRevision])
   useEffect(() => {
     let live = true
     media('clips', recordingId).then(
@@ -134,6 +147,7 @@ export function Clips({
     setNow(ms)
     seek({ ms })
   }
+  const audio = useAudioPreview(info, () => jump(now))
   const apply = (range: Interval) => {
     setDraft(range)
     setBottom('区间')
@@ -185,9 +199,9 @@ export function Clips({
       {info && (
         <>
           <div className="clip-columns">
-            {active && (
+            {active && audio.playback && (
               <ClipPlayer
-                info={info}
+                info={audio.playback}
                 target={target}
                 now={now}
                 setTime={setNow}
@@ -275,6 +289,15 @@ export function Clips({
               )}
             </div>
           </div>
+          {active && <AudioWaveformPanel compact recordingId={recordingId} now={now} seek={jump} audio={audio}
+            onSelectVoice={(startMs, endMs) => apply({ ...draft, startMs, endMs })}
+            marks={[
+              { ...draft, kind: 'selection' },
+              ...[...ranges, ...queuedRanges].map((range) => ({ ...range, kind: 'queued' as const })),
+              ...insights.data.highlights.map((range) => ({ ...range, kind: 'highlight' as const })),
+              ...favorites.filter((range) => range.recordingId === recordingId)
+                .map((range) => ({ ...range, kind: 'favorite' as const })),
+            ]} />}
           <Segments
             label="提取项目"
             value={bottom}

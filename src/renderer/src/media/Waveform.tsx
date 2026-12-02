@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import type { Waveform as AudioEnvelope } from '../../../shared/ipc/media'
+import type { Waveform as Envelope } from '../../../shared/ipc/media'
 import { time } from './common'
+import './waveform.css'
 
 export type WaveMode = 'all' | 'voice' | 'background'
+export type WaveMark = { startMs: number; endMs: number; kind: 'selection' | 'queued' | 'highlight' | 'favorite' }
+const guides = [-20, -40, -60]
+const amplitude = (db: number) => Math.max(0, 1 + db / 70)
+const laneY = (db: number) => 50 - 43 * amplitude(db)
 
 export function waveformRegions(rms: number[], threshold: number) {
   const regions: { from: number; until: number; voice: boolean }[] = []
@@ -15,113 +20,150 @@ export function waveformRegions(rms: number[], threshold: number) {
   return regions
 }
 
-export function Waveform({
-  data, threshold, mode, now, start, end, seek,
-}: {
-  data: AudioEnvelope
+export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: {
+  data: Envelope
   threshold: number
   mode: WaveMode
   now: number
-  start: number
-  end: number
+  marks: WaveMark[]
   seek: (ms: number) => void
+  realtime: boolean
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const [width, setWidth] = useState(0)
+  const [box, setBox] = useState({ width: 0, height: 0 })
+  const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
   const [hover, setHover] = useState<number>()
   const [drag, setDrag] = useState<number>()
-  const height = 122
+  const lastScrub = useRef(0)
   useEffect(() => {
     const el = canvas.current!
-    const size = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+    const size = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      setBox({ width, height })
+    })
+    const theme = new MutationObserver(() => setDark(document.documentElement.dataset.theme === 'dark'))
     size.observe(el)
-    return () => size.disconnect()
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => { size.disconnect(); theme.disconnect() }
   }, [])
   useEffect(() => {
-    if (!width) return
+    const { width, height } = box
+    if (!width || !height) return
     const el = canvas.current!
     const ctx = el.getContext('2d')!
-    const ratio = devicePixelRatio
-    el.width = Math.round(width * ratio)
-    el.height = Math.round(height * ratio)
-    ctx.scale(ratio, ratio)
-    const x = (ms: number) => Math.max(0, Math.min(width, (ms * width) / data.durationMs))
-    const y = (db: number) => 8 + Math.min(1, -db / 75) * (height - 20)
-    ctx.fillStyle = 'rgba(99,102,241,.18)'
-    ctx.fillRect(x(start), 0, Math.max(3, x(end) - x(start)), height)
-    ctx.strokeStyle = 'rgba(120,144,183,.24)'
-    ctx.beginPath()
-    for (let sec = 1; sec < 8; sec++) {
-      const px = (sec * width) / 8
-      ctx.moveTo(px, 0)
-      ctx.lineTo(px, height)
+    const pixel = devicePixelRatio
+    el.width = Math.round(width * pixel)
+    el.height = Math.round(height * pixel)
+    ctx.scale(pixel, pixel)
+    const middle = height / 2
+    const gradient = (edge: string, center: string) => {
+      const fill = ctx.createLinearGradient(0, 0, 0, height)
+      fill.addColorStop(0, edge)
+      fill.addColorStop(.5, center)
+      fill.addColorStop(1, edge)
+      return fill
     }
-    ctx.stroke()
-    const step = width / data.rms.length
-    for (let i = 0; i < data.rms.length; i++) {
-      const voice = data.rms[i] >= threshold
-      if (mode === 'background' && voice) continue
-      ctx.globalAlpha = mode === 'voice' && !voice ? .25 : 1
-      ctx.fillStyle = voice ? '#477cf0' : '#8c9ab2'
-      ctx.fillRect(i * step, y(data.peak[i]), Math.max(.75, step * .68), y(-75) - y(data.peak[i]) + 1)
-      ctx.fillStyle = voice ? '#2759cf' : '#6d7d96'
-      ctx.fillRect(i * step, y(data.rms[i]), Math.max(.75, step * .68), y(-75) - y(data.rms[i]) + 1)
+    const speech = gradient(dark ? '#73d7ed' : '#22a8dc', dark ? '#ab9aff' : '#6856dc')
+    const ambient = gradient(dark ? '#809bb5' : '#8caac1', dark ? '#657493' : '#91a1ba')
+    const bars = Math.min(data.rms.length, Math.max(1, Math.floor(width / 2.6)))
+    const step = width / bars
+    const bar = Math.min(5, step * .68)
+    const draw = (x: number, db: number, padding: number) => {
+      const half = Math.max(.8, height * .43 * amplitude(db))
+      ctx.beginPath()
+      ctx.roundRect(x - padding / 2, middle - half, bar + padding, 2 * half, (bar + padding) / 2)
+      ctx.fill()
     }
-    ctx.globalAlpha = 1
-    ctx.strokeStyle = '#e69028'
-    ctx.setLineDash([5, 4])
-    ctx.beginPath()
-    ctx.moveTo(0, y(threshold))
-    ctx.lineTo(width, y(threshold))
-    ctx.stroke()
-    ctx.setLineDash([])
-    ctx.strokeStyle = '#e65275'
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.moveTo(x(drag ?? now), 0)
-    ctx.lineTo(x(drag ?? now), height)
-    ctx.stroke()
-  }, [data, threshold, mode, now, drag, width, start, end])
+    for (let i = 0; i < bars; i++) {
+      const first = Math.floor(i * data.rms.length / bars)
+      const end = Math.floor((i + 1) * data.rms.length / bars)
+      let rms = -90, peak = -90, audible = false
+      for (let n = first; n < end; n++) {
+        const voice = data.rms[n] >= threshold
+        if (mode === 'background' && voice) continue
+        audible = true
+        rms = Math.max(rms, data.rms[n])
+        peak = Math.max(peak, data.peak[n])
+      }
+      if (!audible) continue
+      const voice = rms >= threshold
+      const dim = mode === 'voice' && !voice
+      ctx.globalAlpha = dim ? .37 : 1
+      ctx.fillStyle = voice
+        ? dark ? '#77c8fd44' : '#6b77db36'
+        : dark ? '#8fa9cc38' : '#9eb0c442'
+      draw(i * step + (step - bar) / 2, peak, .7)
+      ctx.fillStyle = voice ? speech : ambient
+      draw(i * step + (step - bar) / 2, rms, 0)
+    }
+  }, [box, data, threshold, mode, dark])
 
-  const position = (e: PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    return Math.round(Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)) * data.durationMs)
+  const fraction = (ms: number) => Math.max(0, Math.min(1, ms / data.durationMs))
+  const position = (event: PointerEvent<HTMLCanvasElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return Math.round(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * data.durationMs)
   }
-  return (
-    <div className="waveform-view">
-      <canvas ref={canvas} style={{ height }} tabIndex={0} role="slider" aria-label="音量波形播放位置"
-        aria-valuemin={0} aria-valuemax={data.durationMs} aria-valuenow={Math.min(data.durationMs, now)}
-        aria-valuetext={time(now)} onKeyDown={(e) => {
-          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
-          e.preventDefault()
-          seek(Math.min(data.durationMs, Math.max(0, now + (e.key === 'ArrowLeft' ? -1000 : 1000))))
+  return <div className="waveform-view">
+    <div className="waveform-scale" aria-hidden="true">
+      {guides.map((db) => <small key={db} style={{ top: laneY(db) + '%' }}>{db}</small>)}
+      <small className="waveform-unit">dBFS</small>
+    </div>
+    <div className="waveform-plot">
+      <div className="waveform-guides" aria-hidden="true">
+        <i className="waveform-baseline" />
+        {guides.flatMap((db) => [laneY(db), 100 - laneY(db)].map((y) => <i key={y} style={{ top: y + '%' }} />))}
+        {[.25, .5, .75].map((x) => <i className="waveform-tick" key={x} style={{ left: x * 100 + '%' }} />)}
+        {marks.filter((mark) => mark.endMs > mark.startMs).map(({startMs, endMs, kind}, i) => (
+          <span key={i} className={'waveform-mark ' + kind}
+            style={{ left: fraction(startMs) * 100 + '%', width: (fraction(endMs) - fraction(startMs)) * 100 + '%' }} />
+        ))}
+      </div>
+      <canvas ref={canvas} tabIndex={0} role="slider" aria-label="音量波形播放位置"
+        aria-valuemin={0} aria-valuemax={data.durationMs} aria-valuenow={Math.round(fraction(now) * data.durationMs)}
+        aria-valuetext={time(now)}
+        onKeyDown={(event) => {
+          const next = { ArrowLeft: now - 1000, ArrowRight: now + 1000, Home: 0, End: data.durationMs }[event.key]
+          if (next === undefined) return
+          event.preventDefault()
+          seek(Math.round(fraction(next) * data.durationMs))
         }}
-        onPointerDown={(e) => {
-          if (e.button !== 0) return
-          e.currentTarget.setPointerCapture(e.pointerId)
-          setDrag(position(e))
+        onPointerDown={(event) => {
+          if (event.button !== 0) return
+          event.currentTarget.setPointerCapture(event.pointerId)
+          const ms = position(event)
+          setDrag(ms)
+          if (realtime) { seek(ms); lastScrub.current = performance.now() }
         }}
-        onPointerMove={(e) => {
-          const ms = position(e)
+        onPointerMove={(event) => {
+          const ms = position(event)
           setHover(ms)
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) setDrag(ms)
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+          setDrag(ms)
+          if (realtime && performance.now() - lastScrub.current > 55) {
+            seek(ms)
+            lastScrub.current = performance.now()
+          }
         }}
-        onPointerUp={(e) => {
-          if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
-          seek(position(e))
+        onPointerUp={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+          seek(position(event))
           setDrag(undefined)
         }}
         onPointerCancel={() => setDrag(undefined)}
         onPointerLeave={() => setHover(undefined)}
       />
-      <div className="waveform-axis">
-        {[0, .25, .5, .75, 1].map((f) => <small key={f}>{time(data.durationMs * f)}</small>)}
+      <div className="waveform-threshold" style={{ top: laneY(threshold) + '%' }} aria-hidden="true">
+        <span>{threshold} dB</span>
       </div>
+      <i className="waveform-head" style={{ left: fraction(drag ?? now) * 100 + '%' }} aria-hidden="true" />
       {hover !== undefined && (
-        <output className="waveform-tooltip" style={{ left: Math.max(10, Math.min(90, hover / data.durationMs * 100)) + '%' }}>
-          {time(hover)} · {data.rms[Math.min(data.rms.length - 1, Math.floor(hover / data.durationMs * data.rms.length))].toFixed(1)} dBFS
+        <output className="waveform-tooltip" style={{ left: 12 + fraction(hover) * 76 + '%' }}>
+          {time(hover)} · {data.rms[Math.min(data.rms.length - 1, Math.floor(fraction(hover) * data.rms.length))].toFixed(1)} dBFS
         </output>
       )}
     </div>
-  )
+    <div className="waveform-axis" aria-hidden="true">
+      {[0, .25, .5, .75, 1].map((f) => <small key={f}>{time(data.durationMs * f)}</small>)}
+    </div>
+  </div>
 }

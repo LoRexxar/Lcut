@@ -280,3 +280,43 @@ test('应用使用内置样音识别，独立音频模型使用加密凭据与�
     },
   )
 })
+
+test('字幕来源范围按实际副本与同步状态筛选，关键词和向量使用同一范围', async () => {
+  const store = openDatabase(':memory:', migrations)
+  const db = store.sqlite
+  const config = new MediaSettings(db, vault)
+  const subtitles = new Subtitles(db, () => {})
+  const search = new SubtitleSearch(db, config, async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] }
+    return Response.json({ data: input.map((_text, index) => ({ index, embedding: [1, 0, 0] })) })
+  }, async () => true)
+  try {
+    const directory = db.prepare('INSERT INTO storage_directories(id,kind,name,path) VALUES(?,?,?,?)')
+    directory.run(1, 'local', '本地', 'D:/fixture')
+    directory.run(2, 'zspace', '极空间', '直播回顾')
+    const record = db.prepare('INSERT INTO recordings(id,title,sync_status) VALUES(?,?,?)')
+    const location = db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path,state) VALUES(?,?,?,?)')
+    const titles = ['仅本地', '仅极空间', '双端归档', '已逐出', '原片丢失']
+    for (const [offset, status] of ['local_only', 'nas_only', 'synced', 'nas_only', 'local_only'].entries()) {
+      const id = offset + 1
+      record.run(id, titles[offset], status)
+      subtitles.save(id, 'imported', [{ startMs: 0, endMs: 4200, text: '星河论坛' }])
+    }
+    for (const [id, dir, state] of [[1,1,'present'],[2,2,'present'],[3,1,'present'],[3,2,'present'],[4,1,'evicted'],[4,2,'present'],[5,1,'missing']] as const)
+      location.run(id, dir, titles[id - 1] + '.mp4', state)
+    const expected = { all: [1,2,3,4,5], local: [1,3], zspace: [2,3,4], local_only: [1,5], nas_only: [2,4], synced: [3] }
+    for (const mode of ['keyword','semantic'] as const) {
+      if (mode === 'semantic') {
+        config.save({ cloud: { baseUrl: '', model: '' }, embedding: { baseUrl: 'http://127.0.0.1/fixture', model: 'embed' }, hotwords: '', quietSeconds: 1 })
+        await search.index(() => {}, signal)
+      }
+      for (const [source, ids] of Object.entries(expected)) {
+        const result = await search.find({ query: '星河论坛', mode, source: source as keyof typeof expected })
+        assert.deepEqual(result.map((item) => item.recordingId).sort(), ids)
+        assert.ok(result.every((item) => item.sources.includes(mode === 'keyword' ? '关键词' : '语义')))
+      }
+    }
+  } finally {
+    db.close()
+  }
+})
