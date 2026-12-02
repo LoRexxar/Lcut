@@ -45,9 +45,9 @@
 .audio-waveform.compact .waveform-actions { gap: 5px; }
 .audio-waveform.compact .waveform-actions button { padding-inline: 6px; font-size: 11px; }
 .waveform-view {
-  --wave-bg: linear-gradient(180deg,#f3f6fd 0%,#fff 50%,#f3f6fd 100%);
+  --wave-bg: linear-gradient(180deg,#f8faff 0%,#f4f6fe 100%);
   --wave-grid: #899bc323;
-  --wave-center: #8696bd71;
+  --wave-baseline: #8696bd71;
   --wave-selection: #7266e22b;
   --wave-queue: #4a9af928;
   --wave-favorite: #bd70ec44;
@@ -64,9 +64,9 @@
   background: var(--wave-bg);
 }
 [data-theme='dark'] .waveform-view {
-  --wave-bg: linear-gradient(180deg,#1b2231 0%,#181d28 54%,#1a2130 100%);
+  --wave-bg: linear-gradient(180deg,#202838 0%,#181e2b 100%);
   --wave-grid: #a2b2db24;
-  --wave-center: #849dc882;
+  --wave-baseline: #849dc882;
   --wave-selection: #8b72fa39;
   --wave-queue: #519fea40;
   --wave-favorite: #cc8ff86a;
@@ -99,7 +99,7 @@
 .compact .waveform-plot canvas { height: 77px; }
 .waveform-guides { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 6px; }
 .waveform-guides i { position: absolute; inset-inline: 0; border-top: 1px solid var(--wave-grid); }
-.waveform-guides .waveform-baseline { top: 50%; border-color: var(--wave-center); }
+.waveform-guides .waveform-baseline { border-color: var(--wave-baseline); }
 .waveform-guides .waveform-tick { inset: 0 auto 0 auto; border-left: 1px solid var(--wave-grid); border-top: 0; }
 .waveform-mark { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--wave-selection); }
 .waveform-mark.queued { top: auto; bottom: 7px; height: 7px; background: var(--wave-queue); border-top: 1px solid var(--accent); }

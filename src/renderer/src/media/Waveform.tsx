@@ -6,8 +6,8 @@ import './waveform.css'
 export type WaveMode = 'all' | 'voice' | 'background'
 export type WaveMark = { startMs: number; endMs: number; kind: 'selection' | 'queued' | 'highlight' | 'favorite' }
 const guides = [-20, -40, -60]
-const amplitude = (db: number) => Math.max(0, 1 + db / 70)
-const laneY = (db: number) => 50 - 43 * amplitude(db)
+const baselineY = 94
+const laneY = (db: number) => baselineY - (baselineY - 8) * Math.max(0, 1 + db / 70)
 
 export function waveformRegions(rms: number[], threshold: number) {
   const regions: { from: number; until: number; voice: boolean }[] = []
@@ -54,24 +54,29 @@ export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: 
     const pixel = devicePixelRatio
     el.width = Math.round(width * pixel)
     el.height = Math.round(height * pixel)
-    ctx.scale(pixel, pixel)
-    const middle = height / 2
-    const gradient = (edge: string, center: string) => {
-      const fill = ctx.createLinearGradient(0, 0, 0, height)
-      fill.addColorStop(0, edge)
-      fill.addColorStop(.5, center)
-      fill.addColorStop(1, edge)
+    ctx.scale(el.width / width, el.height / height)
+    const baseline = height * baselineY / 100
+    const gradient = (tip: string, base: string) => {
+      const fill = ctx.createLinearGradient(0, height * laneY(0) / 100, 0, baseline)
+      fill.addColorStop(0, tip)
+      fill.addColorStop(1, base)
       return fill
     }
-    const speech = gradient(dark ? '#73d7ed' : '#22a8dc', dark ? '#ab9aff' : '#6856dc')
-    const ambient = gradient(dark ? '#809bb5' : '#8caac1', dark ? '#657493' : '#91a1ba')
+    const speech = gradient(dark ? '#72dcf3' : '#20a8dc', dark ? '#a48cff' : '#6856dc')
+    const ambient = gradient(dark ? '#9bb1ca' : '#8faeca', dark ? '#647592' : '#8798b2')
+    const speechPeak = gradient(dark ? '#77c8fd56' : '#3eaade41', dark ? '#ac9aff32' : '#8472eb26')
+    const ambientPeak = gradient(dark ? '#a6bdd845' : '#91acc748', dark ? '#859ab829' : '#9eb0c42d')
     const bars = Math.min(data.rms.length, Math.max(1, Math.floor(width / 2.6)))
     const step = width / bars
     const bar = Math.min(5, step * .68)
     const draw = (x: number, db: number, padding: number) => {
-      const half = Math.max(.8, height * .43 * amplitude(db))
+      const top = height * laneY(db) / 100
+      const h = baseline - top
+      if (h <= 0) return
+      const w = bar + padding
+      const r = Math.min(w / 2, h)
       ctx.beginPath()
-      ctx.roundRect(x - padding / 2, middle - half, bar + padding, 2 * half, (bar + padding) / 2)
+      ctx.roundRect(x - padding / 2, top, w, h, [r, r, 0, 0])
       ctx.fill()
     }
     for (let i = 0; i < bars; i++) {
@@ -89,9 +94,7 @@ export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: 
       const voice = rms >= threshold
       const dim = mode === 'voice' && !voice
       ctx.globalAlpha = dim ? .37 : 1
-      ctx.fillStyle = voice
-        ? dark ? '#77c8fd44' : '#6b77db36'
-        : dark ? '#8fa9cc38' : '#9eb0c442'
+      ctx.fillStyle = voice ? speechPeak : ambientPeak
       draw(i * step + (step - bar) / 2, peak, .7)
       ctx.fillStyle = voice ? speech : ambient
       draw(i * step + (step - bar) / 2, rms, 0)
@@ -110,8 +113,8 @@ export function Waveform({ data, threshold, mode, now, marks, seek, realtime }: 
     </div>
     <div className="waveform-plot">
       <div className="waveform-guides" aria-hidden="true">
-        <i className="waveform-baseline" />
-        {guides.flatMap((db) => [laneY(db), 100 - laneY(db)].map((y) => <i key={y} style={{ top: y + '%' }} />))}
+        <i className="waveform-baseline" style={{ top: baselineY + '%' }} />
+        {guides.map((db) => <i key={db} style={{ top: laneY(db) + '%' }} />)}
         {[.25, .5, .75].map((x) => <i className="waveform-tick" key={x} style={{ left: x * 100 + '%' }} />)}
         {marks.filter((mark) => mark.endMs > mark.startMs).map(({startMs, endMs, kind}, i) => (
           <span key={i} className={'waveform-mark ' + kind}
