@@ -322,6 +322,19 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
   const [category, setCategory] = useState<string>('常规与存储')
+  const [authVisit, setAuthVisit] = useState(0)
+  const openProviderAccess = () => {
+    setCategory('AI 与自动化')
+    setPage('设置')
+    setAuthVisit((n) => n + 1)
+  }
+  useLayoutEffect(() => {
+    if (authVisit) {
+      const section = document.getElementById('provider-access')
+      section?.scrollIntoView({ block: 'nearest' })
+      section?.focus({ preventScroll: true })
+    }
+  }, [authVisit])
   useLayoutEffect(() => {
     if (updateVisit) document.getElementById('app-update')?.scrollIntoView({ block: 'center' })
   }, [updateVisit])
@@ -619,7 +632,7 @@ function App() {
                     </div>
                   </section>
                 )}
-                {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} />}
+                {category === '语音转写与检索' && <MediaSettingsPage jobs={jobs} openAuth={openProviderAccess} />}
                 {category === '常规与存储' && (
                   <UpdatePanel api={api} state={update} settings={settings} onSave={setSettings} />
                 )}
@@ -631,6 +644,7 @@ function App() {
           )}
           {page === 'AI 助手' && (
             <AgentPage
+              openAuth={openProviderAccess}
               selection={agentSelection}
               clearSelection={() => setAgentSelection([])}
               jobStatus={(id) => {

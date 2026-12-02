@@ -10,6 +10,22 @@ import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles } from '../src/main/services/asr/subtitles'
 import { modelEndpoint } from './agent-provider'
+import { readyModels } from '../src/renderer/src/media/modelChoices'
+
+test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
+  const models = [
+    { provider: 'openai', id: 'gpt-audio', name: 'GPT Audio', ready: true, audio: true, reasoning: false },
+    { provider: 'google', id: 'gemini-pro', name: 'Gemini Pro', ready: false, audio: true, reasoning: true },
+    { provider: 'anthropic', id: 'claude', name: 'Claude', ready: true, audio: false, reasoning: true },
+  ]
+  assert.deepEqual(readyModels(models, 'chat').map((m) => m.id), ['claude'])
+  assert.deepEqual(readyModels(models, 'background').map((m) => m.id), ['claude'])
+  assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gpt-audio'])
+  models[1].ready = true
+  assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gemini-pro', 'gpt-audio'])
+  models[0].ready = models[1].ready = false
+  assert.deepEqual(readyModels(models, 'audio'), [])
+})
 
 test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台归并', { timeout: 100000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-pi-')),

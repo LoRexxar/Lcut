@@ -1,24 +1,36 @@
-import { useState, useEffect, useRef } from 'react'
-import type { Catalog, ProviderLogin } from '../../../shared/ipc/agent'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { Catalog } from '../../../shared/ipc/agent'
+import { notify } from '../ui'
 import { media, useActions } from './common'
+import { readyModels } from './modelChoices'
+
+export function useModelCatalog() {
+  const [catalog, set] = useState<Catalog>()
+  const reload = useCallback(async () => set(await media('aiCatalog', undefined)), [])
+  useEffect(() => {
+    void reload().catch((e) => notify(String(e), 'bad'))
+  }, [reload])
+  return { catalog, reload }
+}
 
 export function ModelPicker({
   role,
   label,
-  onChoose,
+  catalog,
+  reload,
+  onOpenAuth,
 }: {
   role: keyof Catalog['selection']
   label: string
-  onChoose?: () => void
+  catalog: Catalog | undefined
+  reload: () => Promise<void>
+  onOpenAuth?: () => void
 }) {
-  const [catalog, set] = useState<Catalog>(),
-    [open, toggle] = useState(false),
+  const [open, toggle] = useState(false),
     [query, search] = useState('')
   const { act, busy } = useActions()
-  const load = async () => set(await media('aiCatalog', undefined))
-  useEffect(() => {
-    void act(load)
-  }, [])
+  const panelId = useId()
+  const trigger = useRef<HTMLButtonElement>(null)
   const root = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!open) return
@@ -28,7 +40,7 @@ export function ModelPicker({
     const escape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         toggle(false)
-        root.current?.querySelector('button')?.focus()
+        trigger.current?.focus()
       }
     }
     window.addEventListener('pointerdown', outside)
@@ -39,46 +51,43 @@ export function ModelPicker({
     }
   }, [open])
   const selected = catalog?.selection[role]
-  const choices = (open ? (catalog?.models ?? []) : [])
-    .filter(
-      (m) =>
-        (role === 'audio' ? m.audio : !(m.provider === 'openai' && m.id === 'gpt-audio')) &&
-        (m.provider + ' ' + m.name + ' ' + m.id).toLowerCase().includes(query.toLowerCase()),
-    )
-    .sort(
-      (a, b) =>
-        Number(b.ready) - Number(a.ready) ||
-        a.provider.localeCompare(b.provider) ||
-        a.name.localeCompare(b.name),
-    )
+  const available = useMemo(() => readyModels(catalog?.models ?? [], role), [catalog?.models, role])
+  const term = query.trim().toLowerCase()
+  const choices = open ? available.filter((m) => (m.provider + ' ' + m.name + ' ' + m.id).toLowerCase().includes(term)) : []
   const active = catalog?.models.find((m) => m.provider === selected?.provider && m.id === selected.id)
+  const unavailable = Boolean(selected && !active?.ready)
   const choose = (model: Catalog['selection']['chat'], thinking?: Catalog['thinking']) =>
     act(async () => {
       await media('aiChoose', { role, model, thinking })
-      await load()
-      onChoose?.()
+      await reload()
       toggle(false)
+      if (!thinking) trigger.current?.focus()
     })
   return (
     <div className="pi-picker" ref={root}>
       <button
+        ref={trigger}
         type="button"
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         onClick={() => {
           toggle(!open)
-          if (!open) void act(load)
+          if (!open) {
+            search('')
+            void act(reload)
+          }
         }}
       >
         {label} ·{' '}
-        {selected?.id ||
+        {unavailable ? '当前所选未授权' : selected?.id ||
           (role === 'background' ? '跟随主模型' : role === 'chat' ? '自动选择已就绪模型' : '选择模型')}{' '}
         ▾
       </button>
-      {role === 'chat' && active?.reasoning && (
+      {role === 'chat' && selected && active?.ready && active.reasoning && (
         <select
           aria-label="思考强度"
           value={catalog?.thinking}
-          onChange={(e) => void choose(selected!, e.target.value as Catalog['thinking'])}
+          onChange={(e) => void choose(selected, e.target.value as Catalog['thinking'])}
         >
           {['off', 'low', 'medium', 'high'].map((t) => (
             <option key={t}>{t}</option>
@@ -86,24 +95,23 @@ export function ModelPicker({
         </select>
       )}
       {open && (
-        <div className="pi-options">
+        <div className="pi-options" id={panelId}>
           <input
             aria-label="查找模型"
             placeholder="搜索模型或提供商"
             autoFocus
             value={query}
             onChange={(e) => search(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault() }}
           />
           <div className="pi-results">
-            <button type="button" onClick={() => void choose(null)}>
+            {selected && <button type="button" disabled={busy} onClick={() => void choose(null)}>
               {role === 'background' ? '跟随主模型' : '清除选择'}
-            </button>
+            </button>}
             {choices.map((m, i) => (
               <div key={m.provider + '|' + m.id}>
-                {(i === 0 || choices[i - 1].provider !== m.provider || choices[i - 1].ready !== m.ready) && (
-                  <small>
-                    {m.ready ? '已就绪' : '待授权'} · {m.provider}
-                  </small>
+                {(i === 0 || choices[i - 1].provider !== m.provider) && (
+                  <small className="pi-group">{m.provider}</small>
                 )}
                 <button
                   type="button"
@@ -115,184 +123,17 @@ export function ModelPicker({
                 </button>
               </div>
             ))}
-            {!choices.length && <small>没有匹配的模型</small>}
           </div>
+          {!choices.length && <div className="pi-empty">
+            <p role="status">{!catalog
+              ? busy ? '正在读取模型目录…' : '暂时无法读取模型目录，请重新打开重试'
+              : available.length ? '没有匹配的已授权模型' : '暂无已授权的可选模型，请先在设置中配置提供商授权'}</p>
+            {catalog && !available.length && onOpenAuth && (
+              <button type="button" className="sm primary" onClick={onOpenAuth}>前往设置授权</button>
+            )}
+          </div>}
         </div>
       )}
     </div>
-  )
-}
-export function ProviderAccess() {
-  const [catalog, set] = useState<Catalog>(),
-    [provider, pick] = useState(''),
-    [key, secret] = useState('')
-  const { act, setNotice } = useActions()
-  const load = async () => {
-    const c = await media('aiCatalog', undefined)
-    set(c)
-    pick((prev) => prev || c.providers.find((p) => p.ready)?.id || c.providers[0]?.id || '')
-  }
-  useEffect(() => {
-    void act(load)
-  }, [])
-  const [login, state] = useState<ProviderLogin | null>(null),
-    [answer, respond] = useState('')
-  useEffect(() => {
-    let alive = true
-    async function poll() {
-      const v = await media('aiLoginState', undefined)
-      if (alive) {
-        state(v)
-        if (v?.status === 'done') await load()
-      }
-    }
-    void act(poll)
-    if (login?.status !== 'working')
-      return () => {
-        alive = false
-      }
-    const id = setInterval(() => void act(poll), 900)
-    return () => {
-      alive = false
-      clearInterval(id)
-    }
-  }, [login?.status])
-  const selected = catalog?.providers.find((p) => p.id === provider)
-  return (
-    <fieldset>
-      <legend>提供商授权</legend>
-      <small>已自动读取本机 pi 授权和环境变量。在这里添加的密钥由 Windows 加密保存。</small>
-      <select
-        aria-label="提供商"
-        value={provider}
-        onChange={(e) => {
-          pick(e.target.value)
-          secret('')
-        }}
-      >
-        {catalog?.providers.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name} · {p.ready ? (p.local ? 'Lcut 已授权' : '本机 pi 已就绪') : '待授权'}
-          </option>
-        ))}
-      </select>
-      <input
-        type="password"
-        autoComplete="new-password"
-        aria-label="提供商 API Key"
-        placeholder="API Key"
-        value={key}
-        onChange={(e) => secret(e.target.value)}
-      />
-      <button
-        type="button"
-        disabled={!key.trim()}
-        onClick={() =>
-          void act(async () => {
-            await media('aiProviderKey', { provider, key })
-            secret('')
-            await load()
-            setNotice('授权已保存')
-          })
-        }
-      >
-        保存授权
-      </button>
-      {selected?.oauth && (
-        <button
-          type="button"
-          disabled={login?.status === 'working'}
-          onClick={() =>
-            void act(async () => {
-              await media('aiLogin', provider)
-              state(await media('aiLoginState', undefined))
-            })
-          }
-        >
-          使用 pi 登录
-        </button>
-      )}
-      {selected?.signedIn && (
-        <button
-          type="button"
-          onClick={() =>
-            void act(async () => {
-              if (window.confirm('同时退出本机 pi 中此提供商的授权？')) {
-                await media('aiLogout', provider)
-                await load()
-              }
-            })
-          }
-        >
-          退出 pi 授权
-        </button>
-      )}
-      {login && (
-        <div>
-          <small>
-            {login.message} {login.code}
-          </small>
-          {login.status === 'working' && (
-            <>
-              {login.link && (
-                <button type="button" onClick={() => void act(() => media('aiLoginOpen', undefined))}>
-                  打开授权页面
-                </button>
-              )}
-              {login.prompt && (
-                <label>
-                  {login.prompt.label}
-                  {login.prompt.options ? (
-                    <select value={answer} onChange={(e) => respond(e.target.value)}>
-                      <option value="">选择</option>
-                      {login.prompt.options.map((o) => (
-                        <option value={o.id} key={o.id}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type={login.prompt.secret ? 'password' : 'text'}
-                      value={answer}
-                      autoComplete="off"
-                      onChange={(e) => respond(e.target.value)}
-                    />
-                  )}
-                  <button
-                    type="button"
-                    disabled={!answer}
-                    onClick={() =>
-                      void act(async () => {
-                        await media('aiLoginAnswer', answer)
-                        respond('')
-                      })
-                    }
-                  >
-                    继续登录
-                  </button>
-                </label>
-              )}
-              <button type="button" onClick={() => void act(() => media('aiLoginCancel', undefined))}>
-                取消登录
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      {selected?.local && (
-        <button
-          type="button"
-          onClick={() =>
-            void act(async () => {
-              await media('aiProviderKey', { provider, key: '' })
-              await load()
-            })
-          }
-        >
-          断开 Lcut 授权
-        </button>
-      )}
-    </fieldset>
   )
 }

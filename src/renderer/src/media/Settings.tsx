@@ -1,5 +1,5 @@
 import { Segments } from '../ui'
-import { ModelPicker } from './ModelPicker'
+import { ModelPicker, useModelCatalog } from './ModelPicker'
 import { useEffect, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { MediaConfig, ModelStatus, Params, MediaResults } from '../../../shared/ipc/media'
@@ -132,7 +132,7 @@ function EndpointFields({
   )
 }
 
-export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
+export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: () => void }) {
   const [model, setModel] = useState<ModelStatus>(),
     [config, setConfig] = useState<MediaConfig>(),
     [draft, set] = useState<Params<'saveConfig'>>()
@@ -172,8 +172,9 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
   }, [refresh])
   const [active, setActive] = useState<Engine>('offline')
   const [paused, setPaused] = useState(false)
-  const [piModel, setPiModel] = useState<MediaResults['asrModel']>()
-  const refreshPi = () => media('asrModel', undefined).then(setPiModel, (error) => setNotice(String(error)))
+  const modelCatalog = useModelCatalog()
+  const piSelection = modelCatalog.catalog?.selection.audio
+  const piModel = modelCatalog.catalog?.models.find((m) => m.provider === piSelection?.provider && m.id === piSelection.id)
   useEffect(() => {
     let live = true
     void media('aiSettings', undefined).then(
@@ -189,18 +190,15 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
       live = false
     }
   }, [])
-  useEffect(() => {
-    void refreshPi()
-  }, [refresh])
   const audioDraft = draft?.audio
   const audioLabel =
     config?.audio.mode === 'custom'
       ? '独立配置 · ' +
         config.audio.endpoint.model +
         (config.audio.endpoint.hasKey ? ' · 已存密钥' : ' · 未存密钥')
-      : piModel
-        ? piModel.label + (piModel.ready ? ' · 已授权' : ' · 待授权')
-        : 'pi 音频模型尚未选择'
+      : piModel?.ready
+        ? piModel.provider + ' / ' + piModel.id + ' · 已授权'
+        : piSelection ? '当前所选 pi 音频模型未授权' : 'pi 音频模型尚未选择'
   const summary =
     active === 'offline'
       ? 'SenseVoice-Small INT8 · ' +
@@ -330,14 +328,7 @@ export function MediaSettingsPage({ jobs }: { jobs: Job[] }) {
                 change={(mode) => set({ ...draft, audio: { ...audioDraft, mode } })}
               />
               {audioDraft.mode === 'pi' ? (
-                <>
-                  <ModelPicker role="audio" label="音频模型" onChoose={() => void refreshPi()} />
-                  <small>
-                    {piModel
-                      ? piModel.label + ' · ' + (piModel.ready ? '已授权' : '待授权')
-                      : '尚未选择 pi 音频模型'}
-                  </small>
-                </>
+                <ModelPicker role="audio" label="音频模型" {...modelCatalog} onOpenAuth={openAuth} />
               ) : (
                 <EndpointFields
                   label="独立音频模型"

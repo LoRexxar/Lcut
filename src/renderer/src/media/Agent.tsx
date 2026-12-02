@@ -20,10 +20,12 @@ import { platforms } from '../../../shared/platforms'
 import { media, useActions } from './common'
 import { preciseTime } from './ClipPlayer'
 import './agent.css'
-import { ModelPicker, ProviderAccess } from './ModelPicker'
+import { ModelPicker, useModelCatalog } from './ModelPicker'
+import { ProviderAccess } from './ProviderAccess'
 
 export function AgentPreferences() {
   const [cfg, set] = useState<AiSettings>()
+  const modelCatalog = useModelCatalog()
   const { act } = useActions()
   useEffect(() => {
     void act(async () => set(await media('aiSettings', undefined)))
@@ -33,14 +35,18 @@ export function AgentPreferences() {
     set(next)
   }
   return (
-    <section className="panel media-box media-stack">
-      <h2>AI 与自动化</h2>
-      <ModelPicker role="chat" label="主对话模型" />
-      <ModelPicker role="background" label="后台摘要模型" />
-      <ProviderAccess />
+    <div className="media-stack">
+      <section className="panel media-box media-stack">
+        <h2>AI 与自动化</h2>
+        <div className="agent-models">
+          <ModelPicker role="chat" label="主对话模型" {...modelCatalog} />
+          <ModelPicker role="background" label="后台摘要模型" {...modelCatalog} />
+        </div>
+      </section>
+      <ProviderAccess {...modelCatalog} />
       {cfg && (
-        <fieldset>
-          <legend>自动化</legend>
+        <section className="panel media-box media-stack">
+          <h2>自动化</h2>
           <label>
             新增录像转写{' '}
             <select
@@ -63,9 +69,9 @@ export function AgentPreferences() {
             />{' '}
             字幕完成后生成摘要与高光
           </label>
-        </fieldset>
+        </section>
       )}
-    </section>
+    </div>
   )
 }
 const actionName = {
@@ -332,7 +338,8 @@ function ExecutionMode() {
     {mode === 'direct' && <small>物理删除与冷释放仍需确认</small>}
   </div>
 }
-export function AgentPage(links: Links & { selection: RecordingSelection[]; clearSelection: () => void }) {
+export function AgentPage(links: Links & { selection: RecordingSelection[]; clearSelection: () => void; openAuth: () => void }) {
+  const modelCatalog = useModelCatalog()
   const [rows, setRows] = useState<SessionRow[]>([]),
     [id, select] = useState(''),
     [view, show] = useState<SessionView>(),
@@ -497,7 +504,7 @@ export function AgentPage(links: Links & { selection: RecordingSelection[]; clea
       <section className="panel ai-chat">
         <header>
           <h2>{drafts ? '已保存文案' : view?.title || '新会话'}</h2>
-          <ModelPicker role="chat" label="对话模型" />
+          <ModelPicker role="chat" label="对话模型" {...modelCatalog} onOpenAuth={links.openAuth} />
           <ExecutionMode />
         </header>
         <div
