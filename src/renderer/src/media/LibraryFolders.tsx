@@ -38,11 +38,11 @@ export function LibraryFolders({ folders, selection, choose, collapse, subtotal 
       const Icon = depth ? Folder : node.kind === 'local' ? HardDrive : Database
       return <li key={id}>
         <div className="library-folder-row" style={{ paddingInlineStart: 6 + Math.min(depth, 6) * 10 }}>
-          {nested ? <button type="button" className="library-folder-expand" aria-expanded={open}
+          {nested ? <button type="button" className="sm library-folder-expand" aria-expanded={open}
             aria-label={(open ? '收起 ' : '展开 ') + name} onClick={() => setExpanded((v) => ({ ...v, [id]: !open }))}>
             {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </button> : <span className="library-folder-expand" />}
-          <button type="button" className="library-folder-pick" aria-pressed={active} title={name}
+          <button type="button" className="sm library-folder-pick" aria-pressed={active} title={name}
             onClick={() => choose({ directoryId: node.directoryId, folderPath: node.folderPath })}>
             <Icon size={14} /><span>{name}</span>
             <span className="library-folder-count">{subtotal ? node.totalCount : node.directCount}</span>
@@ -54,7 +54,7 @@ export function LibraryFolders({ folders, selection, choose, collapse, subtotal 
   }
   return <nav className="library-folders panel" aria-label="文件夹导航">
     <header><h3><FolderTree size={16} /> 文件夹</h3>
-      <button type="button" className="ghost" aria-label="折叠文件夹导航" onClick={collapse}><PanelLeftClose size={16} /></button>
+      <button type="button" className="icon sm ghost" aria-label="折叠文件夹导航" onClick={collapse}><PanelLeftClose size={16} /></button>
     </header>
     <button type="button" className="library-folder-all" aria-pressed={selection.directoryId === undefined}
       onClick={() => choose({})}>全部文件夹</button>

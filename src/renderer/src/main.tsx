@@ -119,14 +119,12 @@ function Status({ info }: { info: Overview }) {
     <>
       <div className="stats">
         <article>
-          <Database />
-          <small>本地数据库</small>
+          <header><small>本地数据库</small><Database /></header>
           <strong>已连接</strong>
           <span>SQLite {info.database.version}</span>
         </article>
         <article>
-          <Network />
-          <small>受控引擎</small>
+          <header><small>受控引擎</small><Network /></header>
           <strong>
             {ready}
             <em> / {info.binaries.length}</em>
@@ -134,8 +132,7 @@ function Status({ info }: { info: Overview }) {
           <span>通过版本检查</span>
         </article>
         <article>
-          <Cpu />
-          <small>硬件编码器</small>
+          <header><small>硬件编码器</small><Cpu /></header>
           <strong>
             {info.encoders.filter((e) => e.available).length}
             <em> 项可用</em>
@@ -214,10 +211,14 @@ function Tasks({
   jobs,
   retry,
   cancel,
+  refresh,
+  busy,
 }: {
   jobs: Job[]
   retry: (id: number) => void
   cancel: (id: number) => void
+  refresh: () => void
+  busy: boolean
 }) {
   const [filter, setFilter] = useState('all'),
     [kind, setKind] = useState('')
@@ -241,14 +242,17 @@ function Tasks({
             ),
           ]}
         />
-        <select aria-label="任务类型" value={kind} onChange={(e) => setKind(e.target.value)}>
-          <option value="">全部类型</option>
-          {Object.entries(jobNames).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
-          ))}
-        </select>
+        <div className="buttons">
+          <select aria-label="任务类型" value={kind} onChange={(e) => setKind(e.target.value)}>
+            <option value="">全部类型</option>
+            {Object.entries(jobNames).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={refresh} disabled={busy}><RefreshCw size={15} />刷新任务</button>
+        </div>
       </div>
       {!shown.length ? (
         <div className="empty">
@@ -267,11 +271,11 @@ function Tasks({
                 <b>{jobNames[job.type] ?? job.type}</b>
                 {job.lastError && <p className="errorText">{job.lastError}</p>}
               </div>
-              <div>
+              <div className="task-meter">
                 <small>
                   尝试 {job.attempts} / {job.maxAttempts}
                 </small>
-                <progress max="100" aria-label="任务进度" value={job.progress} />{' '}
+                <progress max="100" aria-label="任务进度" value={job.progress} />
                 <small>{job.progress}%</small>
               </div>
               <div>
@@ -504,6 +508,8 @@ function App() {
           {page === '任务中心' && (
             <Tasks
               jobs={jobs}
+              busy={busy}
+              refresh={() => void action(async () => setJobs(await api.listJobs()))}
               retry={(id) => void action(() => api.retryJob(id))}
               cancel={(id) => void action(() => api.media('cancel', id))}
             />

@@ -568,7 +568,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
                     {c.id === g.keepLocationId ? ' · 建议保留' : g.kind === 'exact' ? ' · 建议清理' : ''}
                   </small>
                 </div>
-                <div>
+                <div className="duplicate-decisions">
                   <label>
                     <input
                       type="radio"

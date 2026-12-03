@@ -609,7 +609,7 @@ export function PublishPage({ jobs, viewClip, openDraft }: { jobs: Job[]; viewCl
       {tab === '创建发布' && (
         <div className="publish-grid">
           <div className="media-stack">
-            <section className="panel media-box media-form">
+            <section className="panel media-box media-form publish-asset-form">
               <h2 className="wide">{edit ? '编辑发布草稿' : '发布资产'}</h2>
               <label>
                 选择成片

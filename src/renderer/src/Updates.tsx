@@ -128,6 +128,9 @@ function UpdateProxy({
               onBlur={flushQuietly}
             />
           )}
+          <button type="button" disabled={busy || incomplete} onClick={() => void test()}>
+            {busy ? '处理中…' : '测试更新连通性'}
+          </button>
         </div>
         <small role="status" className={error || incomplete ? 'update-error' : undefined}>
           {error || (pendingSave ? '正在保存…' : incomplete ? '填写有效的代理地址后自动保存' : '已自动保存')}
@@ -137,11 +140,6 @@ function UpdateProxy({
             {feedback.text}
           </small>
         )}
-      </div>
-      <div className="buttons">
-        <button type="button" disabled={busy || incomplete} onClick={() => void test()}>
-          {busy ? '处理中…' : '测试更新连通性'}
-        </button>
       </div>
     </form>
   )
@@ -184,10 +182,7 @@ export function UpdatePanel({
       <header>
         <ArrowDownToLine size={18} />
         <h2 id="app-update-title">应用更新</h2>
-      </header>
-      <div className="row update-summary">
-        <div aria-live="polite">
-          <b>{state ? '当前版本 v' + state.currentVersion : '正在读取版本…'}</b>
+        <span className="update-status" aria-live="polite">
           <Pill
             tone={
               failed
@@ -201,6 +196,11 @@ export function UpdatePanel({
           >
             {labels[status]}
           </Pill>
+        </span>
+      </header>
+      <div className="row update-summary">
+        <div aria-live="polite">
+          <b>{state ? '当前版本 v' + state.currentVersion : '正在读取版本…'}</b>
           <small className={failed ? 'update-error' : undefined}>
             {state?.message ?? '检查是否有可用的新版本。'}
           </small>

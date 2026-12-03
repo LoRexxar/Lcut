@@ -33,6 +33,7 @@ win:
       arch: [x64]
   icon: resources/icon.png
 nsis:
+  artifactName: ${productName}-Setup-${version}.${ext}
   oneClick: true
   perMachine: false
   differentialPackage: true

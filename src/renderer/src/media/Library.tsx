@@ -499,10 +499,10 @@ export function LibraryPage({
         <nav aria-label="录像分组">
           {groups?.map((item) => <button key={item.id} type="button" disabled={busy} aria-current={groupId === item.id ? 'page' : undefined}
             onClick={() => { if (groupId !== item.id) changeGroup(String(item.id)) }}>
-            {item.name} <span>{item.recordingCount}</span>
+            {item.name} <span className="count">{item.recordingCount}</span>
           </button>)}
           <button type="button" disabled={busy || !scopeReady} aria-current={scopeReady && groupId === undefined ? 'page' : undefined}
-            onClick={() => { if (groupId !== undefined) changeGroup('all') }}>全部 <span>{total}</span></button>
+            onClick={() => { if (groupId !== undefined) changeGroup('all') }}>全部 <span className="count">{total}</span></button>
         </nav>
         <div className="buttons">
           <button type="button" onClick={() => setGroupEditor('new')}><Plus size={15} /> 新建分组</button>

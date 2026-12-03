@@ -1,5 +1,11 @@
 @import 'tailwindcss';
 
+:root {
+  --control-height: 34px;
+  --compact-height: 28px;
+  --choice-size: 15px;
+}
+
 :root,
 [data-theme='light'] {
   color-scheme: light;
@@ -156,7 +162,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 34px;
+  min-height: var(--control-height);
   padding: 5px 12px;
   white-space: nowrap;
   line-height: 1.35;
@@ -169,6 +175,9 @@ button {
     background 0.15s,
     border-color 0.15s,
     color 0.15s;
+}
+button:where(:not(.frame,.pub-cover,.hit-play,.cue-jump,.switch)) {
+  height: var(--control-height);
 }
 button:hover:not(:disabled) {
   background: var(--soft);
@@ -190,7 +199,6 @@ button.primary {
   color: var(--inverse);
   background: var(--action);
   border-color: var(--action);
-  min-height: 34px;
   font-weight: 600;
 }
 button.primary:hover:not(:disabled) {
@@ -209,17 +217,18 @@ button.danger:hover:not(:disabled) {
   background: var(--bad-bg);
   border-color: var(--bad);
 }
-button.sm {
-  min-height: 28px;
+:is(button, input, select).sm {
+  height: var(--compact-height);
+  min-height: var(--compact-height);
   font-size: 12px;
   padding: 4px 9px;
 }
 button.icon {
-  width: 34px;
+  width: var(--control-height);
   padding: 5px;
 }
 button.icon.sm {
-  width: 28px;
+  width: var(--compact-height);
 }
 button:focus-visible,
 summary:focus-visible,
@@ -236,11 +245,16 @@ textarea {
   border-radius: 7px;
   background: var(--paper);
   padding: 6px 10px;
-  min-height: 34px;
+  min-height: var(--control-height);
   outline: 0;
   transition:
     border-color 0.15s,
     box-shadow 0.15s;
+}
+input:where(:not([type='checkbox'],[type='radio'],[type='range'],[type='color'])),
+select {
+  height: var(--control-height);
+  line-height: 1.35;
 }
 input::placeholder,
 textarea::placeholder {
@@ -266,18 +280,27 @@ select:focus-visible,
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
+:is(input[type='checkbox'], input[type='radio']) {
+  width: var(--choice-size);
+  height: var(--choice-size);
+  margin: 0;
+  vertical-align: middle;
+  cursor: pointer;
+  flex: none;
+  accent-color: var(--accent);
+}
+label:where(:has(> :is(input[type='checkbox'], input[type='radio']))) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
 input[type='checkbox'] {
   appearance: none;
   display: inline-grid;
   place-content: center;
-  width: 15px;
-  height: 15px;
   border: 1px solid var(--edge);
   border-radius: 4px;
-  vertical-align: -2px;
-  cursor: pointer;
   background: var(--paper);
-  flex: none;
 }
 input[type='checkbox']:checked {
   background: var(--accent);
@@ -369,7 +392,6 @@ progress::-webkit-progress-value {
   background: none;
   box-shadow: none;
   color: var(--text);
-  min-height: 37px;
   gap: 12px;
   margin-bottom: 3px;
 }
@@ -514,10 +536,16 @@ main {
 }
 .stats article {
   padding: 18px 20px;
-  position: relative;
+  display: grid;
+  grid-template-rows: auto auto 1fr;
 }
-.stats article > svg {
-  float: right;
+.stats header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stats header > svg {
   width: 35px;
   height: 35px;
   padding: 8px;
@@ -525,11 +553,11 @@ main {
   color: var(--accent);
   background: var(--accent-bg);
 }
-.stats article:first-child > svg {
+.stats article:first-child header > svg {
   background: var(--good-bg);
   color: var(--good);
 }
-.stats article:last-child > svg {
+.stats article:last-child header > svg {
   background: var(--violet-bg);
   color: var(--violet);
 }
@@ -618,13 +646,15 @@ main {
 .platform-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   white-space: nowrap;
   border-radius: 99px;
   font-size: 11px;
   font-weight: 550;
-  padding: 2px 8px;
-  line-height: 1.6;
+  height: 22px;
+  padding: 0 8px;
+  line-height: 1;
   background: var(--soft);
   color: var(--muted);
 }
@@ -688,21 +718,29 @@ main {
   gap: 8px;
   align-items: center;
   justify-content: end;
+  flex-wrap: wrap;
 }
 .task b {
   display: block;
 }
-.task progress {
-  width: 70%;
+.task-meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4ch;
+  align-items: center;
+  gap: 3px 8px;
+  font-variant-numeric: tabular-nums;
 }
+.task-meter > small:first-child { grid-column: 1/-1; }
+.task-meter > small:last-child { text-align: right; }
 .segments {
-  padding: 3px;
+  padding: 2px;
   border: 1px solid var(--line);
   border-radius: 9px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  align-self: flex-start;
+  justify-self: start;
+  width: fit-content;
   max-width: 100%;
   flex-wrap: wrap;
   background: var(--soft);
@@ -714,7 +752,8 @@ main {
   background: transparent;
   box-shadow: none;
   color: var(--muted);
-  min-height: 26px;
+  height: var(--compact-height);
+  min-height: var(--compact-height);
   font-size: 12px;
 }
 .segments button[aria-pressed='true'],
@@ -903,11 +942,6 @@ main {
   gap: 6px;
   margin-left: 3px;
 }
-.bar-actions button.primary {
-  min-height: 28px;
-  padding: 4px 9px;
-  font-size: 12px;
-}
 .toast {
   animation:
     toast-in 0.16s ease-out,
@@ -924,7 +958,7 @@ main {
 }
 
 .update-summary > div:first-child { min-width: 0; }
-.update-summary .pill { margin-inline-start: 9px; }
+.update-status { margin-inline-start: auto; flex: none; }
 .update-summary small { white-space: pre-line; overflow-wrap: anywhere; }
 .update-summary .update-error { color: var(--bad); }
 .update-progress { padding: 0 16px 16px; }
@@ -933,6 +967,7 @@ main {
 .bar-end .update-badge { min-height: 28px; height: 28px; border-radius: 99px; color: var(--accent); }
 
 .update-proxy .inline { margin-top: 8px; flex-wrap: wrap; }
+.update-proxy > div { width: 100%; }
 .update-proxy input { width: min(260px, 100%); }
 .update-proxy .update-error, .form-error { color: var(--bad); overflow-wrap: anywhere; }
 

@@ -80,9 +80,9 @@ function EndpointFields({
   return (
     <fieldset className="wide">
       <legend>{label}</legend>
-      <small>{setup}</small>
+      <small className="wide">{setup}</small>
       {options && (
-        <label>
+        <label className="wide">
           服务预设
           <select
             value={preset}
@@ -132,7 +132,7 @@ function EndpointFields({
           清除已存密钥
         </label>
       )}
-      {incomplete && <small className="form-error">{incompleteText}</small>}
+      {incomplete && <small className="wide form-error">{incompleteText}</small>}
     </fieldset>
   )
 }
@@ -374,13 +374,13 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
             flushQuietly()
           }}
         >
-          <div className="wide media-row">
-            {error && <small className="form-error">{error}</small>}
-            {saveStatus('media-save-status')}
-          </div>
           {audioDraft && (
             <section className="wide media-stack" aria-label="大模型语音识别">
-              <h2>大模型语音识别</h2>
+              <header className="media-row">
+                <h2>大模型语音识别</h2>
+                {saveStatus('media-save-status')}
+              </header>
+              {error && <small className="form-error">{error}</small>}
               <small>识别时向所选服务发送音频片段和热词。独立配置仅用于转写。</small>
               <Segments
                 choices={[

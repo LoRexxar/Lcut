@@ -278,9 +278,10 @@ export function SearchPage({
       {preview && <SearchPreview key={preview.recordingId} hit={preview} close={() => setPreview(undefined)} viewClip={viewClip} />}
       {hits?.map((h) => (
         <article className="panel media-box search-hit" key={h.cue.id}>
-          <div className="media-row">
-            <b>{h.title}</b>
-            <div className="tags">
+          <header className="media-row search-hit-header">
+            <div className="inline">
+              <b>{h.title}</b>
+              <div className="tags">
               <Pill tone={h.online ? 'good' : 'neutral'}>
                 {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '原片在线' : '原片离线'}
               </Pill>
@@ -289,8 +290,13 @@ export function SearchPage({
                   {source}
                 </Pill>
               ))}
+              </div>
             </div>
-          </div>
+            <button onClick={() => viewClip(h.recordingId, h.cue.startMs)}>
+              从此处提取
+              <ArrowUpRight size={14} />
+            </button>
+          </header>
           <p>
             <button className="sm ghost hit-play" title="在此处内联预览" onClick={() => setPreview(h)}><time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}</button>
           </p>
@@ -303,10 +309,6 @@ export function SearchPage({
             ))}
           </details>
           <button className="sm" onClick={() => setPreview(h)}>预览与波形</button>
-          <button onClick={() => viewClip(h.recordingId, h.cue.startMs)} className="hit-action">
-            从此处提取
-            <ArrowUpRight size={14} />
-          </button>
           {h.syncStatus === 'nas_only' && (
             <button
               onClick={() =>

@@ -40,8 +40,8 @@
 .waveform-gain input[type='range'] { width: clamp(52px, 9vw, 130px); flex: 0 1 120px; min-width: 50px; }
 .waveform-gain .waveform-value { flex: none; color: var(--muted); font-size: 10px; }
 .waveform-value input { width: 56px; padding-inline: 7px; font-variant-numeric: tabular-nums; }
-.audio-waveform.compact .waveform-value input { min-height: 29px; padding-block: 3px; }
-.audio-waveform.compact .waveform-tools .segments button { padding-inline: 6px; font-size: 11px; min-height: 23px; }
+.audio-waveform.compact .waveform-value input { padding-block: 3px; }
+.audio-waveform.compact .waveform-tools .segments button { padding-inline: 6px; font-size: 11px; }
 .audio-waveform.compact .waveform-actions { gap: 5px; }
 .audio-waveform.compact .waveform-actions button { padding-inline: 6px; font-size: 11px; }
 .waveform-view {
@@ -122,9 +122,9 @@
 .waveform-threshold, .waveform-head { position: absolute; pointer-events: none; }
 .waveform-threshold { inset-inline: 0; border-top: 1px dashed var(--wave-threshold); transition: top .16s ease; }
 .waveform-threshold span {
-  float: right;
+  position: absolute;
+  right: 2px;
   transform: translateY(-52%);
-  margin-right: 2px;
   color: var(--wave-threshold);
   background: var(--warn-bg);
   padding: 1px 5px;
