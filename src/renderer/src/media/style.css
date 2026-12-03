@@ -99,6 +99,10 @@ legend {
 .media-form .buttons {
   align-self: end;
 }
+.media-form label > .buttons {
+  width: 100%;
+  align-self: stretch;
+}
 .media-form > button {
   justify-self: start;
 }

@@ -97,7 +97,7 @@ function Directories({ rows, groups, groupId, refresh }: {
             })
           }}
         >
-          <label>
+          <label className="wide">
             目录路径
             <div className="buttons">
               <input required value={draft.path} onChange={(e) => set({ ...draft, path: e.target.value })} />
