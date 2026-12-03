@@ -20,7 +20,7 @@ import type {
 import type { Params } from '../../../shared/ipc/media'
 import type { Subtitles } from '../asr/subtitles'
 import { libraryPolicies } from './policies'
-import { folders } from './groups'
+import { directoryGroup, folders } from './groups'
 
 type Copy = DuplicateCopy & { hash: string | null; duration: number | null; enabled: number }
 type RecordRow = {
@@ -52,17 +52,21 @@ const normalize = (value: string) =>
     .normalize('NFKC')
     .toLocaleLowerCase('zh-CN')
     .replace(/[\p{P}\p{Z}\s]+/gu, '')
-const base = (c: DuplicateCopy) => basename(c.file, extname(c.file)).normalize('NFC').toLowerCase()
-const formatVariant = (a: Copy, b: Copy) => base(a) !== '' && base(a) === base(b) && a.format !== b.format
+const base = (c: DuplicateCopy) => normalize(basename(c.file.replaceAll('\\', '/'), extname(c.file)))
+const sameTitle = (a: Copy, b: Copy) => normalize(a.title) !== '' && normalize(a.title) === normalize(b.title)
+const durationKnown = (copy: Copy) => (copy.duration ?? 0) > 0
+const durationClose = (a: Copy, b: Copy) => Math.abs(a.duration! - b.duration!) <= 5000
+function formatVariant(a: Copy, b: Copy) {
+  return !!a.format && !!b.format && a.format !== b.format && (
+    (base(a) !== '' && base(a) === base(b)) ||
+    (sameTitle(a, b) && (!durationKnown(a) || !durationKnown(b) || durationClose(a, b)))
+  )
+}
 function suspected(a: Copy, b: Copy) {
   return (
     a.recordingId !== b.recordingId &&
     !formatVariant(a, b) &&
-    normalize(a.title) !== '' &&
-    normalize(a.title) === normalize(b.title) &&
-    a.duration !== null &&
-    b.duration !== null &&
-    Math.abs(a.duration - b.duration) <= 5000
+    sameTitle(a, b) && durationKnown(a) && durationKnown(b) && durationClose(a, b)
   )
 }
 
@@ -89,23 +93,29 @@ export class LibraryManagement {
   ) {}
 
   groups(): LibraryGroup[] {
-    return this.db.prepare(`
-      SELECT g.id,g.name,count(DISTINCT d.id) directoryCount,count(DISTINCT l.recording_id) recordingCount
+    return (this.db.prepare(`
+      SELECT g.id,g.name,g.auto_highlights autoHighlights,g.highlight_skill highlightSkill,
+        count(DISTINCT d.id) directoryCount,count(DISTINCT l.recording_id) recordingCount
       FROM library_groups g LEFT JOIN storage_directories d ON d.group_id=g.id AND NOT d.is_cache
       LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
       GROUP BY g.id ORDER BY g.sort_order,g.id
-    `).all() as LibraryGroup[]
+    `).all() as LibraryGroup[]).map((group) => ({ ...group, autoHighlights: !!group.autoHighlights }))
   }
-  saveGroup({ id, name }: Params<'saveLibraryGroup'>) {
-    const title = name.trim()
-    if (!title) throw new Error('请填写分组名称')
+  saveGroup({ id, name, autoHighlights, highlightSkill }: Params<'saveLibraryGroup'>) {
+    const title = name?.trim()
+    if (title === '' || (id === undefined && !title)) throw new Error('请填写分组名称')
     return this.db.transaction(() => {
-      if (this.groups().some((group) => group.id !== id && group.name.normalize().toLowerCase() === title.normalize().toLowerCase()))
+      if (title && (this.db.prepare('SELECT id,name FROM library_groups').all() as { id: number; name: string }[])
+        .some((group) => group.id !== id && group.name.normalize().toLowerCase() === title.normalize().toLowerCase()))
         throw new Error('分组名称已存在')
       if (id === undefined) return Number(this.db.prepare(`
-        INSERT INTO library_groups(name,sort_order) SELECT ?,coalesce(max(sort_order),-1)+1 FROM library_groups
-      `).run(title).lastInsertRowid)
-      if (!this.db.prepare('UPDATE library_groups SET name=? WHERE id=?').run(title, id).changes)
+        INSERT INTO library_groups(name,sort_order,auto_highlights,highlight_skill)
+        SELECT ?,coalesce(max(sort_order),-1)+1,?,? FROM library_groups
+      `).run(title, Number(autoHighlights ?? false), highlightSkill ?? null).lastInsertRowid)
+      if (!this.db.prepare(`UPDATE library_groups SET name=coalesce(?,name),auto_highlights=coalesce(?,auto_highlights),
+        highlight_skill=CASE WHEN ? THEN ? ELSE highlight_skill END WHERE id=?`)
+        .run(title ?? null, autoHighlights === undefined ? null : Number(autoHighlights),
+          Number(highlightSkill !== undefined), highlightSkill ?? null, id).changes)
         throw new Error('录像分组已移除')
       return id
     })()
@@ -123,11 +133,17 @@ export class LibraryManagement {
   folders({ groupId, directoryId }: Params<'libraryFolders'>) {
     return folders(this.db, groupId, directoryId)
   }
+  assignDirectory({ directoryId, groupId }: Params<'assignDirectoryGroup'>) {
+    if (!this.db.prepare('UPDATE storage_directories SET group_id=? WHERE id=? AND NOT is_cache')
+      .run(directoryGroup(this.db, groupId), directoryId).changes) throw new Error('录像目录已移除')
+    this.changed()
+  }
   directories(): DirectoryPriority[] {
     return (
       this.db
         .prepare(
-          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.group_id groupId,g.name groupName
+          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.group_id groupId,g.name groupName,
+          (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND l.state='present') recordingCount
           FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
           WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
@@ -482,11 +498,27 @@ export class LibraryManagement {
         else map.set(key, [copy])
       }
     }
-    const variants = [...names.values()].filter((group) => new Set(group.map((c) => c.format)).size > 1)
+    const variants: Copy[][] = []
+    const variantIds = new Set<number>()
+    for (const first of copies) {
+      if (variantIds.has(first.id)) continue
+      const peers = new Set([...(names.get(base(first)) ?? []), ...(candidates.get(normalize(first.title)) ?? [])])
+      const other = [...peers].find((copy) => !variantIds.has(copy.id) && formatVariant(first, copy))
+      if (!other) continue
+      const group = [first, other]
+      const related = new Set([...peers, ...(names.get(base(other)) ?? []), ...(candidates.get(normalize(other.title)) ?? [])])
+      for (const copy of related) {
+        if (group.includes(copy) || variantIds.has(copy.id) || !copy.format) continue
+        // 改换保留项后，仍需对每个拟清理的不同后缀副本通过独立复核。
+        if (group.every((peer) => peer.format === copy.format || formatVariant(peer, copy))) group.push(copy)
+      }
+      for (const copy of group) variantIds.add(copy.id)
+      variants.push(group)
+    }
     const potential: Copy[][] = []
     const seen = new Set<string>()
     for (const group of candidates.values()) {
-      let rest = group
+      let rest = group.filter((copy) => !variantIds.has(copy.id))
       while (rest.length > 1) {
         const [first, ...tail] = rest
         const matches: Copy[] = []
@@ -614,7 +646,7 @@ export class LibraryManagement {
             result.skipped += group.deleteLocationIds.length - targets.length
             if (!targets.length) continue
             const exact = group.kind === 'exact'
-            const mergeRecords = exact || (group.kind === 'format_variant' && !this.subtitles?.list(keep.recordingId).length)
+            const mergeRecords = exact || group.kind === 'format_variant'
             let retention: Replica
             const prepared: { target: Copy; replica: Awaited<ReturnType<Sync['safeReplica']>> }[] = []
             try {

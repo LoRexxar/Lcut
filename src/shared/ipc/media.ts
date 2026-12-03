@@ -57,7 +57,7 @@ export const mediaInputs = {
     tags: z.array(short).max(100),
   }),
   thumbnail: id,
-  asr: z.object({ id, engine: asrEngine, denoise: denoiseConfig.optional() }),
+  asr: z.object({ id, engine: asrEngine.optional(), denoise: denoiseConfig.optional() }),
   transcript: id,
   importSubs: id,
   editCue: z.object({ id, text: z.string().trim().min(1).max(20000) }),

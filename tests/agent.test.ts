@@ -10,9 +10,10 @@ import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles } from '../src/main/services/asr/subtitles'
 import { modelEndpoint } from './agent-provider'
-import { readyModels } from '../src/renderer/src/media/modelChoices'
+import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
+import type { Catalog } from '../src/shared/ipc/agent'
 import { HighlightSkills } from '../src/main/services/agent/skills'
-import { AgentSettings } from '../src/main/services/agent/runtime'
+import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 
 test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
@@ -28,6 +29,20 @@ test('模型选择仅列出适合当前用途的已授权模型，授权状态�
   assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gemini-pro', 'gpt-audio'])
   models[0].ready = models[1].ready = false
   assert.deepEqual(readyModels(models, 'audio'), [])
+  const catalog: Catalog = { models, selection: { chat: null, background: null, audio: null }, thinking: 'off', providers: [] }
+  assert.match(audioEmptyMessage(catalog), /配置提供商授权/)
+  catalog.providers.push({ id: 'anthropic', name: 'Anthropic', ready: true, disabled: false, signedIn: false, local: false, oauth: false })
+  assert.match(audioEmptyMessage(catalog), /当前已授权的大模型暂不支持原生音频输入/)
+  for (const provider of ['google', 'google-vertex', 'google-gemini-cli']) {
+    const api = provider === 'google-vertex' ? 'google-vertex' : 'google-generative-ai'
+    assert.equal(audioFormat({ provider, api, id: 'gemini-2.5-flash' }), 'gemini')
+    assert.equal(audioFormat({ provider, api, id: 'gemini-3-pro-image-preview' }), undefined)
+  }
+  assert.equal(audioFormat({ provider: 'opencode-go', api: 'google-generative-ai', id: 'gemini-3-flash', input: ['audio'] }), undefined)
+  assert.equal(audioFormat({ provider: 'openai', api: 'openai-responses', id: 'gpt-4o-mini-audio-preview' }), 'openai')
+  assert.equal(audioFormat({ provider: 'dashscope', api: 'openai-completions', id: 'qwen3-omni-flash' }), 'openai')
+  assert.equal(audioFormat({ provider: 'custom', api: 'openai-completions', id: 'sound', input: ['text', 'audio'] }), 'openai')
+  assert.equal(audioFormat({ provider: 'openrouter', api: 'openai-completions', id: 'qwen3-omni-flash' }), undefined)
 })
 
 test('原生 Skill 发现按自定义、pi、内置取舍并持久化默认策略', async () => {
@@ -122,7 +137,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
           fixture: {
             baseUrl: http.url,
             api: 'openai-completions',
-            models: ['chat', 'cheap', 'test-audio'].map((id) => ({ id })),
+            models: [{ id: 'chat' }, { id: 'cheap' }, { id: 'test-audio', input: ['text', 'audio'] }],
           },
           'fixture-expired': {
             baseUrl: http.url, api: 'openai-completions', models: [{ id: 'chat' }],
@@ -175,7 +190,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
       ['audio', 'test-audio'],
     ] as const)
       await m.aiChoose({ role, model: { provider: 'fixture', id } })
-    await m.automation({ autoAsr: 'audio', autoSummary: true })
+    await m.automation({ autoAsr: 'audio' })
+    await m.saveLibraryGroup({ id: 1, autoHighlights: true })
     await m.saveConfig({
       cloud: { baseUrl: http.url, model: 'asr' },
       embedding: { baseUrl: '', model: '' },

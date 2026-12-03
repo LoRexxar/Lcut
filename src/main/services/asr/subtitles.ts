@@ -135,6 +135,7 @@ export class Subtitles {
       lines.forEach((c, i) => stmt.run(t, r, i, c.startMs, c.endMs, c.text))
       this.db.prepare("UPDATE recordings SET asr_status='ready' WHERE id=?").run(r)
       this.chunk(t, r)
+      return t
     })()
   }
   edit(id: number, text: string) {

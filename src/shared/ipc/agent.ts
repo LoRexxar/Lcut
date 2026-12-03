@@ -51,6 +51,18 @@ export const denoiseConfig = z.object({
 export type Denoise = z.infer<typeof denoiseConfig>
 export const asrEngine = z.enum(['offline', 'audio', 'cloud'])
 export type AsrEngine = z.infer<typeof asrEngine>
+export const asrPriority = z.array(z.object({ engine: asrEngine, enabled: z.boolean() })).length(3)
+  .refine((chain) => new Set(chain.map(({ engine }) => engine)).size === 3, '每个转写引擎只能出现一次')
+export type AsrPriority = z.infer<typeof asrPriority>
+export const refreshEngine = z.enum(['audio', 'cloud'])
+export type AsrRefreshCandidate = {
+  id: number
+  title: string
+  engine: string
+  durationMs: number | null
+  recordedAt: number
+  locations: { group: string | null; directory: string }[]
+}
 export const aiExecutionMode = z.enum(['direct', 'confirm'])
 export const revealTarget = z.strictObject({ kind: z.enum(['recording', 'asset', 'extract']), id })
 export const operationInputs = {
@@ -166,6 +178,11 @@ export const agentInputs = {
     defaultAsr: asrEngine.optional(),
     autoSummary: z.boolean().optional(),
   }),
+  asrPriority: z.undefined(),
+  setAsrPriority: asrPriority,
+  setAutoAsr: z.boolean(),
+  asrRefreshCandidates: z.object({ groupId: id.optional(), directoryId: id.optional(), targetEngine: refreshEngine }),
+  asrRefreshHistory: z.object({ recordingIds: z.array(id).min(1), engine: refreshEngine }),
   aiSettings: z.undefined(),
   aiMode: aiExecutionMode,
   aiReveal: revealTarget,
@@ -215,6 +232,11 @@ export interface AgentResults {
   aiTestProvider: ProviderTest
   aiDisableProvider: void
   automation: void
+  asrPriority: AsrPriority
+  setAsrPriority: void
+  setAutoAsr: void
+  asrRefreshCandidates: AsrRefreshCandidate[]
+  asrRefreshHistory: number[]
   aiDrafts: Card[]
   aiSettings: AiSettings
   aiMode: void

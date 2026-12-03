@@ -1,9 +1,12 @@
 import { Pill, Segments } from '../ui'
-import { ModelPicker, useModelCatalog } from './ModelPicker'
+import { AudioModelHelp, ModelPicker, useModelCatalog } from './ModelPicker'
+import { readyModels } from './modelChoices'
+import { AsrRefresh, asrLabels } from './AsrRefresh'
 import { useEffect, useRef, useState } from 'react'
 import { createSaveQueue, useAutoSave } from '../autoSave'
 import { configChanges, fromConfig, type ConfigDraft } from './configDraft'
 import type { Job } from '../../../shared/ipc'
+import type { AsrPriority } from '../../../shared/ipc/agent'
 import type { MediaConfig, ModelStatus, Params, MediaResults } from '../../../shared/ipc/media'
 import { media, changedJobs, useActions } from './common'
 
@@ -17,12 +20,6 @@ const audioPresets = [
   ['通义千问 Omni', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen3-omni-flash'],
   ['OpenAI GPT Audio', 'https://api.openai.com/v1', 'gpt-audio'],
 ]
-const engines = [
-  ['offline', '内置离线模型'],
-  ['audio', '大模型语音识别'],
-  ['cloud', '专用云端语音'],
-] as const
-type Engine = (typeof engines)[number][0]
 const saveQueue = createSaveQueue()
 const incompleteText = '当前项尚未填写完整，补全后自动保存'
 function AsrTest({ engine, beforeTest }: { engine?: Params<'testAsr'>; beforeTest?: () => Promise<void> }) {
@@ -213,17 +210,18 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
     const pending = configChanges(current.current, saved.current, previous.current).incomplete
     if ((kind && pending.has(kind)) || pending.has('hotwords')) throw new Error(incompleteText)
   }
-  const [active, setActive] = useState<Engine>('offline')
+  const [chain, setChain] = useState<AsrPriority>()
   const [paused, setPaused] = useState(false)
+  const [refreshHistory, setRefreshHistory] = useState(false)
   const modelCatalog = useModelCatalog()
   const piSelection = modelCatalog.catalog?.selection.audio
   const piModel = modelCatalog.catalog?.models.find((m) => m.provider === piSelection?.provider && m.id === piSelection.id)
   useEffect(() => {
     let live = true
-    void media('aiSettings', undefined).then(
-      (p) => {
+    void Promise.all([media('aiSettings', undefined), media('asrPriority', undefined)]).then(
+      ([p, priority]) => {
         if (live) {
-          setActive(p.defaultAsr)
+          setChain(priority)
           setPaused(p.autoAsr === 'off')
         }
       },
@@ -234,45 +232,66 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
     }
   }, [])
   const audioDraft = draft?.audio
-  const audioLabel =
-    config?.audio.mode === 'custom'
-      ? '独立配置 · ' +
-        config.audio.endpoint.model +
-        (config.audio.endpoint.hasKey ? ' · 已存密钥' : ' · 未存密钥')
-      : piModel?.ready && piModel.audio
-        ? piModel.provider + ' / ' + piModel.id + ' · 已授权'
-        : piSelection ? '所选 pi 音频模型不可用，请重新选择' : 'pi 音频模型尚未选择'
-  const summary =
-    active === 'offline'
-      ? 'SenseVoice-Small INT8 · ' +
-        (model?.ready ? (model.bundled ? '内置已就绪' : '本地已就绪') : '检查模型状态')
-      : active === 'audio'
-        ? audioLabel
-        : config?.cloud.model
-          ? config.cloud.model + (config.cloud.hasKey ? ' · 已存密钥' : ' · 未存密钥')
-          : '未配置云端语音服务'
+  const noAudio = modelCatalog.catalog && !readyModels(modelCatalog.catalog.models, 'audio').length
+  const selectCustom = () => { if (audioDraft) change({ audio: { ...audioDraft, mode: 'custom' } }, true) }
+  const readiness = {
+    offline: model?.ready,
+    cloud: config && !!config.cloud.baseUrl && !!config.cloud.model,
+    audio: audioDraft?.mode === 'custom'
+      ? config && !!config.audio.endpoint.baseUrl && !!config.audio.endpoint.model && !incomplete.has('audio')
+      : modelCatalog.catalog && !!piModel?.ready && piModel.audio,
+  }
+  const details = {
+    offline: 'SenseVoice-Small INT8',
+    cloud: config?.cloud.model,
+    audio: audioDraft?.mode === 'custom' ? config?.audio.endpoint.model : piModel?.ready ? piModel.id : undefined,
+  }
+  const enabled = chain?.filter((item) => item.enabled).map((item) => item.engine) ?? []
+  const savePriority = (next: AsrPriority) => void act(async () => {
+    await media('setAsrPriority', next)
+    setChain(next)
+  })
+  function move(index: number, step: -1 | 1) {
+    if (!chain) return
+    const next = [...chain]
+    const item = next[index]
+    next.splice(index, 1)
+    next.splice(index + step, 0, item)
+    savePriority(next)
+  }
   const task = jobs.find((j) => j.type === 'model' && ['running', 'pending'].includes(j.status))
   return (
     <div className="media-stack settings-extra">
-      <section className="panel media-box media-stack" aria-label="当前生效语音识别引擎">
-        <div className="media-row"><h2>当前生效语音识别引擎</h2>{saveStatus()}</div>
-        <Segments
-          choices={engines}
-          label="默认语音识别引擎"
-          value={active}
-          change={(engine) =>
-            void act(async () => {
-              await media('setAsrEngine', engine)
-              setActive(engine)
-            })
-          }
-        />
-        <div>
-          <b>{summary}</b>
-          {paused && <small>自动转写已暂停。手动转写继续使用此默认引擎。</small>}
+      <section className="panel media-box media-stack" aria-label="转写引擎优先级与兜底策略">
+        <h2>转写引擎优先级与兜底策略</h2>
+        {chain?.map(({ engine, enabled }, index) => <div className="media-row" key={engine}>
+          <div>
+            <b>{index + 1}. {asrLabels[engine]}</b>
+            {details[engine] && <small>{details[engine]}</small>}
+          </div>
+          <div className="buttons">
+            <Pill tone={readiness[engine] === undefined ? 'neutral' : readiness[engine] ? 'good' : 'warn'}>
+              {readiness[engine] === undefined ? '检查中…' : readiness[engine] ? '已就绪' : '未就绪'}
+            </Pill>
+            <label className="inline"><input type="checkbox" aria-label={'启用' + asrLabels[engine]}
+              checked={enabled} disabled={busy} onChange={(e) => savePriority(chain.map((item) =>
+                item.engine === engine ? { ...item, enabled: e.target.checked } : item))} />启用</label>
+            <button disabled={busy || !index} aria-label={'上移' + asrLabels[engine]} onClick={() => move(index, -1)}>上移</button>
+            <button disabled={busy || index === chain.length - 1} aria-label={'下移' + asrLabels[engine]} onClick={() => move(index, 1)}>下移</button>
+          </div>
+        </div>)}
+        {chain && <small>{enabled.length ? '转写优先使用 ' + asrLabels[enabled[0]] +
+          (enabled.length > 1 ? '，未就绪或失败时依次尝试 ' + enabled.slice(1).map((engine) => asrLabels[engine]).join('、') + '。' : '。') : '请启用至少一个引擎以使用优先级转写。'}</small>}
+        <div className="buttons">
+          <label className="inline"><input type="checkbox" checked={!paused} disabled={busy || !chain} onChange={(e) => {
+            const checked = e.target.checked
+            void act(async () => { await media('setAutoAsr', checked); setPaused(!checked) })
+          }} />新增录像自动转写</label>
+          <button onClick={() => setRefreshHistory(true)}>刷新历史字幕</button>
         </div>
-        <AsrTest key={active + '|' + refresh} />
       </section>
+      {refreshHistory && <AsrRefresh close={() => setRefreshHistory(false)}
+        initialEngine={enabled.find((engine) => engine !== 'offline')} />}
       <section className="panel media-box">
         <h2>离线语音模型</h2>
         <small>随安装包提供。首次使用时自动校验模型与词表。</small>
@@ -373,7 +392,9 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
                 change={(mode) => change({ audio: { ...audioDraft, mode } }, true)}
               />
               {audioDraft.mode === 'pi' ? (
-                <ModelPicker role="audio" label="音频模型" {...modelCatalog} onOpenAuth={openAuth} />
+                noAudio && modelCatalog.catalog
+                  ? <AudioModelHelp catalog={modelCatalog.catalog} onOpenAuth={openAuth} onCustomAudio={selectCustom} />
+                  : <ModelPicker role="audio" label="音频模型" {...modelCatalog} onOpenAuth={openAuth} onCustomAudio={selectCustom} />
               ) : (
                 <EndpointFields
                   label="独立音频模型"

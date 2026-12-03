@@ -1,5 +1,6 @@
 import { denoiseFilter } from '../audio/denoise'
 import type { Denoise } from '../../../shared/ipc/media'
+import type { AsrEngine } from '../../../shared/ipc/agent'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { independentAudio, type AgentSettings } from '../agent/runtime'
@@ -115,6 +116,11 @@ const cloudResult = z.object({
   text: z.string(),
   segments: z.array(z.object({ start: z.number(), end: z.number(), text: z.string() })).optional(),
 })
+type RemoteAudio = {
+  url: string
+  authorization: string
+  cache: (dir: string, signal?: AbortSignal) => Promise<string>
+}
 
 export class Transcriber {
   constructor(
@@ -125,18 +131,48 @@ export class Transcriber {
     private request: (url: string, init?: RequestInit) => Promise<Response>,
     private agent?: AgentSettings,
   ) {}
-  async runRemote(
-    remote: {
-      url: string
-      authorization: string
-      cache: (dir: string, signal?: AbortSignal) => Promise<string>
-    },
-    engine: 'audio' | 'offline' | 'cloud',
+  async requireReady(engine: AsrEngine) {
+    const { cloud, audio } = this.settings.read()
+    if (engine === 'offline' && !(await this.model.status()).ready) throw new Error('请先下载离线模型')
+    if (engine === 'cloud' && (!cloud.baseUrl || !cloud.model)) throw new Error('请先配置云端转写服务')
+    if (engine !== 'audio') return
+    if (audio.mode === 'custom') {
+      if (!audio.endpoint.baseUrl || !audio.endpoint.model) throw new Error('请先保存独立语音大模型配置')
+    } else if (!(await this.agent?.audioSelection())?.ready) {
+      throw new Error('请选择有效且已授权的音频模型，或配置独立语音服务')
+    }
+  }
+  async runChain(engines: AsrEngine[], run: (engine: AsrEngine) => Promise<Line[]>, signal: AbortSignal) {
+    if (!engines.length) throw new Error('请在设置中启用至少一个语音转写引擎')
+    const errors: string[] = []
+    const labels = { offline: '内置离线模型 SenseVoice', cloud: '专用云端语音', audio: '大模型语音识别' }
+    for (const engine of engines) {
+      signal.throwIfAborted()
+      try {
+        const lines = await run(engine)
+        signal.throwIfAborted()
+        return { engine, lines, warning: errors.length ? errors.join('；') + '。已回退至' + labels[engine] : undefined }
+      } catch (error) {
+        signal.throwIfAborted()
+        errors.push(labels[engine] + '：' + (error instanceof Error ? error.message : String(error)))
+      }
+    }
+    throw new Error(errors.join('；'))
+  }
+  runRemote(
+    remote: RemoteAudio,
+    engine: AsrEngine,
     progress: (n: number) => void,
     signal: AbortSignal,
     onDuration: (duration: number) => void,
     denoise?: Denoise,
   ) {
+    return this.withRemoteAudio(remote, signal, (audio, duration) => {
+      onDuration(duration)
+      return this.run(audio, duration, engine, progress, signal, denoise)
+    })
+  }
+  async withRemoteAudio<T>(remote: RemoteAudio, signal: AbortSignal, run: (file: string, duration: number) => Promise<T>) {
     const root = join(this.dir, 'asr-tmp')
     await mkdir(root, { recursive: true })
     const temp = await mkdtemp(join(root, 'nas-')),
@@ -181,8 +217,7 @@ export class Transcriber {
           ),
       )
       if (!(duration > 0)) throw new Error('远端录像缺少可识别音轨')
-      onDuration(duration)
-      return await this.run(audio, duration, engine, progress, signal, denoise)
+      return await run(audio, duration)
     } finally {
       await rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
     }
@@ -196,11 +231,12 @@ export class Transcriber {
   async run(
     file: string,
     duration: number,
-    engine: 'offline' | 'cloud' | 'audio',
+    engine: AsrEngine,
     progress: (n: number) => void,
     signal: AbortSignal,
     denoise?: Denoise,
   ) {
+    await this.requireReady(engine)
     if (!(duration > 0)) {
       const seconds = await this.tools.run(
         'ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file],
@@ -210,12 +246,7 @@ export class Transcriber {
       if (!(duration > 0)) throw new Error('无法确定录像时长')
     }
     const config = this.settings.read()
-    if (engine === 'offline' && !(await this.model.status()).ready)
-      throw new Error('请先在设置中下载离线模型')
-    if (engine === 'cloud' && !config.cloud.baseUrl) throw new Error('请先配置云端转写服务')
     const independent = config.audio.mode === 'custom' ? config.audio.endpoint : null
-    if (engine === 'audio' && independent && !independent.baseUrl)
-      throw new Error('请先保存独立语音大模型配置')
     const audioKey = engine === 'audio' && independent ? this.settings.audioKey() : undefined
     const headers = engine === 'cloud' ? this.settings.auth('cloud') : {}
     const tempRoot = join(this.dir, 'asr-tmp')

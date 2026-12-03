@@ -61,9 +61,13 @@ export const policySchema = z.object({ dedupePolicy, readPolicy }).strict()
 export const managementInputs = {
   libraryGroups: z.undefined(),
   libraryCount: z.undefined(),
-  saveLibraryGroup: z.object({ id: id.optional(), name: label.min(1).max(80) }),
+  saveLibraryGroup: z.object({
+    id: id.optional(), name: label.min(1).max(80).optional(),
+    autoHighlights: z.boolean().optional(), highlightSkill: label.min(1).max(128).nullable().optional(),
+  }).refine((group) => group.id !== undefined || group.name !== undefined, '请填写分组名称'),
   deleteLibraryGroup: id,
   libraryFolders: libraryScope,
+  assignDirectoryGroup: z.object({ directoryId: id, groupId: id }),
   directoryPriorities: z.undefined(),
   setDirectoryPriority: z.object({ id, priority: z.number().int().min(-1000000).max(1000000) }),
   libraryPolicies: z.undefined(),
@@ -88,8 +92,12 @@ export type DirectoryPriority = {
   enabled: boolean
   groupId: number | null
   groupName: string | null
+  recordingCount: number
 }
-export type LibraryGroup = { id: number; name: string; directoryCount: number; recordingCount: number }
+export type LibraryGroup = {
+  id: number; name: string; directoryCount: number; recordingCount: number
+  autoHighlights: boolean; highlightSkill: string | null
+}
 export type LibraryFolder = {
   directoryId: number
   directoryName: string
@@ -149,6 +157,7 @@ export interface ManagementResults {
   libraryGroups: LibraryGroup[]
   libraryCount: number
   saveLibraryGroup: number
+  assignDirectoryGroup: void
   deleteLibraryGroup: void
   libraryFolders: LibraryFolder[]
   directoryPriorities: DirectoryPriority[]

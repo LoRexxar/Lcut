@@ -290,7 +290,7 @@ test('持续写入单文件驻留、手动读取与结束后优先转写', async
   }
 })
 
-test('应用使用内置样音识别，独立音频模型使用加密凭据与转写纠偏', async () => {
+test('内置样音、独立音频配置、转写回退和历史刷新走 Electron 队列', async () => {
   const root = await fs.mkdtemp(join(tmpdir(), 'lcut-asr-settings-'))
   const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env
   await promisify(execFile)(

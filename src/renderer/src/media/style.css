@@ -28,6 +28,30 @@
 .row code {
   overflow-wrap: anywhere;
 }
+.asr-refresh-recording {
+  flex: 1;
+  min-width: 160px;
+  overflow-wrap: anywhere;
+}
+.group-settings,
+.dedupe-format-actions {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.group-settings > .media-row {
+  padding: 0;
+}
+.group-highlights {
+  align-items: center;
+}
+.group-directory > div {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.group-directory select {
+  max-width: 170px;
+}
 .media-box p {
   color: var(--text);
   margin: 6px 0;

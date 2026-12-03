@@ -2,7 +2,19 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { Catalog } from '../../../shared/ipc/agent'
 import { notify } from '../ui'
 import { media, useActions } from './common'
-import { readyModels } from './modelChoices'
+import { audioEmptyMessage, readyModels } from './modelChoices'
+
+export function AudioModelHelp({ catalog, onOpenAuth, onCustomAudio }: {
+  catalog: Catalog; onOpenAuth?: () => void; onCustomAudio?: () => void
+}) {
+  return <div className="media-stack">
+    <p role="status">{audioEmptyMessage(catalog)}</p>
+    <div className="buttons">
+      {onCustomAudio && <button type="button" className="sm" onClick={onCustomAudio}>独立配置语音大模型</button>}
+      {onOpenAuth && <button type="button" className="sm" onClick={onOpenAuth}>前往设置授权</button>}
+    </div>
+  </div>
+}
 
 export function useModelCatalog() {
   const [catalog, set] = useState<Catalog>()
@@ -19,12 +31,14 @@ export function ModelPicker({
   catalog,
   reload,
   onOpenAuth,
+  onCustomAudio,
 }: {
   role: keyof Catalog['selection']
   label: string
   catalog: Catalog | undefined
   reload: () => Promise<void>
   onOpenAuth?: () => void
+  onCustomAudio?: () => void
 }) {
   const [open, toggle] = useState(false),
     [query, search] = useState('')
@@ -125,10 +139,12 @@ export function ModelPicker({
             ))}
           </div>
           {!choices.length && <div className="pi-empty">
-            <p role="status">{!catalog
+            {role === 'audio' && catalog && !available.length
+              ? <AudioModelHelp catalog={catalog} onOpenAuth={onOpenAuth} onCustomAudio={onCustomAudio} />
+              : <p role="status">{!catalog
               ? busy ? '正在读取模型目录…' : '暂时无法读取模型目录，请重新打开重试'
-              : available.length ? '没有匹配的已授权模型' : '暂无已授权的可选模型，请先在设置中配置提供商授权'}</p>
-            {catalog && !available.length && onOpenAuth && (
+              : available.length ? '没有匹配的已授权模型' : '暂无已授权的可选模型，请先在设置中配置提供商授权'}</p>}
+            {role !== 'audio' && catalog && !available.length && onOpenAuth && (
               <button type="button" className="sm primary" onClick={onOpenAuth}>前往设置授权</button>
             )}
           </div>}

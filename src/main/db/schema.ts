@@ -40,6 +40,8 @@ export const libraryGroups = sqliteTable('library_groups', {
   name: text('name').notNull(),
   sortOrder: integer('sort_order').notNull().default(0),
   createdAt: timestamp('created_at'),
+  autoHighlights: integer('auto_highlights', { mode: 'boolean' }).notNull().default(false),
+  highlightSkill: text('highlight_skill'),
 })
 
 export const storageDirectories = sqliteTable('storage_directories', {

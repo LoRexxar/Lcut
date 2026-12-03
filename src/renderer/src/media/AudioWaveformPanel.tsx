@@ -148,8 +148,7 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range
             onClick={() => currentVoice && onSelectVoice(timeAt(currentVoice.from), timeAt(currentVoice.until))}>当前说话段设为区间</button>}
           <button className="sm ghost" disabled={busy || !online || !audio.playback?.audioCodec}
             onClick={() => void act(async () => {
-              const { defaultAsr } = await media('aiSettings', undefined)
-              const job = await media('asr', { id: recordingId, engine: defaultAsr, denoise: { enabled: true, thresholdDb: threshold } })
+              const job = await media('asr', { id: recordingId, denoise: { enabled: true, thresholdDb: threshold } })
               setNotice('已安排降噪转写 · 任务 #' + job)
             })}>降噪重跑字幕</button>
         </div>

@@ -15,14 +15,16 @@ import { Rclone } from '../src/main/sidecars/rclone'
 import { JobQueue } from '../src/main/services/queue'
 import { Subtitles } from '../src/main/services/asr/subtitles'
 import { createMedia } from '../src/main/services/media'
+import { AgentSettings } from '../src/main/services/agent/runtime'
 
-test('1.4.0 数据库迁移把用户挂载归入默认分组，保留副本、缓存和字幕', async () => {
+test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及自动化选择', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-groups-migrate-'))
   const previous = join(root, '旧迁移')
   const current = resolve('resources/migrations')
   await mkdir(join(previous, 'meta'), { recursive: true })
   const journal = JSON.parse(await readFile(join(current, 'meta', '_journal.json'), 'utf8')) as
     { entries: { idx: number; tag: string }[] }
+  const v15 = journal.entries.find((item) => item.idx === 7)!
   journal.entries = journal.entries.filter((item) => item.idx < 7)
   await Promise.all([
     writeFile(join(previous, 'meta', '_journal.json'), JSON.stringify(journal)),
@@ -38,9 +40,23 @@ test('1.4.0 数据库迁移把用户挂载归入默认分组，保留副本、�
   `)
   new Subtitles(old, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 600, text: '升级保留字幕' }])
   old.close()
+  journal.entries.push(v15)
+  await Promise.all([
+    writeFile(join(previous, 'meta', '_journal.json'), JSON.stringify(journal)),
+    copyFile(join(current, v15.tag + '.sql'), join(previous, v15.tag + '.sql')),
+  ])
+  const v15Db = openDatabase(path, previous).sqlite
+  v15Db.exec(`INSERT INTO library_groups(name) VALUES('剪辑素材');
+    INSERT INTO media_settings(key,value) VALUES('agent','{"autoAsr":"off","defaultAsr":"cloud","autoSummary":true}');`)
+  v15Db.close()
   const db = openDatabase(path, current).sqlite
   try {
-    assert.deepEqual(db.prepare('SELECT name FROM library_groups').pluck().all(), ['直播录像'])
+    assert.deepEqual(db.prepare('SELECT name,auto_highlights,highlight_skill FROM library_groups ORDER BY id').raw().all(),
+      [['直播录像', 1, null], ['剪辑素材', 0, null]])
+    const ai = new AgentSettings(db, { get: () => undefined, set() {}, remove() {} })
+    assert.deepEqual(ai.asrPriority(), [{ engine: 'cloud', enabled: true }, { engine: 'offline', enabled: true }, { engine: 'audio', enabled: false }])
+    assert.equal(ai.read().autoAsr, 'off')
+    assert.equal(db.prepare("SELECT 1 FROM media_settings WHERE key='asr.priority'").pluck().get(), 1)
     assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null])
     assert.equal(db.prepare('SELECT relative_path FROM recording_locations').pluck().get(), '旧录像.mp4')
     assert.equal(new Subtitles(db, () => {}).list(1)[0].text, '升级保留字幕')
@@ -140,6 +156,16 @@ test('分组限制素材、字幕及清理，父子挂载和文件夹筛选保�
     assert.deepEqual((await api.search({ groupId: groupC, query: '分组验收词', mode: 'keyword' })).map((hit) => hit.title), ['剪辑素材'])
     assert.equal((await api.subtitleInit({ groupId: groupC })).zspace.total, 1)
     assert.deepEqual((await api.initZspaceSubtitles({ groupId: groupC, directoryId: nasChild.id, count: 2 })).queued, [])
+
+    const jobsBeforeMove = queue.list().length
+    await api.assignDirectoryGroup({ directoryId: childDir.id, groupId: groupC })
+    await api.assignDirectoryGroup({ directoryId: nasChild.id, groupId: groupC })
+    assert.deepEqual((await api.libraryGroups(undefined)).map((group) => [group.directoryCount, group.recordingCount]), [[2, 3], [4, 3]])
+    assert.equal((await api.libraryFolders({ groupId: groupC, directoryId: childDir.id }))[0].totalCount, 1)
+    assert.equal((await api.directoryPriorities(undefined)).find((dir) => dir.id === nasChild.id)?.recordingCount, 1)
+    assert.equal(queue.list().length, jobsBeforeMove)
+    await api.assignDirectoryGroup({ directoryId: childDir.id, groupId: groupA })
+    await api.assignDirectoryGroup({ directoryId: nasChild.id, groupId: groupA })
 
     await save('本地子挂载', child, groupA, false, false, childDir.id)
     assert.ok((await api.recordings({ directoryId: A.id })).some((item) => item.id === before.id))
@@ -315,7 +341,8 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     const groups = await manager.duplicates(signal)
     const exact = groups.find((g) => g.kind === 'exact' && g.copies.some((c) => c.id === second))!
     assert.equal(exact.keepLocationId, remoteLoc)
-    assert.ok(groups.some((g) => g.kind === 'suspected' && g.copies.some((c) => c.recordingId === suspect)))
+    assert.ok(groups.some((g) => g.kind === 'format_variant' && g.copies.some((c) => c.recordingId === suspect)))
+    assert.ok(!groups.some((g) => g.kind === 'suspected' && g.copies.some((c) => c.recordingId === suspect)))
     const plan = {
       groups: [{ kind: 'exact' as const, keepLocationId: remoteLoc, deleteLocationIds: [local, second] }],
     }
@@ -330,10 +357,14 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
       subs.list(r).map((c) => c.text),
       ['字幕甲', '字幕乙'],
     )
-    const variantNative = record('保留封装', 420), variantOriginal = record('旧版封装', 430)
+    const variantNative = record('赛事回顾', 420), variantOriginal = record('旧版封装', 430)
     const native = await file(variantNative, high, a, '归档片段.mp4', '完整 MP4')
-    const original = await file(variantOriginal, low, b, '归档片段.flv', '完整 FLV')
-    const nasVersion = await file(record('远端封装', 435), remote, nas, '归档片段.ts', '可访问的远端 TS')
+    const original = await file(variantOriginal, low, b, '归档　片段！.flv', '完整 FLV')
+    const remoteRecord = record('赛事 · 回顾', 435)
+    db.prepare('UPDATE recordings SET duration_ms=NULL WHERE id=?').run(remoteRecord)
+    const nasVersion = await file(remoteRecord, remote, nas, '直播导出.ts', '可访问的远端 TS')
+    db.prepare('UPDATE recordings SET title=? WHERE id=?').run('赛事回顾', variantOriginal)
+    subs.save(variantNative, 'imported', [{ startMs: 0, endMs: 100, text: '转换后字幕' }])
     subs.save(variantOriginal, 'imported', [{ startMs: 100, endMs: 900, text: '转换前字幕' }])
     const variant = (await manager.duplicates(signal)).find((g) => g.kind === 'format_variant' && g.copies.some((c) => c.id === native))!
     assert.deepEqual(selectDedupe(variant, new Set([low])), { keep: nasVersion, remove: [original] })
@@ -347,8 +378,8 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     await rename(join(a, '暂时不可用.mp4'), join(a, '归档片段.mp4'))
     const variantsCleaned = await manager.cleanup(variants, signal)
     assert.equal(variantsCleaned.succeeded, 2, JSON.stringify(variantsCleaned))
-    assert.deepEqual(subs.list(variantNative).map((c) => c.text), ['转换前字幕'])
-    await assert.rejects(stat(join(nas, '归档片段.ts')), { code: 'ENOENT' })
+    assert.deepEqual(subs.list(variantNative).map((c) => c.text), ['转换后字幕', '转换前字幕'])
+    await assert.rejects(stat(join(nas, '直播导出.ts')), { code: 'ENOENT' })
     assert.ok(await stat(join(a, '归档片段.mp4')))
 
     await link(join(a, '归档片段.mp4'), join(b, '硬链接.mp4'))

@@ -1,6 +1,8 @@
-import { useState } from 'react'
-import type { LibraryGroup } from '../../../shared/ipc/management'
-import { Drawer } from '../ui'
+import { useEffect, useState } from 'react'
+import type { DirectoryPriority, LibraryGroup } from '../../../shared/ipc/management'
+import type { SkillCatalog } from '../../../shared/ipc/agent'
+import type { Params } from '../../../shared/ipc/media'
+import { Drawer, Pill } from '../ui'
 import { media, useActions } from './common'
 
 export function GroupField({ groups, value, change }: {
@@ -15,6 +17,28 @@ export function GroupField({ groups, value, change }: {
   </label>
 }
 
+export function GroupHighlights({ group, catalog, busy, change }: {
+  group: LibraryGroup; catalog?: SkillCatalog; busy: boolean
+  change: (input: Params<'saveLibraryGroup'>) => void
+}) {
+  return <div className="media-form group-highlights">
+    <label className="inline">
+      <input type="checkbox" checked={group.autoHighlights} disabled={busy}
+        onChange={(e) => change({ id: group.id, autoHighlights: e.target.checked })} />
+      新视频字幕完成后自动生成 AI 高光
+    </label>
+    <label>高光策略（Skill）
+      <select value={group.highlightSkill ?? ''} disabled={busy || !catalog} onChange={(e) =>
+        change({ id: group.id, highlightSkill: e.target.value || null })}>
+        <option value="">跟随全局默认策略</option>
+        {group.highlightSkill && !catalog?.skills.some((s) => s.name === group.highlightSkill) &&
+          <option value={group.highlightSkill}>{group.highlightSkill}（不可用）</option>}
+        {catalog?.skills.map((skill) => <option value={skill.name} key={skill.name}>{skill.label}</option>)}
+      </select>
+    </label>
+  </div>
+}
+
 export function GroupManager({ groups, create, refresh, close }: {
   groups: LibraryGroup[]
   create: boolean
@@ -22,12 +46,23 @@ export function GroupManager({ groups, create, refresh, close }: {
   close: () => void
 }) {
   const [draft, edit] = useState<{ id?: number; name: string } | undefined>(create ? { name: '' } : undefined)
+  const [directories, setDirectories] = useState<DirectoryPriority[]>()
+  const [catalog, setCatalog] = useState<SkillCatalog>()
   const { busy, act } = useActions()
+  useEffect(() => {
+    if (create) return
+    void act(async () => {
+      const [dirs, skills] = await Promise.all([media('directoryPriorities', undefined), media('highlightSkills', undefined)])
+      setDirectories(dirs)
+      setCatalog(skills)
+    })
+  }, [create, groups])
   return <Drawer title="录像分组管理" close={close}>
     <div className="media-stack">
-      {groups.map((group) => <div className="media-row" key={group.id}>
-        <div><b>{group.name}</b><small>{group.directoryCount} 个目录 · {group.recordingCount} 条录像</small></div>
-        <div className="buttons">
+      {!create && groups.map((group) => <section className="group-settings media-stack" key={group.id}>
+        <div className="media-row">
+          <div><b>{group.name}</b><small>{group.directoryCount} 个目录 · {group.recordingCount} 条录像</small></div>
+          <div className="buttons">
           <button type="button" disabled={busy} onClick={() => edit({ id: group.id, name: group.name })}>重命名</button>
           <button type="button" disabled={busy || groups.length === 1} onClick={() => void act(async () => {
             const target = groups.find((item) => item.id !== group.id)
@@ -36,8 +71,13 @@ export function GroupManager({ groups, create, refresh, close }: {
             edit(undefined)
             refresh(undefined, group.id)
           })}>删除分组</button>
+          </div>
         </div>
-      </div>)}
+        <GroupHighlights group={group} catalog={catalog} busy={busy} change={(input) => void act(async () => {
+          await media('saveLibraryGroup', input)
+          refresh()
+        })} />
+      </section>)}
       {draft ? <form className="media-form" onSubmit={(event) => {
         event.preventDefault()
         void act(async () => {
@@ -56,6 +96,27 @@ export function GroupManager({ groups, create, refresh, close }: {
           <button type="button" onClick={() => edit(undefined)}>取消</button>
         </div>
       </form> : <button type="button" onClick={() => edit({ name: '' })}>新建分组</button>}
+      {!create && <section className="media-stack">
+        <h3>目录分组分配</h3>
+        {directories?.length === 0 && <p>暂无本地或极空间录像目录。</p>}
+        {directories?.map((dir) => <div className="media-row group-directory" key={dir.id}>
+          <div>
+            <b><Pill tone={dir.kind === 'zspace' ? 'info' : 'neutral'}>{dir.kind === 'zspace' ? '极空间' : '本地'}</Pill> {dir.name}</b>
+            <small title={dir.path}>{dir.path || '根目录'} · {dir.recordingCount} 条录像</small>
+          </div>
+          <select aria-label={dir.name + ' 所属分组'} value={dir.groupId ?? ''} disabled={busy} onChange={(e) => {
+            const groupId = Number(e.target.value)
+            void act(async () => {
+              await media('assignDirectoryGroup', { directoryId: dir.id, groupId })
+              setDirectories((rows) => rows?.map((row) => row.id === dir.id ? { ...row, groupId } : row))
+              refresh()
+            })
+          }}>
+            {dir.groupId === null && <option value="" disabled>未分组</option>}
+            {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+          </select>
+        </div>)}
+      </section>}
     </div>
   </Drawer>
 }

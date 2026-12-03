@@ -499,7 +499,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
         {!group && <small>范围 · 全部录像库</small>}
         <div className="media-stack">
           <b>
-            精确重复 {exact} 组 · 同文件不同后缀 {variants} 组 · 疑似重复 {(groups?.length ?? 0) - exact - variants} 组
+            精确重复 {exact} 组 · 同名不同后缀 {variants} 组 · 疑似重复 {(groups?.length ?? 0) - exact - variants} 组
           </b>
           <small>
             勾选 {chosen.length} 份 · 预计本地 {sizeLabel(bytes('local'))} · 极空间{' '}
@@ -508,7 +508,15 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
           <Segments label="来源范围" value={scope} change={setScope}
             choices={[[ 'all', '全部' ], [ 'cross', '跨本地与极空间' ], [ 'local', '仅本地' ], [ 'zspace', '仅极空间' ]]} />
           <Segments label="重复类型" value={kind} change={setKind}
-            choices={[[ 'all', '全部类型' ], [ 'exact', '精确重复' ], [ 'format_variant', '同文件不同后缀' ], [ 'suspected', '同标题疑似重复' ]]} />
+            choices={[[ 'all', '全部类型' ], [ 'exact', '精确重复' ], [ 'format_variant', '同名不同后缀（' + variants + '）' ], [ 'suspected', '同标题疑似重复' ]]} />
+          {(kind === 'format_variant' || (kind === 'all' && variants > 0)) && <div className="buttons dedupe-format-actions">
+            <label htmlFor="dedupe-format">优先保留后缀</label>
+            <select id="dedupe-format" value={format} disabled={busy} onChange={(e) => setFormat(e.target.value)}>
+              {['mp4', 'mkv', 'flv', 'ts', 'mov', 'priority'].map((value) => <option key={value} value={value}>{value === 'priority' ? '按目录优先级' : value.toUpperCase()}</option>)}
+            </select>
+            <button className="primary" disabled={busy || !visible.some((g) => g.kind === 'format_variant')}
+              onClick={() => chooseByDirectory(true)}>勾选其余后缀版本</button>
+          </div>}
           <details className="dedupe-directories" open>
             <summary>指定清理目录{targets.size ? ' · 已选 ' + targets.size + ' 项' : ''}</summary>
             <div className="buttons">
@@ -525,13 +533,6 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
             </div>
             <button disabled={!targets.size || busy || !visible.length} onClick={() => chooseByDirectory(false)}>按指定目录勾选清理</button>
           </details>
-          <div className="buttons">
-            <label htmlFor="dedupe-format">优先保留后缀</label>
-            <select id="dedupe-format" value={format} onChange={(e) => setFormat(e.target.value)}>
-              {['mp4', 'mkv', 'flv', 'ts', 'mov', 'priority'].map((value) => <option key={value} value={value}>{value === 'priority' ? '按目录优先级' : value.toUpperCase()}</option>)}
-            </select>
-            <button disabled={busy || !visible.some((g) => g.kind === 'format_variant')} onClick={() => chooseByDirectory(true)}>勾选不同后缀版本</button>
-          </div>
           {conflict && <p role="alert">部分副本同时被选为保留和清理，请调整勾选后再执行。</p>}
           <div className="buttons">
             <button disabled={busy} onClick={() => void load()}>
@@ -549,7 +550,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
           <details className="duplicate-group" key={g.id} open>
             <summary>
               <Pill tone={g.kind === 'exact' ? 'info' : 'warn'}>
-                {{ exact: '精确重复', format_variant: '同文件不同后缀', suspected: '疑似重复（需人工核对）' }[g.kind]}
+                {{ exact: '精确重复', format_variant: '同名不同后缀', suspected: '疑似重复（需人工核对）' }[g.kind]}
               </Pill>{' '}
               {g.copies[0].title} · {g.copies.length} 份
             </summary>
@@ -557,11 +558,13 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
               <div className="duplicate-copy" key={c.id}>
                 <div>
                   <b>
-                    <Pill tone={c.kind === 'zspace' ? 'info' : 'neutral'}>{c.kind === 'zspace' ? '极空间' : '本地'}</Pill> {c.directory} · 优先级 {c.priority}
+                    <Pill tone={c.kind === 'zspace' ? 'info' : 'neutral'}>{c.kind === 'zspace' ? '极空间' : '本地'}</Pill>{' '}
+                    <Pill tone={c.format === format ? 'good' : 'warn'}>{c.format.toUpperCase() || '无后缀'}</Pill>{' '}
+                    {c.directory} · 优先级 {c.priority}
                   </b>
                   <small>{c.file}</small>
                   <small>
-                    {c.format.toUpperCase()} · {sizeLabel(c.size ?? 0)} · {c.verifiedAt ? '已验证' : '未验证'}
+                    {sizeLabel(c.size ?? 0)} · {c.verifiedAt ? '已验证' : '未验证'}
                     {c.id === g.keepLocationId ? ' · 建议保留' : g.kind === 'exact' ? ' · 建议清理' : ''}
                   </small>
                 </div>

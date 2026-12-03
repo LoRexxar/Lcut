@@ -1,4 +1,5 @@
 import { ZspaceSubtitles } from './ZspaceSubtitles'
+import { AsrRefresh } from './AsrRefresh'
 import { SearchPreview } from './SearchPreview'
 import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
 import { Segments, Pill, Empty } from '../ui'
@@ -44,6 +45,7 @@ export function SearchPage({
   }, [])
   const [preview, setPreview] = useState<SearchHit>()
   const [init, update] = useState<InitState>()
+  const [refreshHistory, setRefreshHistory] = useState(false)
   const groupId = q.groupId
   const refresh = async () => update(await media('subtitleInit', { groupId }))
   useEffect(() => {
@@ -96,6 +98,7 @@ export function SearchPage({
   })
   return (
     <div className="media-stack">
+      {refreshHistory && <AsrRefresh close={() => setRefreshHistory(false)} initialGroup={groupId} />}
       <label className="inline library-search-scope">录像分组
         <select aria-label="录像分组" value={groupId ?? ''} disabled={busy} onChange={(event) => {
           set({ ...q, groupId: Number(event.target.value) || undefined, directoryId: undefined })
@@ -122,22 +125,12 @@ export function SearchPage({
               </small>
             </div>
             <div className="buttons">
-              <select
-                aria-label="自动转写引擎"
-                value={init.engine}
+              <label className="inline"><input type="checkbox" checked={init.engine !== 'off'} disabled={busy}
                 onChange={(e) => {
-                  const autoAsr = e.target.value as InitState['engine']
-                  void act(async () => {
-                    await media('automation', { autoAsr })
-                    await refresh()
-                  })
-                }}
-              >
-                <option value="offline">内置离线</option>
-                <option value="audio">大模型语音</option>
-                <option value="cloud">专用云端</option>
-                <option value="off">暂停自动识别</option>
-              </select>
+                  const enabled = e.target.checked
+                  void act(async () => { await media('setAutoAsr', enabled); await refresh() })
+                }} />新增录像自动转写</label>
+              <button onClick={() => setRefreshHistory(true)}>刷新历史字幕</button>
               <button
                 disabled={busy || !init.directories}
                 onClick={() =>

@@ -289,8 +289,7 @@ export class AgentTools {
     switch (op.op) {
       case 'scan': return { jobs: await m.scanLibrary(op.directoryId), execution: { message: '已加入目录扫描' } }
       case 'asr': {
-        const engine = op.engine ?? (await m.aiSettings(undefined)).defaultAsr
-        return { jobs: [await m.asr({ id: op.recordingId, engine, denoise: op.denoise })], execution: { recordingId: op.recordingId, message: '已加入字幕转写' } }
+        return { jobs: [await m.asr({ id: op.recordingId, engine: op.engine, denoise: op.denoise })], execution: { recordingId: op.recordingId, message: '已加入字幕转写' } }
       }
       case 'retry_asr':
         return { jobs: await m.retryFailedAsr(op.recordingId), execution: { recordingId: op.recordingId, message: '已处理失败转写请求' } }

@@ -1,5 +1,5 @@
 import { ResultSummary, actionLabels, sizeLabel } from './Management'
-import type { RecordingSelection } from '../../../shared/ipc/management'
+import type { LibraryGroup, RecordingSelection } from '../../../shared/ipc/management'
 import {
   Sparkles,
   Square,
@@ -15,7 +15,7 @@ import {
 } from 'lucide-react'
 import { Pill, Empty, Segments } from '../ui'
 import { useEffect, useRef, useState } from 'react'
-import type { LibraryOperation, AiSettings, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
+import type { AiSettings, LibraryOperation, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
 import { platforms } from '../../../shared/platforms'
 import { media, useActions } from './common'
 import { preciseTime } from './ClipPlayer'
@@ -25,16 +25,12 @@ import { ProviderAccess } from './ProviderAccess'
 import { HighlightSkillPreferences } from './HighlightSkills'
 
 export function AgentPreferences() {
-  const [cfg, set] = useState<AiSettings>()
+  const [groups, setGroups] = useState<LibraryGroup[]>()
   const modelCatalog = useModelCatalog()
-  const { act } = useActions()
+  const { act, busy } = useActions()
   useEffect(() => {
-    void act(async () => set(await media('aiSettings', undefined)))
+    void act(async () => setGroups(await media('libraryGroups', undefined)))
   }, [])
-  async function save(next: AiSettings) {
-    await media('automation', { autoAsr: next.autoAsr, autoSummary: next.autoSummary })
-    set(next)
-  }
   return (
     <div className="media-stack">
       <section className="panel media-box media-stack">
@@ -46,31 +42,21 @@ export function AgentPreferences() {
       </section>
       <ProviderAccess {...modelCatalog} />
       <HighlightSkillPreferences />
-      {cfg && (
+      {groups && (
         <section className="panel media-box media-stack">
           <h2>自动化</h2>
-          <label>
-            新增录像转写{' '}
-            <select
-              value={cfg.autoAsr}
-              onChange={(e) =>
-                void act(() => save({ ...cfg, autoAsr: e.target.value as AiSettings['autoAsr'] }))
-              }
-            >
-              <option value="offline">内置离线模型</option>
-              <option value="audio">大模型语音识别</option>
-              <option value="cloud">专用云端语音模型</option>
-              <option value="off">暂停初始化</option>
-            </select>
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={cfg.autoSummary}
-              onChange={(e) => void act(() => save({ ...cfg, autoSummary: e.target.checked }))}
-            />{' '}
-            字幕完成后生成摘要与高光
-          </label>
+          <small>按录像分组控制新视频字幕完成后是否自动生成 AI 高光。</small>
+          {groups.map((group) => <label className="media-row" key={group.id}>
+            <b>{group.name}</b>
+            <span className="inline"><input type="checkbox" aria-label={group.name + ' 自动生成 AI 高光'}
+              checked={group.autoHighlights} disabled={busy} onChange={(e) => {
+                const autoHighlights = e.target.checked
+                void act(async () => {
+                  await media('saveLibraryGroup', { id: group.id, autoHighlights })
+                  setGroups((rows) => rows?.map((row) => row.id === group.id ? { ...row, autoHighlights } : row))
+                })
+              }} />自动生成 AI 高光</span>
+          </label>)}
         </section>
       )}
     </div>

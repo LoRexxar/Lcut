@@ -3,7 +3,8 @@ import { Waveforms } from './audio/waveform'
 import { LibraryManagement } from './library/management'
 import { reconcileMounts, relativeMount } from './library/mounts'
 import type { NasDir } from '../../shared/ipc/nas'
-import type { Card } from '../../shared/ipc/agent'
+import type { AsrEngine, AsrRefreshCandidate, Card } from '../../shared/ipc/agent'
+import { autoHighlightSkill } from './library/groups'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
@@ -80,7 +81,8 @@ export function createMedia(
     SELECT 1 FROM recording_locations loc JOIN storage_directories dir ON dir.id=loc.directory_id
     WHERE loc.recording_id=r.id AND loc.state='present' AND dir.group_id=@group
   ))`
-  function queueAsr(input: Params<'asr'>, automatic = false, priority = 0, zspaceInit?: number) {
+  type AsrPayload = Params<'asr'> & { force?: boolean; automatic?: boolean; revision?: number }
+  function queueAsr(input: Params<'asr'> & { force?: boolean }, automatic = false, priority = 0, zspaceInit?: number) {
     const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
     if (revision === undefined) throw new Error('录像已移除')
     const payload = { ...input, automatic, revision, zspaceInit }
@@ -91,7 +93,8 @@ export function createMedia(
       .get(input.id) as { id: number; status: string; payload_json: string } | undefined
     if (active) {
       if (active.status === 'pending') {
-        if ((priority || !automatic) && (!automatic || JSON.parse(active.payload_json).zspaceInit === undefined))
+        const pending = JSON.parse(active.payload_json) as AsrPayload & { zspaceInit?: number }
+        if ((input.force || !pending.force) && ((priority || !automatic) && (!automatic || pending.zspaceInit === undefined)))
           db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?').run(
             priority,
             JSON.stringify(payload),
@@ -99,13 +102,15 @@ export function createMedia(
           )
         return active.id
       }
-      const running = JSON.parse(active.payload_json) as Params<'asr'> & { revision: number }
+      const running = JSON.parse(active.payload_json) as AsrPayload
       if (input.denoise?.enabled &&
           (!running.denoise?.enabled || input.denoise.thresholdDb !== running.denoise.thresholdDb))
         throw new Error('此录像正在转写，请等待任务结束后再重跑去背景音转写')
-      if (!priority || running.revision === revision) return active.id
+      if (input.force) {
+        if (running.force && running.engine === input.engine && running.revision === revision) return active.id
+      } else if (!priority || running.revision === revision) return active.id
     }
-    db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
+    if (!active) db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
     return queue().enqueue('asr', payload, 1, priority)
   }
   function queueSummary(id: number, skill?: string) {
@@ -131,15 +136,10 @@ export function createMedia(
     recordingsChanged()
     if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
 
-    const engine = aiSettings.read().autoAsr
-    if (!state.requested && engine === 'off') return
+    if (!state.requested && aiSettings.read().autoAsr === 'off') return
     if (!state.reread && db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
       return
-    return queueAsr(
-      { id, engine: engine === 'off' ? aiSettings.read().defaultAsr : engine },
-      !state.requested,
-      state.priority,
-    )
+    return queueAsr({ id }, !state.requested, state.priority)
   }
   const library: Library = new Library(
     db,
@@ -166,8 +166,7 @@ export function createMedia(
     onReady,
   )
   function fill(dir?: number, manual = false) {
-    const engine = aiSettings.read().autoAsr
-    if (engine === 'off' && !manual) return
+    if (!manual && aiSettings.read().autoAsr === 'off') return
     const ids = db
       .prepare(
         `SELECT r.id FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
@@ -177,7 +176,7 @@ export function createMedia(
       .pluck()
       .all(dir ?? null, dir ?? null) as number[]
     for (const id of ids)
-      queueAsr({ id, engine: engine === 'off' ? aiSettings.read().defaultAsr : engine }, !manual)
+      queueAsr({ id }, !manual)
   }
   const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source)
@@ -228,7 +227,7 @@ export function createMedia(
     sync,
     dataDir,
     {
-      asr: (id, engine) => queueAsr({ id, engine: engine ?? aiSettings.read().defaultAsr }),
+      asr: (id, engine) => queueAsr({ id, engine }),
       summary: queueSummary,
       sync: schedule,
     },
@@ -249,10 +248,13 @@ export function createMedia(
   const sessions = new PiSessions(dataDir, aiSettings, agentTools, (e) =>
     window()?.webContents.send('agent-changed', e),
   )
-  function subtitlesReady(id: number) {
+  function subtitlesReady(id: number, transcript: number) {
     if (library.isPartial(id) || sync.isPartial(id)) deferredSync.add(id)
     else sync.trigger('after_asr', id)
-    if (aiSettings.read().autoSummary) queueSummary(id)
+    const skill = autoHighlightSkill(db, id)
+    if (skill !== undefined && !db.prepare(`SELECT 1 FROM jobs WHERE type='ai_summary'
+      AND status IN ('pending','running') AND json_extract(payload_json,'$.transcript')=?`).get(transcript))
+      queueSummary(id, skill ?? undefined)
   }
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
   const restoreStatus = (id: number, fallback: string) =>
@@ -330,30 +332,42 @@ export function createMedia(
     asr: {
       concurrency: 1,
       async run(job, p, signal) {
-        const { id, engine, denoise } = JSON.parse(job.payloadJson) as Params<'asr'>
+        const { id, engine, denoise, automatic, force } = JSON.parse(job.payloadJson) as AsrPayload
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
         try {
           const local = await library.pick(id, false, false, true)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
-          const lines =
+          // 自动任务在执行时读取优先级，排队中的旧任务也随配置生效。
+          const engines = engine && !automatic ? [engine] : aiSettings.asrPriority()
+            .filter((item) => item.enabled).map((item) => item.engine)
+          const run = (file: string, length: number) => asr.runChain(engines, async (selected) => {
+            const lines = await asr.run(file, length, selected, p, signal, denoise)
+            if (!lines.length) throw new Error(force ? '刷新未识别出字幕，已保留原版本' : '未识别到语音')
+            return lines
+          }, signal)
+          const result =
             typeof local === 'string'
-              ? await asr.run(local, duration, engine, p, signal, denoise)
-              : await asr.runRemote(
+              ? await run(local, duration)
+              : await asr.withRemoteAudio(
                   await sync.asrRemote(id, signal),
-                  engine,
-                  p,
                   signal,
-                  (d) => db.prepare('UPDATE recordings SET duration_ms=? WHERE id=? AND (duration_ms IS NULL OR duration_ms=0)').run(d, id),
-                  denoise,
+                  (file, length) => {
+                    db.prepare('UPDATE recordings SET duration_ms=? WHERE id=? AND (duration_ms IS NULL OR duration_ms=0)').run(length, id)
+                    return run(file, length)
+                  },
                 )
           signal.throwIfAborted()
           db.transaction(() => {
-            subs.save(id, engine === 'offline' ? 'sensevoice' : engine, lines, job.id)
-            subtitlesReady(id)
+            const transcript = subs.save(id, result.engine === 'offline' ? 'sensevoice' : result.engine, result.lines, job.id)
+            if (transcript !== undefined) subtitlesReady(id, transcript)
           })()
+          recordingsChanged()
+          return result.warning
         } catch (e) {
-          restoreStatus(id, signal.aborted ? 'pending' : 'failed')
+          if (signal.aborted) restoreStatus(id, 'pending')
+          else db.prepare("UPDATE recordings SET asr_status='failed' WHERE id=?").run(id)
+          recordingsChanged()
           throw e
         }
       },
@@ -361,23 +375,26 @@ export function createMedia(
   }
   function configureAutomation(x: Params<'automation'>) {
     aiSettings.automation(x)
+    const engine = x.defaultAsr ?? (x.autoAsr === 'off' ? undefined : x.autoAsr)
+    if (engine) aiSettings.setAsrPriority(aiSettings.legacyAsrPriority(engine))
+    if (x.autoAsr === 'off') cancelPendingAutomaticAsr()
+  }
+  function cancelPendingAutomaticAsr() {
     const pending = db
       .prepare(
-        "SELECT id,payload_json FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
+        "SELECT id,json_extract(payload_json,'$.id') recordingId FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
       )
-      .all() as { id: number; payload_json: string }[]
-    for (const j of pending) {
-      if (x.autoAsr === 'off') {
-        queue().cancel(j.id)
-        restoreStatus(JSON.parse(j.payload_json).id, 'pending')
-      } else
-        db.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.engine',?) WHERE id=?").run(
-          x.autoAsr,
-          j.id,
-        )
-    }
-    if (x.autoAsr !== 'off') fill()
+      .all() as { id: number; recordingId: number }[]
+    queue().cancelPending(pending.map((job) => job.id))
+    for (const job of pending) restoreStatus(job.recordingId, 'pending')
+    if (pending.length) recordingsChanged()
   }
+  const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+    LEFT JOIN library_groups g ON g.id=d.group_id
+    WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND NOT d.is_cache
+      AND (@group IS NULL OR d.group_id=@group) AND (@directory IS NULL OR d.id=@directory)`
+  const refreshRecords = `FROM recordings r JOIN transcripts t ON t.recording_id=r.id AND t.is_active
+    WHERE t.engine<>@engine AND EXISTS(SELECT 1 ${refreshLocations})`
   function refreshNasMounts(paths: Pick<NasDir, 'connectionId' | 'path' | 'id'>[]) {
     for (const mount of storage.dirs()) {
       if (!paths.some((d) => d.connectionId === mount.connectionId &&
@@ -462,14 +479,37 @@ export function createMedia(
     aiChoose: (x) => aiSettings.choose(x),
     aiProviderKey: (x) => aiSettings.providerKey(x),
     automation: configureAutomation,
+    asrPriority: () => aiSettings.asrPriority(),
+    setAsrPriority: (chain) => aiSettings.setAsrPriority(chain),
+    setAutoAsr: (enabled) => {
+      aiSettings.automation({ autoAsr: enabled ? aiSettings.public().defaultAsr : 'off' })
+      if (!enabled) cancelPendingAutomaticAsr()
+    },
     setAsrEngine: (engine) =>
       configureAutomation({
         autoAsr: aiSettings.read().autoAsr === 'off' ? 'off' : engine,
         defaultAsr: engine,
       }),
     asrModel: () => aiSettings.audioSelection(),
+    asrRefreshCandidates: ({ groupId, directoryId, targetEngine }) => {
+      const rows = db.prepare(`SELECT r.id,r.title,t.engine,r.duration_ms durationMs,r.recorded_at recordedAt,
+        (SELECT json_group_array(json_object('group',g.name,'directory',d.name)) ${refreshLocations}) locations
+        ${refreshRecords} ORDER BY r.recorded_at DESC,r.id DESC`)
+        .all({ group: groupId ?? null, directory: directoryId ?? null, engine: targetEngine }) as
+        (Omit<AsrRefreshCandidate, 'locations'> & { locations: string })[]
+      return rows.map(({ locations, ...row }) => ({ ...row, locations: JSON.parse(locations) }))
+    },
+    async asrRefreshHistory({ recordingIds, engine }) {
+      await asr.requireReady(engine)
+      return db.transaction(() => {
+        const candidates = db.prepare(`SELECT r.id ${refreshRecords}
+          AND r.id IN (SELECT value FROM json_each(@ids)) ORDER BY r.recorded_at DESC,r.id DESC`).pluck()
+          .all({ group: null, directory: null, engine, ids: JSON.stringify(recordingIds) }) as number[]
+        return candidates.map((id) => queueAsr({ id, engine, force: true }))
+      })()
+    },
     testAsr: async (selected) => {
-      const fallback = aiSettings.read().defaultAsr
+      const fallback = aiSettings.public().defaultAsr
       const engine = selected === 'llm' ? 'audio' : (selected ?? fallback)
       const config = settings.read()
       const modelLabel =
@@ -682,9 +722,8 @@ export function createMedia(
       }
     },
     initZspaceSubtitles(input) {
-      const engine = input.engine ?? aiSettings.read().defaultAsr
       return zspaceSubtitles.initialize(input, (id, directoryId) =>
-        queueAsr({ id, engine }, false, 0, directoryId))
+        queueAsr({ id, engine: input.engine }, false, 0, directoryId))
     },
     pauseZspaceSubtitles: (input) => zspaceSubtitles.pause(
       typeof input === 'number' ? input : input?.directoryId,
@@ -694,13 +733,12 @@ export function createMedia(
     retryFailedAsr(input) {
       const id = typeof input === 'number' ? input : null
       const group = typeof input === 'object' ? input.groupId ?? null : null
-      const { defaultAsr } = aiSettings.read()
       return db.prepare(`
         SELECT r.id FROM recordings r WHERE r.asr_status='failed' AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.type='asr' AND j.status IN ('pending','running')
           AND json_extract(j.payload_json,'$.id')=r.id)
         ORDER BY r.recorded_at DESC,r.id DESC
-      `).pluck().all({ id, group }).map((recordingId) => queueAsr({ id: Number(recordingId), engine: defaultAsr }))
+      `).pluck().all({ id, group }).map((recordingId) => queueAsr({ id: Number(recordingId) }))
     },
     readWaiting: (x) =>
       storage.dirs().some((d) => d.id === x.dir)
@@ -743,6 +781,7 @@ export function createMedia(
     libraryCount: () => Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
     libraryFolders: (q) => management.folders(q),
     saveLibraryGroup: (input) => management.saveGroup(input),
+    assignDirectoryGroup: (input) => sync.exclusive(() => management.assignDirectory(input)),
     deleteLibraryGroup: (id) => sync.exclusive(() => management.deleteGroup(id)),
     setDirectoryPriority: ({ id, priority }) => management.priority(id, priority),
     libraryPolicies: () => management.policies(),
@@ -760,8 +799,7 @@ export function createMedia(
     metadata: (r) => library.edit(r),
     thumbnail: (id) => library.thumbnail(id),
     asr: async (input) => {
-      if (input.engine === 'offline' && !(await model.status()).ready) throw new Error('请先下载离线模型')
-      if (input.engine === 'cloud' && !settings.read().cloud.baseUrl) throw new Error('请先配置云端转写服务')
+      if (input.engine) await asr.requireReady(input.engine)
       return queueAsr(input)
     },
     transcript: (id) => subs.list(id),
@@ -773,8 +811,8 @@ export function createMedia(
       if (r.canceled) return false
       const cues = parseSubtitles(await readFile(r.filePaths[0], 'utf8'))
       db.transaction(() => {
-        subs.save(id, 'imported', cues)
-        subtitlesReady(id)
+        const transcript = subs.save(id, 'imported', cues)
+        if (transcript !== undefined) subtitlesReady(id, transcript)
       })()
       return true
     },
@@ -807,9 +845,11 @@ export function createMedia(
       if (
         db
           .prepare(
-            "SELECT 1 FROM jobs WHERE status IN ('pending','running') AND (type='model' OR (type='asr' AND json_extract(payload_json,'$.engine')='offline'))",
+            `SELECT 1 FROM jobs WHERE status IN ('pending','running') AND (type='model' OR (type='asr' AND
+              (json_extract(payload_json,'$.engine')='offline' OR (? AND (json_extract(payload_json,'$.engine') IS NULL
+                OR json_extract(payload_json,'$.automatic')=1)))))`,
           )
-          .get()
+          .get(Number(aiSettings.asrPriority().some(({ engine, enabled }) => engine === 'offline' && enabled)))
       )
         throw new Error('请先取消使用模型的任务')
       return model.remove()

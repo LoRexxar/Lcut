@@ -188,18 +188,6 @@ function Detail({
   revision: string
 }) {
   const [engine, setEngine] = useState<AsrEngine>()
-  useEffect(() => {
-    let live = true
-    void media('aiSettings', undefined).then(
-      (x) => {
-        if (live) setEngine(x.defaultAsr)
-      },
-      (e) => notify(String(e), 'bad'),
-    )
-    return () => {
-      live = false
-    }
-  }, [])
   const insights = useInsights(record.id, revision)
   const [draft, set] = useState({ ...record, tags: record.tags.join('，') }),
     [cues, show] = useState<Cue[]>([]),
@@ -291,22 +279,20 @@ function Detail({
             <select
               value={engine ?? ''}
               aria-label="转写引擎"
-              onChange={(e) => setEngine(e.target.value as AsrEngine)}
+              onChange={(e) => setEngine(e.target.value ? e.target.value as AsrEngine : undefined)}
             >
-              <option value="" disabled>
-                正在读取默认引擎…
-              </option>
+              <option value="">按优先级自动兜底</option>
               {asrEngine.options.map((value) => (
                 <option key={value} value={value}>
-                  {engineLabel[value]}
+                  仅用{engineLabel[value]}
                 </option>
               ))}
             </select>
             <button
-              disabled={busy || !engine}
+              disabled={busy}
               onClick={() =>
                 void act(async () => {
-                  const id = await media('asr', { id: record.id, engine: engine! })
+                  const id = await media('asr', { id: record.id, engine })
                   setNotice('转写任务 #' + id + ' 已加入队列')
                 })
               }

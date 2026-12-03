@@ -3,8 +3,9 @@ import type { Model, Api, Context, SimpleStreamOptions, AssistantMessage } from 
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
 import { join } from 'node:path'
-import type { AiSettings, Catalog, ProviderLogin, ProviderTest } from '../../../shared/ipc/agent'
+import { asrEngine, type AsrEngine, type AsrPriority, type AiSettings, type Catalog, type ProviderLogin, type ProviderTest } from '../../../shared/ipc/agent'
 import type { Params } from '../../../shared/ipc/media'
+import { loadDeclaredAudio, modelKey } from './audio-model-config'
 
 type Role = 'chat' | 'background'
 type Saved = Omit<AiSettings, Role | 'executionMode'> & Record<Role, { baseUrl: string; model: string }>
@@ -32,6 +33,20 @@ export class AgentSettings {
       defaultAsr: previous.defaultAsr ?? (previous.autoAsr === 'off' ? 'offline' : previous.autoAsr),
     }
   }
+  asrPriority(): AsrPriority {
+    const stored = this.db.prepare("SELECT value FROM media_settings WHERE key='asr.priority'").pluck().get() as string | undefined
+    if (stored) return JSON.parse(stored)
+    const chain = this.legacyAsrPriority(this.read().defaultAsr)
+    this.setAsrPriority(chain)
+    return chain
+  }
+  setAsrPriority(chain: AsrPriority) {
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('asr.priority',?)").run(JSON.stringify(chain))
+  }
+  legacyAsrPriority(first: AsrEngine): AsrPriority {
+    return [first, ...asrEngine.options.filter((engine) => engine !== first)]
+      .map((engine) => ({ engine, enabled: engine === first || engine === 'offline' }))
+  }
   executionMode(mode?: AiSettings['executionMode']): AiSettings['executionMode'] {
     if (mode) this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('agent_mode',?)").run(mode)
     return this.db.prepare("SELECT value FROM media_settings WHERE key='agent_mode'").pluck().get() === 'direct'
@@ -39,11 +54,13 @@ export class AgentSettings {
   }
   public(): AiSettings {
     const prefs = this.read()
+    const defaultAsr = this.asrPriority().find(({ enabled }) => enabled)?.engine ?? prefs.defaultAsr
     const endpoint = (r: Role) => ({
       ...prefs[r],
       hasKey: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('ai.' + r),
     })
-    return { ...prefs, chat: endpoint('chat'), background: endpoint('background'), executionMode: this.executionMode() }
+    return { ...prefs, defaultAsr, autoAsr: prefs.autoAsr === 'off' ? 'off' : defaultAsr,
+      chat: endpoint('chat'), background: endpoint('background'), executionMode: this.executionMode() }
   }
   save(input: Params<'aiSaveSettings'>) {
     this.loading = undefined
@@ -66,10 +83,13 @@ export class AgentSettings {
   private async load() {
     const { ModelRuntime, ModelRegistry, getAgentDir } = await import('@earendil-works/pi-coding-agent')
     const dir = getAgentDir()
+    const modelsPath = join(dir, 'models.json')
     const runtime = await ModelRuntime.create({
       authPath: join(dir, 'auth.json'),
-      modelsPath: join(dir, 'models.json'),
+      modelsPath,
     })
+    const declaredAudio = await loadDeclaredAudio(runtime, modelsPath)
+    const format = (model: Model<Api>) => audioFormat(model, declaredAudio.has(modelKey(model.provider, model.id)) || undefined)
     const registry = new ModelRegistry(runtime)
     const spec = {
       input: ['text'] as ['text'],
@@ -87,14 +107,14 @@ export class AgentSettings {
         models: [{ ...spec, id: 'qwen3-omni-flash', name: 'Qwen3 Omni Flash' }],
       })
     const openai = runtime.getModels('openai')[0]
-    const preset: Model<'openai-completions'> | undefined = openai && {
+    const presets: Model<'openai-completions'>[] = openai ? ['gpt-audio', 'gpt-4o-audio-preview', 'gpt-4o-mini-audio-preview'].map((id) => ({
       ...spec,
       api: 'openai-completions',
       provider: 'openai',
-      id: 'gpt-audio',
-      name: 'GPT Audio',
+      id,
+      name: id === 'gpt-audio' ? 'GPT Audio' : id,
       baseUrl: openai.baseUrl,
-    }
+    })) : []
 
     for (const { key } of this.db
       .prepare("SELECT key FROM vault_entries WHERE key LIKE 'pi.provider.%'")
@@ -128,7 +148,9 @@ export class AgentSettings {
         await runtime.setRuntimeApiKey('lcut-' + role, this.vault.get('ai.' + role) || 'local')
       }
     }
-    return { runtime, registry, preset }
+    const findModel = (provider: string, id: string, audio: boolean) => registry.find(provider, id) ??
+      (audio && provider === 'openai' ? presets.find((model) => model.id === id) : undefined)
+    return { runtime, registry, presets, findModel, format }
   }
   private models() {
     return (this.loading ??= this.load().catch((e) => {
@@ -207,7 +229,7 @@ export class AgentSettings {
     }
   }
   async catalog(): Promise<Catalog> {
-    const { runtime, registry, preset } = await this.models()
+    const { runtime, registry, presets, format } = await this.models()
     const disabled = this.disabledProviders()
     const prefs = this.prefs(),
       available = new Set(registry.getAvailable().map((m) => m.provider + '\n' + m.id))
@@ -217,9 +239,9 @@ export class AgentSettings {
       name: m.name,
       reasoning: !!m.reasoning,
       ready: !disabled.has(m.provider) && available.has(m.provider + '\n' + m.id),
-      audio: audioFormat(m) !== undefined,
+      audio: format(m) !== undefined,
     }))
-    if (preset && !models.some((m) => m.provider === preset.provider && m.id === preset.id))
+    for (const preset of presets.filter((p) => !registry.find(p.provider, p.id)))
       models.push({
         provider: preset.provider,
         id: preset.id,
@@ -332,16 +354,12 @@ export class AgentSettings {
       )
   }
   async choose(x: Params<'aiChoose'>) {
-    const { registry, preset } = await this.models(),
+    const { findModel, format } = await this.models(),
       prefs = this.prefs()
     if (x.model) {
       if (this.disabledProviders().has(x.model.provider)) throw new Error('此提供商已在 Lcut 停用，请重新选择模型')
-      const m =
-        registry.find(x.model.provider, x.model.id) ??
-        (x.role === 'audio' && x.model.provider === preset?.provider && x.model.id === preset.id
-          ? preset
-          : undefined)
-      if (!m || (x.role === 'audio' && !audioFormat(m))) throw new Error('所选模型不支持此用途')
+      const m = findModel(x.model.provider, x.model.id, x.role === 'audio')
+      if (!m || (x.role === 'audio' && !format(m))) throw new Error('所选模型不支持此用途')
     }
     prefs.selection[x.role] = x.model
     if (x.thinking) prefs.thinking = x.thinking
@@ -362,7 +380,7 @@ export class AgentSettings {
     }
   }
   private async resolve(role: Role | 'audio') {
-    const { registry, runtime, preset } = await this.models(),
+    const { registry, runtime, findModel, format } = await this.models(),
       { selection, thinking } = this.prefs()
     const disabled = this.disabledProviders()
     const selected = selection[role] ?? (role === 'background' ? selection.chat : null)
@@ -370,35 +388,32 @@ export class AgentSettings {
       throw new Error('所选音频模型的提供商已停用，请在设置中重新选择有效的音频模型')
     const active = selected && !disabled.has(selected.provider) ? selected : null
     const model = active
-      ? (registry.find(active.provider, active.id) ??
-        (role === 'audio' && active.provider === preset?.provider && active.id === preset.id
-          ? preset
-          : undefined))
+      ? findModel(active.provider, active.id, role === 'audio')
       : role === 'audio'
         ? undefined
         : registry.getAvailable().find((m) => !disabled.has(m.provider))
-    if (role === 'audio' && (!model || !audioFormat(model) || !runtime.hasConfiguredAuth(model.provider)))
+    if (role === 'audio' && (!model || !format(model) || !runtime.hasConfiguredAuth(model.provider)))
       throw new Error('请选择有效且已授权的音频模型，或配置独立语音服务')
     if (!model) throw new Error('请在设置中选择已授权的模型')
-    return { model, runtime, thinking }
+    return { model, runtime, thinking, format }
   }
   async audioSelection() {
     const selection = this.prefs().selection.audio
     if (!selection) return null
-    const { runtime, registry, preset } = await this.models()
-    const model = registry.find(selection.provider, selection.id) ??
-      (selection.provider === preset?.provider && selection.id === preset.id ? preset : undefined)
+    const { runtime, findModel, format } = await this.models()
+    const model = findModel(selection.provider, selection.id, true)
     return {
       label: selection.provider + ' / ' + selection.id,
-      ready: !!model && !!audioFormat(model) && !this.disabledProviders().has(selection.provider) &&
+      ready: !!model && !!format(model) && !this.disabledProviders().has(selection.provider) &&
         runtime.hasConfiguredAuth(selection.provider),
     }
   }
 
   async transcribe(wav: Buffer, hotwords: string, signal: AbortSignal) {
-    const { model, runtime } = await this.resolve('audio')
+    const { model, runtime, format } = await this.resolve('audio')
+    const payloadFormat = format(model)
     return transcribeAudio(model, wav, hotwords, signal, async (context, options) => {
-      if (model.provider === 'openai' && model.id === 'gpt-audio') {
+      if (payloadFormat === 'openai' && (model.provider === 'openai' || model.api === 'openai-responses')) {
         const auth = await (await this.models()).registry.getApiKeyAndHeaders(model)
         if (!auth.ok) throw new Error(auth.error)
         return completeAudio(
@@ -408,7 +423,7 @@ export class AgentSettings {
         )
       }
       return runtime.completeSimple(model, context, options)
-    })
+    }, payloadFormat)
   }
   async agent(role: Role, systemPrompt: string, tools: AgentTool[] = [], messages: AgentMessage[] = []) {
     const { model, runtime, thinking } = await this.resolve(role)
@@ -426,15 +441,16 @@ export class AgentSettings {
     })
   }
 }
-function audioFormat(m: Model<Api>) {
-  if (
-    (m.api === 'google-generative-ai' || m.api === 'google-vertex') &&
-    (m.provider === 'google' || m.provider === 'google-vertex') &&
-    /^gemini-(?:[23][.\d]*-)(?:pro|flash)/i.test(m.id) &&
-    !/image|tts|live|embedding/i.test(m.id)
-  )
-    return 'gemini'
-  if (m.api === 'openai-completions' && /(?:audio|omni)/i.test(m.id)) return 'openai'
+export function audioFormat(m: Pick<Model<Api>, 'provider' | 'api' | 'id'> & { input?: readonly string[] }, declared = m.input?.includes('audio')) {
+  if (m.provider === 'opencode' || m.provider.startsWith('opencode-')) return
+  if (m.api === 'google-generative-ai' || m.api === 'google-vertex' || m.api === 'google-gemini-cli') {
+    if (declared || (['google', 'google-vertex', 'google-gemini-cli'].includes(m.provider) &&
+      /^gemini-[23][.\d]*-(?:pro|flash)/i.test(m.id) && !/image|tts|live|embedding/i.test(m.id))) return 'gemini'
+  }
+  if (m.api === 'openai-completions' || m.api === 'openai-responses') {
+    if (declared || (m.provider === 'openai' && /audio/i.test(m.id)) ||
+      (m.provider === 'dashscope' && /omni/i.test(m.id))) return 'openai'
+  }
 }
 
 async function completeAudio(
@@ -488,14 +504,17 @@ async function transcribeAudio(
   if (!format) throw new Error('所选模型无法接收音频')
   const data = wav.toString('base64')
   const text = '逐字转写这段语音，只输出原文，无人声时输出空文本。以下是拼写参考：' + hotwords
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)])
   const result = await complete(
     { messages: [{ role: 'user', timestamp: Date.now(), content: text }] },
     {
-      signal,
+      signal: requestSignal,
       onPayload: (raw) => {
         if (format === 'gemini') {
-          const p = raw as { contents: { parts: unknown[] }[] }
-          p.contents.at(-1)!.parts.push({ inlineData: { mimeType: 'audio/wav', data } })
+          type Content = { contents: { parts: unknown[] }[] }
+          const p = raw as Content & { request?: Content }
+          const content = p.request ?? p
+          content.contents.at(-1)!.parts.push({ inlineData: { mimeType: 'audio/wav', data } })
         } else {
           const p = raw as { messages: { content: unknown }[] }
           p.messages.at(-1)!.content = [
@@ -516,8 +535,9 @@ async function transcribeAudio(
       },
     },
   )
-  signal.throwIfAborted()
-  if (result.stopReason === 'error') throw new Error(result.errorMessage || '语音识别服务返回错误')
+  requestSignal.throwIfAborted()
+  if (result.stopReason === 'error' || result.stopReason === 'aborted')
+    throw new Error(result.errorMessage || '语音识别服务返回错误')
   return result.content
     .flatMap((part) => (part.type === 'text' ? [part.text] : []))
     .join('')

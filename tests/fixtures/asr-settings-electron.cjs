@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict')
 const { join, resolve } = require('node:path')
+const { copyFile, mkdir } = require('node:fs/promises')
+const { setTimeout: delay } = require('node:timers/promises')
 const { app } = require('electron')
 require('tsx/cjs')
 const { modelEndpoint } = require('../agent-provider')
@@ -60,7 +62,7 @@ async function verify() {
     assert.equal(methods.subtitleInit().failedItems.find((item) => item.recordingId === first).error, '输入音轨不可读')
     const [retried] = methods.retryFailedAsr()
     assert.notEqual(retried, existing)
-    assert.equal(JSON.parse(queue.list().find((j) => j.id === retried).payloadJson).engine, 'audio')
+    assert.equal(JSON.parse(queue.list().find((j) => j.id === retried).payloadJson).engine, undefined)
     assert.deepEqual(methods.retryFailedAsr(first), [])
     assert.deepEqual(methods.retryFailedAsr(), [])
 
@@ -132,9 +134,86 @@ async function verify() {
     db.sqlite.close()
   }
 }
+
+async function verifyPriority() {
+  const store = openDatabase(':memory:', resolve('resources/migrations'))
+  const db = store.sqlite
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const root = join(app.getPath('userData'), 'priority')
+  const endpoint = await modelEndpoint()
+  const service = createMedia(store, root, tools, () => queue, () => null,
+    async (url, init) => url.includes('/限流/') ? new Response('', { status: 429 }) : fetch(url, init))
+  const queue = new JobQueue(store.orm, service.handlers, () => {})
+  const { methods } = service
+  const waitForAsr = async (id) => {
+    const signal = AbortSignal.timeout(25_000)
+    while (true) {
+      const job = queue.list().find((job) => job.id === id)
+      if (job && ['succeeded', 'failed'].includes(job.status)) return job
+      await delay(35, undefined, { signal })
+    }
+  }
+  const engine = (id) => db.prepare('SELECT engine FROM transcripts WHERE recording_id=? AND is_active').pluck().get(id)
+  try {
+    const skill = 'semantic-chapter-clipper'
+    methods.saveLibraryGroup({ id: 1, autoHighlights: true, highlightSkill: skill })
+    const disabledGroup = methods.saveLibraryGroup({ name: '剪辑素材' })
+    const addDir = db.prepare("INSERT INTO storage_directories(name,kind,path,group_id) VALUES(?,'local',?,?)")
+    const addRecording = db.prepare('INSERT INTO recordings(title,recorded_at) VALUES(?,?)')
+    const addCopy = db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,?,?)')
+    async function add(name, group, date) {
+      const dir = join(root, name)
+      await mkdir(dir, { recursive: true })
+      await copyFile(resolve('tests/fixtures/sensevoice-zh.wav'), join(dir, '样音.wav'))
+      const id = Number(addRecording.run(name, date).lastInsertRowid)
+      const directory = Number(addDir.run(name, dir, group).lastInsertRowid)
+      addCopy.run(id, directory, '样音.wav')
+      return { id, directory }
+    }
+    const live = await add('直播赛事', 1, 200)
+    const clips = await add('剪辑素材', disabledGroup, 100)
+    await methods.saveConfig({ hotwords: '星河 => 星禾', cloud: { baseUrl: endpoint.url + '/限流', model: 'asr' },
+      audio: { mode: 'custom', endpoint: { baseUrl: endpoint.url, model: 'test-audio' } } })
+    const first = queue.enqueue('asr', { id: live.id, engine: 'offline', automatic: true }, 1)
+    const second = await methods.asr({ id: clips.id })
+    const chain = [{ engine: 'cloud', enabled: true }, { engine: 'offline', enabled: true }, { engine: 'audio', enabled: false }]
+    methods.setAsrPriority(chain)
+    assert.deepEqual(methods.asrPriority(), chain)
+    assert.equal(queue.list().length, 2)
+    queue.start()
+    for (const jobId of [first, second]) {
+      const job = await waitForAsr(jobId)
+      assert.equal(job.status, 'succeeded', job.lastError)
+      assert.match(job.lastError, /429.*回退至内置离线模型 SenseVoice/)
+    }
+    assert.deepEqual([engine(live.id), engine(clips.id)], ['sensevoice', 'sensevoice'])
+    const summaries = queue.list().filter((job) => job.type === 'ai_summary').map((job) => JSON.parse(job.payloadJson))
+    assert.deepEqual(summaries.map(({ id, skill }) => [id, skill]), [[live.id, skill]])
+    const list = methods.asrRefreshCandidates({ targetEngine: 'audio' })
+    assert.deepEqual(list.map((row) => [row.id, row.engine]), [[live.id, 'sensevoice'], [clips.id, 'sensevoice']])
+    assert.deepEqual(methods.asrRefreshCandidates({ groupId: 1, targetEngine: 'audio' }).map((row) => row.id), [live.id])
+    assert.deepEqual(methods.asrRefreshCandidates({ directoryId: clips.directory, targetEngine: 'audio' }).map((row) => row.id), [clips.id])
+    const [cloud] = await methods.asrRefreshHistory({ recordingIds: [clips.id], engine: 'cloud' })
+    assert.match((await waitForAsr(cloud)).lastError, /专用云端语音：云端转写 HTTP 429/)
+    assert.equal(engine(clips.id), 'sensevoice')
+    assert.equal(methods.subtitleInit({ groupId: disabledGroup }).failed, 1)
+    const [refresh] = await methods.asrRefreshHistory({ recordingIds: [clips.id, clips.id], engine: 'audio' })
+    assert.equal((await waitForAsr(refresh)).status, 'succeeded')
+    assert.deepEqual(db.prepare('SELECT engine,is_active FROM transcripts WHERE recording_id=? ORDER BY id').raw().all(clips.id),
+      [['sensevoice', 0], ['audio', 1]])
+    assert.equal(engine(live.id), 'sensevoice')
+  } finally {
+    await queue.stop()
+    await service.stop()
+    await tools.stop()
+    endpoint.close()
+    db.close()
+  }
+}
 app
   .whenReady()
   .then(verify)
+  .then(verifyPriority)
   .then(
     () => app.exit(0),
     (error) => {
