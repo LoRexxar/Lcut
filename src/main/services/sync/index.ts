@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, stat, lstat, open, realpath, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, posix } from 'node:path'
+import { setImmediate as yieldToMain } from 'node:timers/promises'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
 import { Library, fingerprint, type AsrReadiness } from '../library'
@@ -292,6 +293,7 @@ export class Sync {
     const errors: string[] = []
     files.sort((a, b) => Date.parse(b.ModTime) - Date.parse(a.ModTime))
     for (const [i, e] of files.entries()) {
+      if (i > 0 && i % 64 === 0) await yieldToMain()
       s.throwIfAborted()
       try {
         const file = relPath(e.Path), key = dirId + '/' + file
@@ -407,11 +409,12 @@ export class Sync {
     const dirId = d.id,
       file = relPath(e.Path),
       mtime = Date.parse(e.ModTime)
+    const unchanged = old?.size === e.Size && old.mtime === mtime
+    const oldHash = old && this.record(old.recordingId).hash
+    if (unchanged && oldHash) return
     const candidate = this.db
       .prepare('SELECT id FROM recordings WHERE file_size=? AND id!=? LIMIT 1')
       .get(e.Size, old?.recordingId ?? 0)
-    const unchanged = old?.size === e.Size && old.mtime === mtime
-    const oldHash = old && this.record(old.recordingId).hash
     if (!unchanged || (candidate && old && !oldHash)) {
       const hash = !d.indexOnly || candidate || oldHash ? await this.hash(fs, file, e.Size, s) : null
       const same =

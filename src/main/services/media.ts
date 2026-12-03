@@ -81,38 +81,63 @@ export function createMedia(
     SELECT 1 FROM recording_locations loc JOIN storage_directories dir ON dir.id=loc.directory_id
     WHERE loc.recording_id=r.id AND loc.state='present' AND dir.group_id=@group
   ))`
-  type AsrPayload = Params<'asr'> & { force?: boolean; automatic?: boolean; revision?: number }
-  function queueAsr(input: Params<'asr'> & { force?: boolean }, automatic = false, priority = 0, zspaceInit?: number) {
-    const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
-    if (revision === undefined) throw new Error('录像已移除')
-    const payload = { ...input, automatic, revision, zspaceInit }
-    const active = db
-      .prepare(
-        "SELECT id,status,payload_json FROM jobs WHERE type='asr' AND status IN ('pending','running') AND json_extract(payload_json,'$.id')=? ORDER BY status='pending' DESC LIMIT 1",
-      )
-      .get(input.id) as { id: number; status: string; payload_json: string } | undefined
+  type AsrInput = Params<'asr'> & { force?: boolean }
+  type AsrPayload = AsrInput & { automatic?: boolean; revision?: number | null; zspaceInit?: number }
+  type ActiveAsr = { id: number; status: string; payload_json: string }
+  type AsrCandidate = { id: number; revision: number | null }
+  const activeAsr = "FROM jobs WHERE type='asr' AND status IN ('pending','running')"
+  const findActiveAsr = db.prepare(`SELECT id,status,payload_json ${activeAsr}
+    AND json_extract(payload_json,'$.id')=? ORDER BY status='pending' DESC,id LIMIT 1`)
+  const findRevision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck()
+  const setQueued = db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?")
+  const updateAsrJob = db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?')
+  function prepareAsr(payload: AsrPayload, active: ActiveAsr | undefined, priority: number) {
+    const { denoise, force, automatic, engine, revision } = payload
     if (active) {
       if (active.status === 'pending') {
-        const pending = JSON.parse(active.payload_json) as AsrPayload & { zspaceInit?: number }
-        if ((input.force || !pending.force) && ((priority || !automatic) && (!automatic || pending.zspaceInit === undefined)))
-          db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?').run(
-            priority,
-            JSON.stringify(payload),
-            active.id,
-          )
+        const pending = JSON.parse(active.payload_json) as AsrPayload
+        if ((force || !pending.force) && (priority || !automatic) && (!automatic || pending.zspaceInit === undefined))
+          updateAsrJob.run(priority, JSON.stringify(payload), active.id)
         return active.id
       }
       const running = JSON.parse(active.payload_json) as AsrPayload
-      if (input.denoise?.enabled &&
-          (!running.denoise?.enabled || input.denoise.thresholdDb !== running.denoise.thresholdDb))
+      if (denoise?.enabled &&
+          (!running.denoise?.enabled || denoise.thresholdDb !== running.denoise.thresholdDb))
         throw new Error('此录像正在转写，请等待任务结束后再重跑去背景音转写')
-      if (input.force) {
-        if (running.force && running.engine === input.engine && running.revision === revision) return active.id
+      if (force) {
+        if (running.force && running.engine === engine && running.revision === revision) return active.id
       } else if (!priority || running.revision === revision) return active.id
     }
-    if (!active) db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?").run(input.id)
-    return queue().enqueue('asr', payload, 1, priority)
+    if (!active) setQueued.run(payload.id)
+    return payload
   }
+  const queueAsr = db.transaction((input: AsrInput, automatic = false, priority = 0, zspaceInit?: number) => {
+    const revision = findRevision.get(input.id) as number | null | undefined
+    if (revision === undefined) throw new Error('录像已移除')
+    const result = prepareAsr({ ...input, automatic, revision, zspaceInit }, findActiveAsr.get(input.id) as ActiveAsr | undefined, priority)
+    if (typeof result !== 'number') return queue().enqueue('asr', result, 1, priority)
+    queue().notify()
+    return result
+  })
+  const queueAsrBatch = db.transaction((candidates: AsrCandidate[], forceEngine?: AsrEngine, skipActive = false) => {
+    if (!candidates.length) return []
+    const active = new Map<number, ActiveAsr>()
+    const jobs = db.prepare(`SELECT id,status,payload_json,json_extract(payload_json,'$.id') recordingId
+      ${activeAsr}`).all() as (ActiveAsr & { recordingId: number })[]
+    for (const job of jobs) {
+      const existing = active.get(job.recordingId)
+      if (!existing || (job.status === existing.status ? job.id < existing.id : job.status === 'pending'))
+        active.set(job.recordingId, job)
+    }
+
+    const results = candidates.filter(({ id }) => !skipActive || !active.has(id)).map(({ id, revision }) =>
+      prepareAsr({ id, revision, automatic: false, ...(forceEngine && { engine: forceEngine, force: true }) }, active.get(id), 0))
+    const pending = results.filter((result): result is AsrPayload => typeof result !== 'number')
+    const inserted = queue().enqueueBatch('asr', pending, 1)
+    if (results.length && !inserted.length) queue().notify()
+    let offset = 0
+    return results.map((result) => typeof result === 'number' ? result : inserted[offset++])
+  })
   function queueSummary(id: number, skill?: string) {
     const transcript = db
       .prepare('SELECT id FROM transcripts WHERE recording_id=? AND is_active=1')
@@ -165,18 +190,15 @@ export function createMedia(
     () => settings.read().quietSeconds * 1000,
     onReady,
   )
-  function fill(dir?: number, manual = false) {
-    if (!manual && aiSettings.read().autoAsr === 'off') return
-    const ids = db
+  function fill(dir: number) {
+    const candidates = db
       .prepare(
-        `SELECT r.id FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND (? IS NULL OR d.id=?))
+        `SELECT r.id,r.recorded_at revision FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+      WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND d.kind='local' AND NOT d.is_cache AND d.id=?)
       AND NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active) ORDER BY r.recorded_at DESC,r.id DESC`,
       )
-      .pluck()
-      .all(dir ?? null, dir ?? null) as number[]
-    for (const id of ids)
-      queueAsr({ id }, !manual)
+      .all(dir) as AsrCandidate[]
+    queueAsrBatch(candidates)
   }
   const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source)
@@ -210,6 +232,9 @@ export function createMedia(
     const path = await source(id)
     return path ? { path, ...extractor.recording(id) } : null
   })
+  let serverReady: Promise<void> | undefined
+  const startServer = () => (serverReady ??= server.start())
+  let directoryScan: NodeJS.Timeout | undefined
   const index = () => {
     if (settings.read().embedding.baseUrl) enqueue('embed')
   }
@@ -307,12 +332,7 @@ export function createMedia(
     },
     sync: {
       concurrency: 1,
-      async run(job, p, s) {
-        const x = JSON.parse(job.payloadJson)
-        const warning = await sync.run(x, p, s)
-        if (x.action === 'scan') fill(x.id, x.manual)
-        return warning
-      },
+      run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s),
     },
     pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
     extract: {
@@ -323,8 +343,10 @@ export function createMedia(
       concurrency: 1,
       async run(job, p, s) {
         const x = JSON.parse(job.payloadJson)
-        await sync.exclusive(() => library.scan(x.id, p, s, x.manual))
-        fill(x.id, x.manual)
+        await sync.exclusive(async () => {
+          await library.scan(x.id, p, s, x.manual)
+          if (x.manual) fill(x.id)
+        })
       },
     },
     model: { concurrency: 1, run: (_job, p, s) => model.download(p, s) },
@@ -379,16 +401,28 @@ export function createMedia(
     if (engine) aiSettings.setAsrPriority(aiSettings.legacyAsrPriority(engine))
     if (x.autoAsr === 'off') cancelPendingAutomaticAsr()
   }
-  function cancelPendingAutomaticAsr() {
+  const cancelPendingAutomaticAsr = db.transaction(() => {
     const pending = db
       .prepare(
         "SELECT id,json_extract(payload_json,'$.id') recordingId FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
       )
       .all() as { id: number; recordingId: number }[]
     queue().cancelPending(pending.map((job) => job.id))
-    for (const job of pending) restoreStatus(job.recordingId, 'pending')
-    if (pending.length) recordingsChanged()
-  }
+    if (!pending.length) return
+    db.prepare(`
+      WITH active AS MATERIALIZED (
+        SELECT json_extract(payload_json,'$.id') id,
+          CASE WHEN max(status='running') THEN 'running' ELSE 'queued' END status
+        ${activeAsr} GROUP BY 1
+      )
+      UPDATE recordings SET asr_status=coalesce(
+        (SELECT status FROM active WHERE active.id=recordings.id),
+        CASE WHEN EXISTS(SELECT 1 FROM transcripts WHERE recording_id=recordings.id AND is_active=1)
+          THEN 'ready' ELSE 'pending' END
+      ) WHERE id IN (SELECT value FROM json_each(?))
+    `).run(JSON.stringify(pending.map((job) => job.recordingId)))
+    recordingsChanged()
+  })
   const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
     LEFT JOIN library_groups g ON g.id=d.group_id
     WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND NOT d.is_cache
@@ -501,12 +535,10 @@ export function createMedia(
     },
     async asrRefreshHistory({ recordingIds, engine }) {
       await asr.requireReady(engine)
-      return db.transaction(() => {
-        const candidates = db.prepare(`SELECT r.id ${refreshRecords}
-          AND r.id IN (SELECT value FROM json_each(@ids)) ORDER BY r.recorded_at DESC,r.id DESC`).pluck()
-          .all({ group: null, directory: null, engine, ids: JSON.stringify(recordingIds) }) as number[]
-        return candidates.map((id) => queueAsr({ id, engine, force: true }))
-      })()
+      const candidates = db.prepare(`SELECT r.id,r.recorded_at revision ${refreshRecords}
+          AND r.id IN (SELECT value FROM json_each(@ids)) ORDER BY r.recorded_at DESC,r.id DESC`)
+          .all({ group: null, directory: null, engine, ids: JSON.stringify(recordingIds) }) as AsrCandidate[]
+      return queueAsrBatch(candidates, engine)
     },
     testAsr: async (selected) => {
       const fallback = aiSettings.public().defaultAsr
@@ -620,6 +652,7 @@ export function createMedia(
     waveform: readWaveform,
     async playback(id) {
       const path = await source(id)
+      if (path) await startServer()
       const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
       return {
         nasOnly: db.prepare('SELECT sync_status FROM recordings WHERE id=?').pluck().get(id) === 'nas_only',
@@ -733,12 +766,12 @@ export function createMedia(
     retryFailedAsr(input) {
       const id = typeof input === 'number' ? input : null
       const group = typeof input === 'object' ? input.groupId ?? null : null
-      return db.prepare(`
-        SELECT r.id FROM recordings r WHERE r.asr_status='failed' AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
-        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.type='asr' AND j.status IN ('pending','running')
-          AND json_extract(j.payload_json,'$.id')=r.id)
+      const candidates = db.prepare(`
+        SELECT r.id,r.recorded_at revision FROM recordings r WHERE r.asr_status='failed'
+          AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
         ORDER BY r.recorded_at DESC,r.id DESC
-      `).pluck().all({ id, group }).map((recordingId) => queueAsr({ id: Number(recordingId) }))
+      `).all({ id, group }) as AsrCandidate[]
+      return queueAsrBatch(candidates, undefined, true)
     },
     readWaiting: (x) =>
       storage.dirs().some((d) => d.id === x.dir)
@@ -878,33 +911,40 @@ export function createMedia(
     handlers,
     methods,
     retryJob: (id: number) => publisher.retry(id),
+    recoverPublishing: () => publisher.recover(),
     start: async () => {
-      publisher.recover()
-      await cli.start()
-      await sync.recover()
-      reconcileMounts(db, 'local')
-      for (const c of storage.connections()) reconcileMounts(db, 'zspace', c.id)
-      db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
-      for (const d of library.directories().filter((d) => d.enabled)) enqueue('scan', { id: d.id }, true)
-      for (const d of storage.dirs().filter((d) => d.enabled)) schedule('sync', { action: 'scan', id: d.id })
-
+      if (aiSettings.read().autoAsr === 'off') cancelPendingAutomaticAsr()
+      void cli.start().catch((error) => console.error('投稿引擎准备失败', error))
       await Promise.all([
+        sync.exclusive(async () => {
+          await sync.recover()
+          reconcileMounts(db, 'local')
+          for (const c of storage.connections()) reconcileMounts(db, 'zspace', c.id)
+          db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
+          recordingsChanged()
+        }),
         skills.prepare(),
-        server.start(),
-        ...library
-          .directories()
-          .filter((d) => d.watchEnabled && d.enabled)
-          .map((d) => library.watchDirectory(d.id)),
+        startServer(),
       ])
     },
+    scanAfterStartup: () => {
+      directoryScan = setTimeout(() => {
+        for (const d of library.directories().filter((d) => d.enabled)) {
+          if (d.watchEnabled) void library.watchDirectory(d.id).catch((error) => console.error('目录监听失败', error))
+          enqueue('scan', { id: d.id }, true)
+        }
+        for (const d of storage.dirs().filter((d) => d.enabled)) schedule('sync', { action: 'scan', id: d.id })
+      }, 1000)
+    },
     stop: async () => {
+      clearTimeout(directoryScan)
       await Promise.all([
         ...Object.values(web).map((r) => r.stop()),
         accounts.stop(),
         cli.stop(),
         sessions.stop(),
         aiSettings.stop(),
-        server.stop(),
+        serverReady?.catch(() => {}).then(() => server.stop()),
         library.stop(),
         sync.stopMonitoring().finally(() => rc.stop()),
       ]).finally(() => clearTimeout(recordingNotice))

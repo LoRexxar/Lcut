@@ -319,6 +319,7 @@ function App() {
     setPage('片段提取')
   }
   const [info, setInfo] = useState<Overview>()
+  const [loadingOverview, setLoadingOverview] = useState(true)
   const [settings, setSettings] = useState<Settings>()
   const update = useUpdateState(api)
   const [updateVisit, setUpdateVisit] = useState(0)
@@ -377,15 +378,13 @@ function App() {
       liveUpdate = true
       setJobs(rows)
     })
-    void action(async () => {
-      await Promise.all([
-        refresh(),
-        api.settings().then(setSettings),
-        api.listJobs().then((rows) => {
-          if (!liveUpdate) setJobs(rows)
-        }),
-      ])
-    })
+    void Promise.all([
+      refresh().finally(() => setLoadingOverview(false)),
+      api.settings().then(setSettings),
+      api.listJobs().then((rows) => {
+        if (!liveUpdate) setJobs(rows)
+      }),
+    ]).catch((error: Error) => notify(error.message, 'bad'))
     return off
   }, [])
   function preference(key: 'autoCheck' | 'tray') {
@@ -450,7 +449,7 @@ function App() {
           <div className="bar-actions">
             {' '}
             {page === '系统状态概览' && (
-              <button className="primary" disabled={busy} onClick={() => void action(refresh)}>
+              <button className="primary" disabled={busy || loadingOverview} onClick={() => void action(refresh)}>
                 <RefreshCw size={16} />
                 重新检测
               </button>
@@ -504,7 +503,7 @@ function App() {
           </div>
 
           {page === '系统状态概览' &&
-            (info ? <Status info={info} /> : busy && <LoaderCircle className="spin" />)}
+            (info ? <Status info={info} /> : (busy || loadingOverview) && <LoaderCircle className="spin" />)}
           {page === '任务中心' && (
             <Tasks
               jobs={jobs}

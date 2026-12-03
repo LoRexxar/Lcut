@@ -280,7 +280,10 @@ export const jobs = sqliteTable(
     createdAt: timestamp('created_at'),
     updatedAt: timestamp('updated_at'),
   },
-  (t) => [index('jobs_dispatch').on(t.type, t.status, t.priority, t.id)],
+  (t) => [
+    index('jobs_dispatch').on(t.type, t.status, t.priority, t.id),
+    index('jobs_status_id').on(t.status, t.id),
+  ],
 )
 
 export const vaultEntries = sqliteTable(

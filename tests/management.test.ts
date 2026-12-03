@@ -331,7 +331,8 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
       signal,
     )
     assert.deepEqual([backup.succeeded, backup.skipped], [1, 1])
-    for (let i = 0; i < 200 && queue.list().find((j) => j.id === backup.jobs[0])?.status === 'running'; i++)
+    for (let i = 0; i < 200 && queue.list().some((j) => j.id === backup.jobs[0] &&
+      (j.status === 'pending' || j.status === 'running')); i++)
       await wait(10)
     assert.equal(queue.list().find((j) => j.id === backup.jobs[0])?.status, 'succeeded')
     const suspect = record('同一原片', 300)

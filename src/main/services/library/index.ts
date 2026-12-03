@@ -224,7 +224,6 @@ export class Library {
             .catch((e) => console.error('检查录像失败', e))
         }
       })
-      .on('ready', () => this.requestScan(id))
       .on('error', (e) => console.error('目录监听出错', d.path, e))
   }
   async stop() {

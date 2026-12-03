@@ -102,8 +102,12 @@ async function start() {
       window?.webContents.send('jobs-changed', queue.list())
     },
   )
+  media.recoverPublishing()
+  queue.recover()
+  let serviceStartup: Promise<void> | undefined
   cleanup = async () => {
     await queue.stop()
+    await serviceStartup?.catch(() => {})
     await Promise.all([media.stop(), sidecars.stop()])
     sqlite.close()
     tray?.destroy()
@@ -183,6 +187,7 @@ async function start() {
     minHeight: 580,
     icon,
     autoHideMenuBar: true,
+    show: false,
     backgroundColor: '#F7F8FA',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -191,6 +196,7 @@ async function start() {
       nodeIntegration: false,
     },
   })
+  window.once('ready-to-show', () => window?.show())
   window.webContents.on('did-change-theme-color', (_event, color) => {
     if (color) window?.setBackgroundColor(color)
   })
@@ -205,13 +211,20 @@ async function start() {
   window.on('closed', () => {
     window = null
   })
-  applyTray(settings.read().tray)
-  await media.start()
-  queue.start()
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
     await window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else await window.loadFile(join(__dirname, '../renderer/index.html'))
+  if (quitting) return
+  serviceStartup = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+    if (quitting) return
+    await media.start()
+    if (quitting) return
+    queue.start()
+    media.scanAfterStartup()
+  })
+  applyTray(settings.read().tray)
   if (settings.read().autoCheck && app.isPackaged) void updates.check()
+  await serviceStartup
 }
 
 if (app.requestSingleInstanceLock()) {

@@ -5,6 +5,8 @@ import { locationPath, slashPath } from './groups'
 type Db = Store['sqlite']
 type Mount = { id: number; path: string; enabled: boolean }
 const clean = (path: string) => slashPath(path).replace(/\/+$/, '')
+// 与 SQLite NOCASE 一致，只折叠 ASCII 大小写。
+const pathKey = (path: string) => slashPath(path).replace(/[A-Z]/g, (letter) => letter.toLowerCase())
 const inside = (path: string, root: string) => !root || path.toLowerCase().startsWith(root.toLowerCase() + '/')
 export const relativeMount = (path: string, root: string) => inside(clean(path), clean(root))
 
@@ -36,24 +38,40 @@ export function owner(mounts: Mount[], root: Mount, file: string) {
 export function reconcileMounts(db: Db, kind: 'local' | 'zspace', connection?: number, removed?: number) {
   const mounts = mountRows(db, kind, connection)
   const active = mounts.filter((d) => d.id !== removed)
-  const rows = db.prepare('SELECT id,relative_path file,state FROM recording_locations WHERE directory_id=?')
-  const existing = db.prepare(`SELECT id,state FROM recording_locations WHERE directory_id=?
-    AND ${locationPath('recording_locations')}=? COLLATE NOCASE`)
+  type Location = { id: number; file: string; state: string; key: string }
+  const rows = db.prepare(`SELECT id,relative_path file,state,lower(${locationPath('recording_locations')}) key
+    FROM recording_locations WHERE directory_id=? ORDER BY relative_path`)
+  const destinations = new Map<number, Map<string, Location>>()
+  function locations(id: number) {
+    const cached = destinations.get(id)
+    if (cached) return cached
+    const paths = new Map<string, Location>()
+    for (const row of rows.all(id) as Location[]) {
+      if (!paths.has(row.key)) paths.set(row.key, row)
+    }
+    destinations.set(id, paths)
+    return paths
+  }
   const move = db.prepare('UPDATE recording_locations SET directory_id=?,relative_path=? WHERE id=?')
   const drop = db.prepare('DELETE FROM recording_locations WHERE id=?')
   db.transaction(() => {
     for (const mount of mounts) {
       if (mount.enabled && mount.id !== removed && !excludedPaths(active, mount).length) continue
-      for (const row of rows.all(mount.id) as { id: number; file: string; state: string }[]) {
+      for (const row of rows.all(mount.id) as Location[]) {
         const target = owner(active, mount, row.file)
         if (!target || target.id === mount.id) continue
-        const previous = existing.get(target.id, target.file) as { id: number; state: string } | undefined
+        const paths = locations(target.id)
+        const key = pathKey(target.file)
+        const previous = paths.get(key)
+        const file = kind === 'local' ? target.file.replaceAll('/', sep) : target.file
         if (previous && (previous.state === 'present' || row.state !== 'present')) {
           drop.run(row.id)
         } else {
           if (previous) drop.run(previous.id)
-          move.run(target.id, kind === 'local' ? target.file.replaceAll('/', sep) : target.file, row.id)
+          move.run(target.id, file, row.id)
+          paths.set(key, { ...row, file, key })
         }
+        if (destinations.get(mount.id)?.get(row.key)?.id === row.id) destinations.get(mount.id)?.delete(row.key)
       }
     }
   })()

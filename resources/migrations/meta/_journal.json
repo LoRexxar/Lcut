@@ -64,6 +64,13 @@
       "when": 1796278649322,
       "tag": "0008_group_auto_highlights",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796304450347,
+      "tag": "0009_jobs_status_id",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,6 @@
-import { and, asc, count, desc, eq, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, getTableColumns, notInArray, sql } from 'drizzle-orm'
 import type { Store } from '../../db'
-import { jobs } from '../../db/schema'
+import { jobs, recordings } from '../../db/schema'
 
 type Job = typeof jobs.$inferSelect
 type Handler = {
@@ -15,6 +15,9 @@ export class JobQueue {
   private readonly controllers = new Map<number, AbortController>()
   private readonly stopSignal = new AbortController()
   private started = false
+  private recovered = false
+  private schedulePending = false
+  private notice?: NodeJS.Timeout
 
   constructor(
     private db: Store['orm'],
@@ -24,7 +27,13 @@ export class JobQueue {
 
   start() {
     if (this.started) return
+    this.recover()
     this.started = true
+    this.notify()
+  }
+
+  recover() {
+    if (this.recovered) return
     // 被进程中断的尝试不消耗失败重试预算。
     this.db
       .update(jobs)
@@ -36,11 +45,16 @@ export class JobQueue {
       })
       .where(eq(jobs.status, 'running'))
       .run()
-    this.schedule()
+    this.recovered = true
   }
 
   list() {
-    return this.db.select().from(jobs).orderBy(desc(jobs.id)).all()
+    const running = this.db.select().from(jobs).where(eq(jobs.status, 'running')).all()
+    const pending = this.db.select().from(jobs).where(eq(jobs.status, 'pending'))
+      .orderBy(desc(jobs.id)).limit(Math.max(0, 300 - running.length)).all()
+    const history = this.db.select().from(jobs).where(notInArray(jobs.status, ['running', 'pending']))
+      .orderBy(desc(jobs.id)).limit(Math.max(0, 300 - running.length - pending.length)).all()
+    return [...running, ...pending, ...history].sort((a, b) => b.id - a.id)
   }
 
   enqueue(type: string, payload: unknown = {}, maxAttempts = 3, priority = 0) {
@@ -49,26 +63,15 @@ export class JobQueue {
 
   enqueueBatch(type: string, payloads: unknown[], maxAttempts = 3, priority = 0) {
     if (!Object.hasOwn(this.handlers, type)) throw new Error('未注册此任务类型')
-    const rows = this.db
-      .insert(jobs)
-      .values(
-        payloads.map((payload) => ({
-          type,
-          payloadJson: JSON.stringify(payload),
-          maxAttempts,
-          priority,
-        })),
-      )
-      .returning({ id: jobs.id })
-      .all()
-    const notify = () => {
-      this.changed()
-      this.schedule()
-    }
-    // 投稿在外层事务中同时写台账和队列，事务提交后再调度。
-    if (type === 'publish' || type === 'library_manage' || type === 'asr') queueMicrotask(notify)
-    else notify()
-    return rows.map((row) => row.id)
+    if (!payloads.length) return []
+    const encoded = JSON.stringify(payloads.map((payload) => JSON.stringify(payload)))
+    const rows = this.db.all<{ id: number }>(sql`
+      INSERT INTO jobs(type,payload_json,max_attempts,priority)
+      SELECT ${type},value,${maxAttempts},${priority} FROM json_each(${encoded})
+      RETURNING id
+    `)
+    this.notify()
+    return rows.map((row) => row.id).sort((a, b) => a - b)
   }
 
   retry(id: number) {
@@ -84,8 +87,7 @@ export class JobQueue {
       .where(and(eq(jobs.id, id), eq(jobs.status, 'failed')))
       .run()
     if (!result.changes) throw new Error('只能重试失败的任务')
-    this.changed()
-    this.schedule()
+    this.notify()
   }
 
   cancel(id: number) {
@@ -97,7 +99,7 @@ export class JobQueue {
         .set({ status: 'cancelled', updatedAt: Date.now() })
         .where(and(eq(jobs.id, id), eq(jobs.status, 'pending')))
         .run()
-      this.changed()
+      this.notify()
     }
   }
 
@@ -106,27 +108,46 @@ export class JobQueue {
     const rows = this.db.update(jobs).set({ status: 'cancelled', updatedAt: Date.now() })
       .where(and(eq(jobs.status, 'pending'), sql`${jobs.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
       .returning({ id: jobs.id }).all()
-    if (rows.length) queueMicrotask(this.changed)
+    if (rows.length) this.notify()
     return rows.map(({ id }) => id)
   }
 
+  notify() {
+    this.broadcast()
+    this.schedule()
+  }
+
+  private broadcast() {
+    if (this.stopSignal.signal.aborted) return
+    this.notice ??= setTimeout(() => {
+      this.notice = undefined
+      this.changed()
+    }, 120)
+  }
+
   private schedule() {
-    if (!this.started || this.stopSignal.signal.aborted) return
+    if (!this.started || this.schedulePending || this.stopSignal.signal.aborted) return
+    this.schedulePending = true
+    setImmediate(() => {
+      this.schedulePending = false
+      if (!this.stopSignal.signal.aborted) this.dispatch()
+    })
+  }
+
+  private dispatch() {
     for (const [type, handler] of Object.entries(this.handlers)) {
-      const running = this.db
-        .select({ n: count() })
-        .from(jobs)
-        .where(and(eq(jobs.type, type), eq(jobs.status, 'running')))
-        .get()!
+      const filter = and(eq(jobs.type, type), eq(jobs.status, 'pending'))
+      const running = this.db.select({ n: count() }).from(jobs)
+        .where(and(eq(jobs.type, type), eq(jobs.status, 'running'))).get()!
       const free = handler.concurrency - running.n
-      if (free <= 0) continue
-      const pending = this.db
-        .select()
-        .from(jobs)
+      if (free <= 0 || !this.db.select({ id: jobs.id }).from(jobs).where(filter).get()) continue
+      const query = this.db.select(getTableColumns(jobs)).from(jobs)
+      const pending = (type === 'asr'
+        ? query.leftJoin(recordings, sql`${recordings.id}=json_extract(${jobs.payloadJson}, '$.id')`)
+        : query)
         .where(
           and(
-            eq(jobs.type, type),
-            eq(jobs.status, 'pending'),
+            filter,
             type === 'sync'
               ? sql`NOT EXISTS (SELECT 1 FROM jobs AS dependency WHERE dependency.id=json_extract(${jobs.payloadJson}, '$.afterAsrJob') AND dependency.status IN ('pending','running'))`
               : undefined,
@@ -139,9 +160,9 @@ export class JobQueue {
                 sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN 1 ELSE 0 END DESC`,
                 sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN ${jobs.id} END ASC`,
                 sql`coalesce((SELECT max(d.priority) FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-                  WHERE l.recording_id=json_extract(${jobs.payloadJson}, '$.id') AND l.state='present' AND d.enabled AND NOT d.is_cache),0) DESC`,
+                  WHERE l.recording_id=${recordings.id} AND l.state='present' AND d.enabled AND NOT d.is_cache),0) DESC`,
                 sql`CASE WHEN json_extract(${jobs.payloadJson}, '$.automatic')=1 THEN 0 ELSE ${jobs.priority} END DESC`,
-                sql`(SELECT recorded_at FROM recordings WHERE id=json_extract(${jobs.payloadJson}, '$.id')) DESC`,
+                desc(recordings.recordedAt),
                 sql`json_extract(${jobs.payloadJson}, '$.id') DESC`,
               ]
             : [desc(jobs.priority)]),
@@ -171,16 +192,22 @@ export class JobQueue {
       .set({ ...fields, updatedAt: Date.now() })
       .where(eq(jobs.id, id))
       .run()
-    this.changed()
+    this.broadcast()
   }
 
   private async execute(job: Job, handler: Handler) {
     const controller = this.controllers.get(job.id)!
     const signal = AbortSignal.any([controller.signal, this.stopSignal.signal])
+    let percent = 0
     let warning: void | string
     try {
       signal.throwIfAborted()
-      warning = await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
+      warning = await handler.run(job, (progress) => {
+        const next = Math.floor(progress)
+        if (next === percent) return
+        percent = next
+        this.update(job.id, { progress: percent })
+      }, signal)
       // 平台回执已持久化后，迟到的取消不能覆盖成功状态。
       if (job.type !== 'publish') signal.throwIfAborted()
     } catch (error) {
@@ -206,11 +233,12 @@ export class JobQueue {
       .set({ status: 'succeeded', progress: 100, lastError: null, updatedAt: Date.now() })
       .where(and(eq(jobs.id, id), eq(jobs.type, 'publish'), eq(jobs.status, 'failed')))
       .run()
-    if (result.changes) queueMicrotask(this.changed)
+    if (result.changes) this.notify()
   }
 
   async stop() {
     this.stopSignal.abort()
+    clearTimeout(this.notice)
     await Promise.all(this.active.values())
   }
 }

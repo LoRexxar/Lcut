@@ -1,11 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { openDatabase } from '../src/main/db'
 import { JobQueue } from '../src/main/services/queue'
+import { reconcileMounts } from '../src/main/services/library/mounts'
+import { createMedia } from '../src/main/services/media'
+import { SidecarManager } from '../src/main/sidecars/manager'
 
 const migrations = resolve('resources/migrations')
 const filename = () => join(mkdtempSync(join(tmpdir(), 'lcut-core-')), 'lcut.db')
@@ -53,8 +57,7 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
   let active = 0,
     peak = 0,
     fail = true
-  const states: number[] = []
-  const queue = new JobQueue(
+  const queue: JobQueue = new JobQueue(
     db.orm,
     {
       probe: {
@@ -62,7 +65,9 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
         async run(job, progress) {
           peak = Math.max(peak, ++active)
           try {
-            progress(40)
+            progress(40.9)
+            progress(40.1)
+            assert.equal(queue.list().find((row) => row.id === job.id)?.progress, 40)
             await delay(5)
             if (JSON.parse(job.payloadJson).fail && fail) throw new Error('测试失败')
           } finally {
@@ -71,9 +76,7 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
         },
       },
     },
-    () => {
-      states.push(...queue.list().map((job) => job.progress))
-    },
+    () => {},
   )
   async function until(predicate: () => boolean) {
     const end = Date.now() + 5000
@@ -89,7 +92,6 @@ test('队列重启恢复、同类型并发、自动重试与手动重试', async
     const [failed, recovered] = queue.list()
     assert.deepEqual([recovered.status, recovered.attempts], ['succeeded', 1])
     assert.deepEqual([failed.attempts, failed.lastError], [2, '测试失败'])
-    assert.ok(states.includes(40))
     assert.equal(peak, 1)
     fail = false
     queue.retry(id)
@@ -137,5 +139,92 @@ test('待转写录像依修改时间降序，相同时间优先较新编号，�
   } finally {
     await queue.stop()
     db.sqlite.close()
+  }
+})
+
+test('大库启动扫描保留历史转写，手动补齐与取消合并写入和通知', { timeout: 30000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'lcut-large-'))
+  const child = join(root, 'local', 'child'), share = join(root, 'share')
+  await Promise.all([mkdir(child, { recursive: true }), mkdir(join(share, 'nas'), { recursive: true })])
+  const store = openDatabase(join(root, 'lcut.db'), migrations), db = store.sqlite
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const media = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  let notices = 0
+  const queue: JobQueue = new JobQueue(store.orm, media.handlers, () => notices++)
+  const scalar = (query: string) => db.prepare(query).pluck().get()
+  const asrJobs = () => scalar("SELECT count(*) FROM jobs WHERE type='asr'")
+  try {
+    db.prepare("INSERT INTO nas_connections(id,name,smb_host,prefer_protocol) VALUES(1,'极空间',?,'smb_only')").run(share)
+    db.prepare(`INSERT INTO storage_directories(id,kind,name,path,nas_connection_id,index_only)
+      VALUES(10,'local','父目录',?,NULL,0),(11,'local','子目录',?,NULL,0),(12,'zspace','极空间','nas',1,1)`)
+      .run(join(root, 'local'), child)
+    const files = await Promise.all(Array.from({ length: 1500 }, async (_, i) => {
+      const name = '录像' + i + '.mp4'
+      const path = join(i < 750 ? child : join(share, 'nas'), name)
+      await writeFile(path, name)
+      return { name, ...(await stat(path)) }
+    }))
+    db.transaction(() => {
+      const record = db.prepare('INSERT INTO recordings(id,title,recorded_at,file_size,fast_fingerprint) VALUES(?,?,?,?,?)')
+      const location = db.prepare(`INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,observed_size,observed_mtime)
+        VALUES(?,?,?,?,?,?)`)
+      for (const [i, file] of files.entries()) {
+        record.run(i + 1, file.name, i, file.size, '历史指纹' + i)
+        if (i < 750) location.run(i + 1, 10, 'child\\' + file.name, 'present', file.size, file.mtimeMs)
+        else location.run(i + 1, 12, file.name, 'present', file.size, Math.floor(file.mtimeMs))
+      }
+      for (let i = 0; i < 4250; i++) location.run(1, 10, 'child/历史缺失' + i + '.mp4', 'missing', null, null)
+      location.run(1, 11, files[0].name, 'missing', null, null)
+      db.exec(`INSERT INTO jobs(type,status,payload_json) VALUES('scan','running','{}'),('sync','running','{}');
+        WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2000)
+        INSERT INTO jobs(type,status,payload_json) SELECT 'health','succeeded','{}' FROM n`)
+    })()
+    const started = performance.now()
+    reconcileMounts(db, 'local')
+    const migration = performance.now() - started
+    t.diagnostic('5,000 条位置归属迁移 ' + migration.toFixed(1) + ' ms')
+    assert.ok(migration < 300)
+    assert.equal(scalar('SELECT count(*) FROM recording_locations WHERE directory_id=10'), 0)
+    assert.equal(scalar('SELECT count(*) FROM recording_locations WHERE directory_id=11'), 5000)
+    assert.equal(scalar("SELECT state FROM recording_locations WHERE directory_id=11 AND relative_path='录像0.mp4'"), 'present')
+    assert.equal(queue.list().length, 300)
+    assert.deepEqual(queue.list().slice(-2).map(({ id }) => id), [2, 1])
+
+    media.scanAfterStartup()
+    for (let i = 0; i < 200 && scalar("SELECT count(*) FROM jobs WHERE status='pending'") !== 3; i++) await delay(10)
+    const signal = new AbortController().signal
+    const scans = queue.list().filter((job) => job.status === 'pending')
+    assert.equal(scans.length, 3)
+    for (const job of scans) await media.handlers[job.type].run(job, () => {}, signal)
+    assert.equal(asrJobs(), 0)
+    assert.equal(scalar('SELECT count(*) FROM recordings'), 1500)
+
+    db.function('test_transaction', () => Number(db.inTransaction))
+    db.exec(`CREATE TRIGGER status_transaction BEFORE UPDATE OF asr_status ON recordings
+        WHEN NOT test_transaction() BEGIN SELECT raise(ABORT,'缺少录像事务'); END;
+      CREATE TRIGGER enqueue_transaction BEFORE INSERT ON jobs WHEN new.type='asr' AND NOT test_transaction()
+        BEGIN SELECT raise(ABORT,'缺少入队事务'); END;
+      CREATE TRIGGER cancel_transaction BEFORE UPDATE OF status ON jobs WHEN new.type='asr' AND NOT test_transaction()
+        BEGIN SELECT raise(ABORT,'缺少取消事务'); END;`)
+    media.methods.fillSubtitles(undefined)
+    const manual = queue.list().find((job) => job.type === 'scan' && job.payloadJson === '{"id":11,"manual":true}')!
+    const fillStart = performance.now()
+    await media.handlers.scan.run(manual, () => {}, signal)
+    t.diagnostic('扫描并补齐 750 条本地历史字幕 ' + (performance.now() - fillStart).toFixed(1) + ' ms')
+    assert.equal(asrJobs(), 750)
+    notices = 0
+    db.exec("UPDATE jobs SET payload_json=json_set(payload_json,'$.automatic',1) WHERE type='asr'")
+    const cancelStart = performance.now()
+    media.methods.setAutoAsr(false)
+    t.diagnostic('批量取消 750 条自动转写 ' + (performance.now() - cancelStart).toFixed(1) + ' ms')
+    assert.equal(scalar("SELECT count(*) FROM jobs WHERE type='asr' AND status='cancelled'"), 750)
+    assert.equal(scalar("SELECT count(*) FROM recordings WHERE asr_status='queued'"), 0)
+    await delay(150)
+    assert.equal(notices, 1)
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    db.close()
   }
 })
