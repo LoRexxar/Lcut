@@ -752,7 +752,8 @@ export function LibraryPage({
                   ' · ' + (r.size / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' MB'}
               </small>
               {r.folder && <small className="record-folder" title={r.folder.folderPath || r.folder.directoryName}>
-                <FolderOpen size={12} /> {r.folder.directoryName}{r.folder.folderPath && ' · ' + r.folder.folderPath}
+                <FolderOpen size={12} />
+                <span>{r.folder.directoryName}{r.folder.folderPath && ' · ' + r.folder.folderPath}</span>
               </small>}
               <div className="tags">
                 <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>

@@ -273,6 +273,7 @@
 .agent-models > .pi-picker:last-child .pi-options { left: auto; right: 0; }
 .provider-heading { display: flex; justify-content: space-between; gap: 8px 14px; align-items: center; flex-wrap: wrap; }
 .provider-heading h2 { margin: 0; }
+.provider-access > .provider-heading { padding: 0 0 12px; }
 .provider-fields label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); min-width: 0; }
 .provider-fields :is(select, input) { width: 100%; }
 .provider-login { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

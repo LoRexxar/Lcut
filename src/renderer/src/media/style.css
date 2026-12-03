@@ -869,7 +869,7 @@ legend {
 .recordings.small .record-body { padding: 9px; }
 .recordings.small footer { padding: 6px 8px; gap: 4px; flex-wrap: wrap; }
 .recordings.small footer button { font-size: 11px; padding-inline: 6px; }
-.recordings.small .record-body small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.recordings.small .record-body small:not(.record-folder) { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .recordings.list .frame :is(time,.format) { font-size: 9px; padding: 0 4px; }
 .recordings.list .frame time { right: 4px; bottom: 4px; }
 .recordings.list .frame .format { left: 4px; top: 4px; }
@@ -989,6 +989,7 @@ legend {
 .library-breadcrumb button { min-height: 28px; border-color: transparent; background: transparent; padding-inline: 6px; }
 .library-breadcrumb button[aria-current] { color: var(--text); font-weight: 650; }
 .recording .record-folder { display: flex; align-items: center; gap: 5px; overflow: hidden; white-space: nowrap; }
+.recording .record-folder > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .library-search-scope { justify-self: start; }
 @media (max-width: 1320px) {
   .library-layout:not(.is-collapsed) { grid-template-columns: 208px minmax(0, 1fr); gap: 12px; }
