@@ -3,11 +3,11 @@ import { publishInputs, type PublishResults } from './publish'
 import { asrEngine, denoiseConfig, agentInputs, type AgentResults } from './agent'
 import { endpoint } from './endpoint'
 import { nasInputs, type NasResults, type SyncStatus } from './nas'
-import { managementInputs, recordingFilter, type ManagementResults } from './management'
+import { libraryScope, managementInputs, recordingFilter, type ManagementResults } from './management'
 import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
-const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
+const filters = libraryScope.extend({ streamer: short.optional() })
 export const hotwordRules = z.string().max(64000).refine(
   (text) => text.split(/\r?\n/).every((line) => !line.trim() || (line.includes('=>') && !!line.split('=>')[0].trim())),
   '纠偏词典每行使用「原词 => 替换词」',
@@ -20,22 +20,24 @@ export const mediaInputs = {
   ...nasInputs,
   ...clipInputs,
   ...managementInputs,
-  subtitleInit: z.undefined(),
+  subtitleInit: libraryScope.pick({ groupId: true }).optional(),
   initZspaceSubtitles: z.object({
+    groupId: id.optional(),
     directoryId: id.optional(),
     count: z.number().int().positive(),
     order: z.enum(['newest', 'oldest', 'shortest']).optional(),
     engine: asrEngine.optional(),
   }),
-  pauseZspaceSubtitles: id.optional(),
-  retryFailedAsr: id.optional(),
+  pauseZspaceSubtitles: z.union([id, libraryScope]).optional(),
+  retryFailedAsr: z.union([id, libraryScope.pick({ groupId: true })]).optional(),
   waveform: id,
-  fillSubtitles: z.undefined(),
+  fillSubtitles: libraryScope.pick({ groupId: true }).optional(),
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
   directories: z.undefined(),
   chooseFolder: z.undefined(),
   saveDirectory: z.object({
     id: id.optional(),
+    groupId: id.optional(),
     path: short.min(1),
     name: short.min(1),
     defaultStreamer: short,
@@ -45,7 +47,7 @@ export const mediaInputs = {
   }),
   removeDirectory: id,
   scan: id,
-  scanLibrary: id.optional(),
+  scanLibrary: z.union([id, libraryScope]).optional(),
   recordings: recordingFilter.extend({ offset: z.number().int().nonnegative().optional() }),
   metadata: z.object({
     id,
@@ -112,7 +114,7 @@ export type InitState = {
 }
 export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
-export type Directory = Required<Params<'saveDirectory'>> & { priority?: number }
+export type Directory = Required<Omit<Params<'saveDirectory'>, 'groupId'>> & { groupId?: number | null; priority?: number }
 export type Recording = {
   syncStatus: SyncStatus
   id: number
@@ -126,6 +128,7 @@ export type Recording = {
   asrStatus: string
   recordedAt: number
   hasThumb: boolean
+  folder?: { directoryId: number; directoryName: string; folderPath: string }
 }
 export type Cue = { id: number; seq: number; startMs: number; endMs: number; text: string }
 export type SearchHit = {

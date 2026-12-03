@@ -4,6 +4,7 @@ import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
 import { Segments, Pill, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Directory, Params, SearchHit, InitState } from '../../../shared/ipc/media'
+import type { LibraryGroup } from '../../../shared/ipc/management'
 import { media, time, useActions } from './common'
 
 const sourceChoices = {
@@ -28,25 +29,27 @@ export function SearchPage({
   viewClip: (id: number, ms: number, endMs?: number) => void
   openNas: () => void
 }) {
-  const [dirs, setDirs] = useState<{ local: Pick<Directory, 'id' | 'name'>[]; zspace: Pick<Directory, 'id' | 'name'>[] }>({ local: [], zspace: [] }),
+  const [groups, setGroups] = useState<LibraryGroup[]>([])
+  const [dirs, setDirs] = useState<{ local: Pick<Directory, 'id' | 'name' | 'groupId'>[]; zspace: Pick<Directory, 'id' | 'name' | 'groupId'>[] }>({ local: [], zspace: [] }),
     [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
     [from, start] = useState(''),
     [to, end] = useState('')
   const [hits, show] = useState<SearchHit[]>(),
     { busy, act, setNotice } = useActions()
   useEffect(() => {
-    void Promise.all([media('directories', undefined), media('nasDirs', undefined)]).then(
-      ([local, zspace]) => setDirs({ local, zspace }),
+    void Promise.all([media('directories', undefined), media('nasDirs', undefined), media('libraryGroups', undefined)]).then(
+      ([local, zspace, groups]) => { setDirs({ local, zspace }); setGroups(groups) },
       (e) => setNotice(String(e)),
     )
   }, [])
   const [preview, setPreview] = useState<SearchHit>()
   const [init, update] = useState<InitState>()
-  const refresh = async () => update(await media('subtitleInit', undefined))
+  const groupId = q.groupId
+  const refresh = async () => update(await media('subtitleInit', { groupId }))
   useEffect(() => {
     let alive = true
     const poll = () =>
-      media('subtitleInit', undefined).then(
+      media('subtitleInit', { groupId }).then(
         (s) => {
           if (alive) update(s)
         },
@@ -60,9 +63,9 @@ export function SearchPage({
       alive = false
       clearInterval(timer)
     }
-  }, [])
+  }, [groupId])
   const retry = (id?: number) => void act(async () => {
-    const jobs = await media('retryFailedAsr', id)
+    const jobs = await media('retryFailedAsr', id ?? { groupId })
     setNotice(jobs.length ? '已重新安排 ' + jobs.length + ' 条转写任务' : '当前没有可重试的失败项')
     await refresh()
   })
@@ -73,6 +76,7 @@ export function SearchPage({
       await media('saveDirectory', {
         path,
         name: path.split(/[\\/]/).filter(Boolean).at(-1) || path,
+        groupId,
         defaultStreamer: '',
         defaultCategory: '',
         enabled: true,
@@ -92,6 +96,17 @@ export function SearchPage({
   })
   return (
     <div className="media-stack">
+      <label className="inline library-search-scope">录像分组
+        <select aria-label="录像分组" value={groupId ?? ''} disabled={busy} onChange={(event) => {
+          set({ ...q, groupId: Number(event.target.value) || undefined, directoryId: undefined })
+          show(undefined)
+          setPreview(undefined)
+          update(undefined)
+        }}>
+          <option value="">全部录像库</option>
+          {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+        </select>
+      </label>
       {init && (
         <section className="panel media-box media-stack">
           <div className="media-row">
@@ -127,7 +142,7 @@ export function SearchPage({
                 disabled={busy || !init.directories}
                 onClick={() =>
                   void act(async () => {
-                    await media('fillSubtitles', undefined)
+                    await media('fillSubtitles', { groupId })
                     setNotice('已安排扫描与字幕补齐')
                     await refresh()
                   })
@@ -138,7 +153,8 @@ export function SearchPage({
             </div>
           </div>
           {init.active && <progress max={100} value={init.active.progress} />}
-          {!!init.zspace.directories.length && <ZspaceSubtitles data={init.zspace} refresh={refresh} />}
+          {!!init.zspace.directories.length && <ZspaceSubtitles key={groupId ?? 'all'} groupId={groupId}
+            data={init.zspace} refresh={refresh} />}
           {!!init.failed && (
             <details className="asr-failures">
               <summary><Pill tone="bad">转写失败 {init.failed} 场</Pill></summary>
@@ -240,7 +256,8 @@ export function SearchPage({
               >
                 <option value="">所有目录</option>
                 {(['local', 'zspace'] as const).map((kind) => <optgroup key={kind} label={kind === 'local' ? '本地目录' : '极空间目录'}>
-                  {dirs[kind].map((dir) => <option value={dir.id} key={dir.id}>{dir.name}</option>)}
+                  {dirs[kind].filter((dir) => groupId === undefined || dir.groupId === groupId)
+                    .map((dir) => <option value={dir.id} key={dir.id}>{dir.name}</option>)}
                 </optgroup>)}
               </select>
             </label>

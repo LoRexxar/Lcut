@@ -31,6 +31,7 @@ export const nasInputs = {
   nasTest: id,
   nasDirSave: z.object({
     id: id.optional(),
+    groupId: id.optional(),
     connectionId: id,
     name,
     path: str,
@@ -40,7 +41,7 @@ export const nasInputs = {
     enabled: z.boolean(),
   }),
   nasDirsMount: z.array(z.object({
-    connectionId: id, name, path: str, defaultStreamer: str, defaultCategory: str,
+    connectionId: id, name, path: str, defaultStreamer: str, defaultCategory: str, groupId: id.optional(),
     indexOnly: z.boolean(), enabled: z.boolean(),
   })).min(1).max(500),
   nasDirDelete: id,
@@ -75,7 +76,7 @@ export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials' | 'cle
 }
 export type NasDiagnostic = { protocol: 'SMB' | 'WebDAV'; ok: boolean; message: string; folders?: NasFolder[] }
 export type NasFolder = { name: string; path: string }
-export type NasDir = Required<NasInput<'nasDirSave'>> & { priority?: number }
+export type NasDir = Required<Omit<NasInput<'nasDirSave'>, 'groupId'>> & { groupId?: number | null; priority?: number }
 export type Rule = Required<NasInput<'ruleSave'>>
 export type Location = {
   id: number

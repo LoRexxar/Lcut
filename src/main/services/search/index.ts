@@ -7,10 +7,14 @@ import { cueFields } from '../asr/subtitles'
 const responseSchema = z.object({
   data: z.array(z.object({ index: z.number().int(), embedding: z.array(z.number()).min(1).max(8192) })),
 })
-const scope = `t.is_active=1 AND (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations loc WHERE loc.recording_id=r.id AND loc.directory_id=@dir))
+const scope = `t.is_active=1 AND ((@group IS NULL AND @dir IS NULL) OR EXISTS(
+  SELECT 1 FROM recording_locations loc JOIN storage_directories d ON d.id=loc.directory_id
+  WHERE loc.recording_id=r.id AND (@dir IS NULL OR d.id=@dir)
+    AND (@group IS NULL OR (d.group_id=@group AND loc.state='present'))))
  AND (@source='all' OR r.sync_status=@source OR EXISTS(
    SELECT 1 FROM recording_locations replica JOIN storage_directories dir ON dir.id=replica.directory_id
-   WHERE replica.recording_id=r.id AND replica.state='present' AND dir.kind=@source))
+   WHERE replica.recording_id=r.id AND replica.state='present' AND dir.kind=@source
+     AND (@group IS NULL OR dir.group_id=@group)))
  AND (@stream='' OR r.streamer_name=@stream) AND (@from IS NULL OR r.recorded_at>=@from) AND (@until IS NULL OR r.recorded_at<@until)`
 
 export class SubtitleSearch {
@@ -116,6 +120,7 @@ export class SubtitleSearch {
   }
   async find(f: Params<'search'>, signal = new AbortController().signal): Promise<SearchHit[]> {
     const filter = {
+      group: f.groupId ?? null,
       dir: f.directoryId ?? null,
       source: f.source ?? 'all',
       stream: f.streamer ?? '',

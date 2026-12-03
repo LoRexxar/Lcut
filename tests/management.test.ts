@@ -1,7 +1,7 @@
 import { selectDedupe } from '../src/shared/dedupe-selection'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rename, stat, link } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rename, stat, link, copyFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -14,6 +14,147 @@ import { SidecarManager } from '../src/main/sidecars/manager'
 import { Rclone } from '../src/main/sidecars/rclone'
 import { JobQueue } from '../src/main/services/queue'
 import { Subtitles } from '../src/main/services/asr/subtitles'
+import { createMedia } from '../src/main/services/media'
+
+test('1.4.0 数据库迁移把用户挂载归入默认分组，保留副本、缓存和字幕', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-groups-migrate-'))
+  const previous = join(root, '旧迁移')
+  const current = resolve('resources/migrations')
+  await mkdir(join(previous, 'meta'), { recursive: true })
+  const journal = JSON.parse(await readFile(join(current, 'meta', '_journal.json'), 'utf8')) as
+    { entries: { idx: number; tag: string }[] }
+  journal.entries = journal.entries.filter((item) => item.idx < 7)
+  await Promise.all([
+    writeFile(join(previous, 'meta', '_journal.json'), JSON.stringify(journal)),
+    ...journal.entries.map(({ tag }) => copyFile(join(current, tag + '.sql'), join(previous, tag + '.sql'))),
+  ])
+  const path = join(root, '升级.db')
+  const old = openDatabase(path, previous).sqlite
+  old.exec(`
+    INSERT INTO storage_directories(id,name,kind,path,is_cache) VALUES
+      (1,'录制','local','D:/录制',0),(2,'归档','zspace','',0),(3,'缓存','local','D:/缓存',1);
+    INSERT INTO recordings(id,title) VALUES(1,'旧录像');
+    INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(1,2,'旧录像.mp4');
+  `)
+  new Subtitles(old, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 600, text: '升级保留字幕' }])
+  old.close()
+  const db = openDatabase(path, current).sqlite
+  try {
+    assert.deepEqual(db.prepare('SELECT name FROM library_groups').pluck().all(), ['直播录像'])
+    assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null])
+    assert.equal(db.prepare('SELECT relative_path FROM recording_locations').pluck().get(), '旧录像.mp4')
+    assert.equal(new Subtitles(db, () => {}).list(1)[0].text, '升级保留字幕')
+    assert.equal((db.pragma('foreign_key_check') as unknown[]).length, 0)
+  } finally {
+    db.close()
+  }
+})
+
+test('分组限制素材、字幕及清理，父子挂载和文件夹筛选保留真实归属', { timeout: 75_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-library-groups-'))
+  const a = join(root, '直播本地')
+  const child = join(a, '独立挂载')
+  const c = join(root, '素材本地')
+  const nas = join(root, '极空间')
+  const b = join(nas, '直播备份')
+  const d = join(nas, '素材备份')
+  await Promise.all([join(a, '月份', '决赛'), child, c, join(b, '独立备份'), d].map((dir) => mkdir(dir, { recursive: true })))
+  const store = openDatabase(':memory:', resolve('resources/migrations'))
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const media = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  const queue = new JobQueue(store.orm, media.handlers, () => {})
+  const { methods: api } = media
+  const signal = AbortSignal.timeout(60_000)
+  const save = (name: string, path: string, groupId: number, enabled = true, watchEnabled = false, id?: number) =>
+    api.saveDirectory({ id, groupId, name, path, enabled, watchEnabled, defaultStreamer: '', defaultCategory: '' })
+  const waitFor = async (check: () => boolean | Promise<boolean>) => {
+    while (!(await check())) {
+      signal.throwIfAborted()
+      await wait(75, undefined, { signal })
+    }
+  }
+  try {
+    await api.automation({ autoAsr: 'off' })
+    await api.saveConfig({ quietSeconds: 1 })
+    const clips = [
+      [join(a, '直播原片.mp4'), 'red'],
+      [join(a, '月份', '月报.mp4'), 'green'],
+      [join(a, '月份', '决赛', '决赛.mp4'), 'blue'],
+      [join(child, '独立原片.mp4'), 'yellow'],
+      [join(c, '剪辑素材.mp4'), 'black'],
+    ]
+    await Promise.all(clips.map(([file, color]) => tools.run('ffmpeg',
+      ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':s=160x96:r=10:d=1', '-c:v', 'libx264', file])))
+    await copyFile(clips[0][0], join(b, '独立备份', '直播原片.mp4'))
+    await copyFile(clips[4][0], join(d, '剪辑素材.mp4'))
+    const groupA = (await api.libraryGroups(undefined))[0].id
+    const groupC = await api.saveLibraryGroup({ name: '剪辑素材' })
+    assert.throws(() => api.saveLibraryGroup({ name: ' 剪辑素材 ' }), /已存在/)
+    await save('本地 A', a, groupA, true, true)
+    await save('本地 C', c, groupC)
+    const connectionId = await api.nasSave({ name: '极空间', smbHost: nas, smbShare: '', webdavUrl: '', preferProtocol: 'smb_only' })
+    const saveNas = (name: string, path: string, groupId: number, enabled = true, id?: number) =>
+      api.nasDirSave({ id, name, path, groupId, connectionId, indexOnly: true, enabled, defaultStreamer: '', defaultCategory: '' })
+    await saveNas('极空间 B', '直播备份', groupA)
+    await saveNas('极空间 D', '素材备份', groupC)
+    queue.start()
+    const A = (await api.directories(undefined)).find((dir) => dir.name === '本地 A')!
+    const B = (await api.nasDirs(undefined)).find((dir) => dir.name === '极空间 B')!
+    const D = (await api.nasDirs(undefined)).find((dir) => dir.name === '极空间 D')!
+    await waitFor(async () => (await api.libraryGroups(undefined)).map((g) => g.recordingCount).join() === '4,1' &&
+      (await api.libraryDuplicates({ groupId: groupA })).some((g) => g.copies.length === 2) &&
+      (await api.libraryDuplicates({ groupId: groupC })).some((g) => g.copies.length === 2))
+
+    const before = (await api.recordings({ directoryId: A.id })).find((item) => item.title === '独立原片')!
+    await save('本地子挂载', child, groupA, true, true)
+    const childDir = (await api.directories(undefined)).find((dir) => dir.name === '本地子挂载')!
+    assert.equal((await api.recordings({ directoryId: childDir.id }))[0].id, before.id)
+    assert.ok(!(await api.recordings({ directoryId: A.id })).some((item) => item.id === before.id))
+
+    await saveNas('极空间子挂载', '直播备份/独立备份', groupA)
+    const nasChild = (await api.nasDirs(undefined)).find((dir) => dir.name === '极空间子挂载')!
+    assert.equal((await api.recordings({ directoryId: B.id })).length, 0)
+    assert.equal((await api.recordings({ directoryId: nasChild.id }))[0].title, '直播原片')
+    await waitFor(() => queue.list().every((job) => !['running', 'pending'].includes(job.status)))
+
+    const aTree = await api.libraryFolders({ groupId: groupA, directoryId: A.id })
+    assert.deepEqual(aTree.map((folder) => [folder.folderPath, folder.directCount, folder.totalCount]).sort(),
+      [['', 1, 3], ['月份', 1, 2], ['月份/决赛', 1, 1]])
+    const leaf = { groupId: groupA, directoryId: A.id, folderPath: '月份' }
+    assert.deepEqual((await api.recordings(leaf)).map((r) => r.title).sort(), ['决赛', '月报'])
+    assert.deepEqual((await api.librarySelect({ ...leaf, includeSubfolders: false })).map((r) => r.title), ['月报'])
+    assert.deepEqual((await api.recordings({ groupId: groupC })).map((r) => r.title), ['剪辑素材'])
+    assert.deepEqual((await api.librarySelect({ groupId: groupC })).map((r) => r.title), ['剪辑素材'])
+    const liveDup = (await api.libraryDuplicates({ groupId: groupA })).find((g) => g.kind === 'exact')!
+    assert.deepEqual(liveDup.copies.map((copy) => copy.directory).sort(), ['本地 A', '极空间子挂载'])
+    const otherDup = (await api.libraryDuplicates({ groupId: groupC })).find((g) => g.kind === 'exact')!
+    const foreign = otherDup.copies.find((copy) => copy.directoryId === D.id)!
+    const denied = await api.libraryDedupe({ groupId: groupA,
+      groups: [{ kind: 'exact', keepLocationId: liveDup.keepLocationId, deleteLocationIds: [foreign.id] }] })
+    assert.equal(denied.failed, 1)
+    assert.ok(await stat(join(d, '剪辑素材.mp4')))
+
+    const subs = new Subtitles(store.sqlite, () => {})
+    for (const row of [...await api.recordings({ groupId: groupA }), ...await api.recordings({ groupId: groupC })])
+      subs.save(row.id, 'imported', [{ startMs: 0, endMs: 500, text: '分组验收词' }])
+    assert.deepEqual((await api.search({ groupId: groupC, query: '分组验收词', mode: 'keyword' })).map((hit) => hit.title), ['剪辑素材'])
+    assert.equal((await api.subtitleInit({ groupId: groupC })).zspace.total, 1)
+    assert.deepEqual((await api.initZspaceSubtitles({ groupId: groupC, directoryId: nasChild.id, count: 2 })).queued, [])
+
+    await save('本地子挂载', child, groupA, false, false, childDir.id)
+    assert.ok((await api.recordings({ directoryId: A.id })).some((item) => item.id === before.id))
+    await saveNas('极空间子挂载', '直播备份/独立备份', groupA, false, nasChild.id)
+    assert.equal((await api.recordings({ directoryId: B.id }))[0].title, '直播原片')
+    await api.deleteLibraryGroup(groupC)
+    assert.equal((await api.nasDirs(undefined)).find((dir) => dir.id === D.id)?.groupId, groupA)
+    await assert.rejects(async () => api.deleteLibraryGroup(groupA), /至少保留/)
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    store.sqlite.close()
+  }
+})
 
 test('目录优先、批量队列及删除边界，精确去重核实可读保留项并保留字幕', { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-management-'))

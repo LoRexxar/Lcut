@@ -3,7 +3,9 @@ import { Database, Layers3, Pause } from 'lucide-react'
 import type { Params, ZspaceSubtitleState } from '../../../shared/ipc/media'
 import { media, useActions } from './common'
 
-export function ZspaceSubtitles({ data, refresh }: { data: ZspaceSubtitleState; refresh: () => Promise<void> }) {
+export function ZspaceSubtitles({ data, refresh, groupId }: {
+  data: ZspaceSubtitleState; refresh: () => Promise<void>; groupId?: number
+}) {
   const [directoryId, setDirectory] = useState<number>()
   const [size, setSize] = useState('5')
   const [manual, setManual] = useState('5')
@@ -46,13 +48,13 @@ export function ZspaceSubtitles({ data, refresh }: { data: ZspaceSubtitleState; 
       </select>
       <button className="primary" disabled={busy || !valid || !scope.pending}
         onClick={() => void act(async () => {
-          const outcome = await media('initZspaceSubtitles', { directoryId: directory?.id, count, order })
+          const outcome = await media('initZspaceSubtitles', { directoryId: directory?.id, groupId, count, order })
           setMessage('本批已入队 ' + outcome.queued.length + ' 场 · 剩余待初始化 ' + outcome.remaining + ' 场')
           await refresh()
         })}><Layers3 size={14} /> 初始化下一批</button>
       {(scope.queued > 0 || scope.pausable > 0) && <button disabled={busy || !scope.pausable}
         onClick={() => void act(async () => {
-          const paused = await media('pauseZspaceSubtitles', directory?.id)
+          const paused = await media('pauseZspaceSubtitles', { directoryId: directory?.id, groupId })
           setMessage('已暂停 ' + paused + ' 场未开始的任务')
           await refresh()
         })}><Pause size={14} /> 暂停待排队项</button>}

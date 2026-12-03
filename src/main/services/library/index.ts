@@ -1,5 +1,7 @@
 import { libraryPolicies } from './policies'
-import { localPath } from '../sync/storage'
+import { directoryGroup, locationPath, slashPath } from './groups'
+import { excluded, excludedPaths, mountRows, reconcileMounts, relativeMount } from './mounts'
+import { localPath, relPath } from '../sync/storage'
 import { sourceInput, type Source, type RemoteSource } from '../source'
 import { createHash } from 'node:crypto'
 import { open, readdir, stat, realpath, mkdir, readFile } from 'node:fs/promises'
@@ -104,7 +106,7 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT id,name,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,
-      watch_enabled watchEnabled,enabled,priority FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
+      watch_enabled watchEnabled,enabled,priority,group_id groupId FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
       )
       .all() as Directory[]
     return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled }))
@@ -119,6 +121,7 @@ export class Library {
     if ((!old || path !== old.path) && !(await stat(path)).isDirectory()) throw new Error('路径不是目录')
     if (this.directories().some((d) => d.id !== input.id && d.path.toLowerCase() === path.toLowerCase()))
       throw new Error('目录已存在')
+    const group = directoryGroup(this.db, input.groupId ?? old?.groupId ?? undefined)
     const values = [
       input.name,
       path,
@@ -126,31 +129,39 @@ export class Library {
       input.defaultCategory,
       +input.enabled,
       +input.watchEnabled,
+      group,
     ]
     const id = this.db.transaction(() => {
-      if (input.id === undefined)
-        return Number(
+      if (input.id === undefined) {
+        const created = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,kind) VALUES(?,?,?,?,?,?,'local')",
+              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,group_id,kind) VALUES(?,?,?,?,?,?,?,'local')",
             )
             .run(...values).lastInsertRowid,
         )
+        reconcileMounts(this.db, 'local')
+        return created
+      }
       if (!old) throw new Error('目录已移除')
-      if (path !== old.path)
+      if (path !== old.path) {
+        reconcileMounts(this.db, 'local', undefined, old.id)
         this.db.prepare('DELETE FROM recording_locations WHERE directory_id=?').run(old.id)
+      }
       this.db
         .prepare(
-          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=? WHERE id=?',
+          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=?,group_id=? WHERE id=?',
         )
         .run(...values, old.id)
+      reconcileMounts(this.db, 'local')
       return old.id
     })()
-    await this.watchDirectory(id)
-    if (input.enabled) this.requestScan(id)
+    await this.refreshMounts(id, [path, ...(old ? [old.path] : [])])
   }
   async remove(id: number) {
+    const previous = this.directories().find((d) => d.id === id)
     this.db.transaction(() => {
+      if (previous) reconcileMounts(this.db, 'local', undefined, id)
       this.db
         .prepare(
           "DELETE FROM recording_locations WHERE directory_id IN (SELECT id FROM storage_directories WHERE id=? AND kind='local' AND NOT is_cache)",
@@ -163,7 +174,13 @@ export class Library {
         .run(id, id, id)
       this.db.prepare("DELETE FROM storage_directories WHERE id=? AND kind='local' AND NOT is_cache").run(id)
     })()
-    await this.unwatch(id)
+    if (previous) await this.refreshMounts(id, [previous.path])
+  }
+  private async refreshMounts(id: number, paths: string[]) {
+    const affected = this.directories().filter((d) => d.id === id || paths.some((p) => relativeMount(p, d.path)))
+    if (!affected.some((d) => d.id === id)) await this.unwatch(id)
+    await Promise.all(affected.map((d) => this.watchDirectory(d.id)))
+    for (const d of affected) if (d.enabled) this.requestScan(d.id)
   }
   private async unwatch(id: number) {
     for (const [key, v] of this.residents) if (v.dir === id) this.forget(key)
@@ -179,7 +196,12 @@ export class Library {
     if (this.stopping || this.watchers.has(id)) return
     const d = this.directories().find((d) => d.id === id)
     if (!d?.enabled || !d.watchEnabled) return
-    const watcher = watch(d.path, { ignoreInitial: true, followSymlinks: false })
+    const roots = excludedPaths(this.directories(), d)
+    const watcher = watch(d.path, {
+      ignoreInitial: true,
+      followSymlinks: false,
+      ignored: (path) => excluded(relative(d.path, path), roots),
+    })
     const item: { watcher: FSWatcher; timer?: NodeJS.Timeout } = { watcher }
     this.watchers.set(id, item)
     watcher
@@ -217,6 +239,7 @@ export class Library {
   async scan(id: number, progress: (n: number) => void, signal: AbortSignal, requested = false) {
     const d = this.directories().find((d) => d.id === id)
     if (!d?.enabled) return
+    const roots = excludedPaths(this.directories(), d)
     const observed = new Map<string, { size: number; mtimeMs: number }>()
     const seen = new Set<string>()
     const prior = this.db
@@ -237,7 +260,7 @@ export class Library {
         signal.throwIfAborted()
         const path = join(folder, entry.name)
         if (entry.isDirectory()) {
-          if (relative(join(this.dataDir, 'nas-cache'), path) === '') continue
+          if (relative(join(this.dataDir, 'nas-cache'), path) === '' || excluded(relative(d.path, path), roots)) continue
           await walk(path)
           continue
         }
@@ -352,6 +375,10 @@ export class Library {
         const meta = record?.duration ? null : await this.probe(path, hash, signal)
         const end = await fileStat(path)
         if (!end || this.stopping || this.residents.get(key) !== v) return
+        if (excluded(rel, excludedPaths(this.directories(), d))) {
+          this.forget(key)
+          return
+        }
         if (!manual && (end.size !== s.size || end.mtimeMs !== s.mtimeMs)) {
           this.observe(d, rel, end, false)
           return
@@ -487,12 +514,22 @@ export class Library {
       largest: 'file_size DESC,r.id DESC',
       title: 'title COLLATE NOCASE,r.id DESC',
     }[f.sort ?? 'newest']
+    const path = locationPath('loc')
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
       sync_status syncStatus,duration_ms durationMs,file_size size,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
-      (SELECT relative_path FROM recording_locations WHERE recording_id=r.id ORDER BY state='present' DESC LIMIT 1) path
-      FROM recordings r WHERE (@dir IS NULL OR EXISTS(SELECT 1 FROM recording_locations l WHERE l.recording_id=r.id AND l.directory_id=@dir))
+      shown.relative_path path,d.id directoryId,d.name directoryName
+      FROM recordings r LEFT JOIN recording_locations shown ON shown.id=(
+        SELECT loc.id FROM recording_locations loc JOIN storage_directories dirs ON dirs.id=loc.directory_id
+        WHERE loc.recording_id=r.id AND (@group IS NULL OR (dirs.group_id=@group AND loc.state='present'))
+          AND (@dir IS NULL OR loc.directory_id=@dir)
+          AND (@folder IS NULL OR (dirs.enabled AND loc.state='present'
+            AND (@folder='' OR substr(${path},1,length(@folder)+1)=(@folder||'/') COLLATE NOCASE)
+            AND (@subfolders OR instr(substr(${path},CASE WHEN @folder='' THEN 1 ELSE length(@folder)+2 END),'/')=0)))
+        ORDER BY loc.state='present' DESC,dirs.is_cache,loc.id LIMIT 1
+      ) LEFT JOIN storage_directories d ON d.id=shown.directory_id
+      WHERE ((@dir IS NULL AND @group IS NULL) OR shown.id IS NOT NULL)
       AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)
       AND (@q='' OR instr(lower(title||' '||coalesce(tags_json,'')||' '||coalesce(category,'')||' '||coalesce(streamer_name,'')),lower(@q))>0)
       AND (@category='' OR category=@category) AND (@from IS NULL OR recorded_at>=@from) AND (@until IS NULL OR recorded_at<@until)
@@ -500,6 +537,9 @@ export class Library {
       )
       .all({
         dir: f.directoryId ?? null,
+        group: f.groupId ?? null,
+        folder: f.directoryId && f.folderPath !== undefined ? relPath(f.folderPath) : null,
+        subfolders: f.includeSubfolders === false ? 0 : 1,
         storage: f.storage ?? '',
         stream: f.streamer ?? '',
         status: f.status ?? '',
@@ -509,11 +549,14 @@ export class Library {
         until: f.until ?? null,
         limit,
         offset: f.offset ?? 0,
-      }) as (Omit<Recording, 'tags'> & { tags: string; path: string | null })[]
-    return rows.map(({ path, tags, ...r }) => ({
+      }) as (Omit<Recording, 'tags'> & { tags: string; path: string | null; directoryId: number; directoryName: string })[]
+    return rows.map(({ path, tags, directoryName, directoryId, ...r }) => ({
       ...r,
       tags: JSON.parse(tags),
       hasThumb: !!r.hasThumb,
+      folder: path === null ? undefined : {
+        directoryId, directoryName, folderPath: slashPath(path).split('/').slice(0, -1).join('/'),
+      },
       format: extname(path ?? '')
         .slice(1)
         .toUpperCase(),

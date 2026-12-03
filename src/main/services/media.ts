@@ -1,6 +1,8 @@
 import { ZspaceSubtitles } from './asr/zspace'
 import { Waveforms } from './audio/waveform'
 import { LibraryManagement } from './library/management'
+import { reconcileMounts, relativeMount } from './library/mounts'
+import type { NasDir } from '../../shared/ipc/nas'
 import type { Card } from '../../shared/ipc/agent'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -74,6 +76,10 @@ export function createMedia(
   const waveforms = new Waveforms(dataDir, tools)
   const skills = new HighlightSkills(db, dataDir, join(tools.directory, '..', 'skills'))
   const zspaceSubtitles = new ZspaceSubtitles(db)
+  const groupRecord = `(@group IS NULL OR EXISTS(
+    SELECT 1 FROM recording_locations loc JOIN storage_directories dir ON dir.id=loc.directory_id
+    WHERE loc.recording_id=r.id AND loc.state='present' AND dir.group_id=@group
+  ))`
   function queueAsr(input: Params<'asr'>, automatic = false, priority = 0, zspaceInit?: number) {
     const revision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck().get(input.id)
     if (revision === undefined) throw new Error('录像已移除')
@@ -372,6 +378,15 @@ export function createMedia(
     }
     if (x.autoAsr !== 'off') fill()
   }
+  function refreshNasMounts(paths: Pick<NasDir, 'connectionId' | 'path' | 'id'>[]) {
+    for (const mount of storage.dirs()) {
+      if (!paths.some((d) => d.connectionId === mount.connectionId &&
+        (d.id === mount.id || relativeMount(d.path, mount.path)))) continue
+      sync.clearWaiting(mount.id)
+      if (mount.enabled) schedule('sync', { action: 'scan', id: mount.id })
+    }
+    recordingsChanged()
+  }
   const methods: Methods = {
     pubOverview: () => {
       const tasks = publisher.list()
@@ -534,19 +549,21 @@ export function createMedia(
     nasTest: async (id) => (await storage.connect(id, '')).protocol + ' 连接成功，目录可读',
     nasDirSave: (d) =>
       sync.exclusive(() => {
+        const previous = storage.dirs().find((dir) => dir.id === d.id)
         const id = storage.saveDir(d)
-        sync.clearWaiting(id)
-        if (d.enabled) schedule('sync', { action: 'scan', id })
+        refreshNasMounts([{ ...d, id }, ...(previous ? [previous] : [])])
       }),
     nasDirsMount: (dirs) =>
       sync.exclusive(() => {
         const ids = db.transaction(() => dirs.map((d) => storage.saveDir(d)))()
-        for (const [i, id] of ids.entries()) if (dirs[i].enabled) schedule('sync', { action: 'scan', id })
+        refreshNasMounts(ids.map((id, i) => ({ ...dirs[i], id })))
       }),
     nasDirDelete: (id) =>
       sync.exclusive(() => {
+        const previous = storage.dirs().find((dir) => dir.id === id)
         storage.deleteDir(id)
         sync.clearWaiting(id)
+        if (previous) refreshNasMounts([previous])
       }),
     nasScan: (id) => schedule('sync', { action: 'scan', id }),
     ruleSave: (r) => sync.exclusive(() => storage.saveRule(r)),
@@ -633,53 +650,68 @@ export function createMedia(
         throw new Error('请选择可执行程序')
       return extractor.preference(key, r.filePaths[0])
     },
-    subtitleInit: () => ({
-      total: Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
+    subtitleInit: (input) => {
+      const scope = { group: input?.groupId ?? null }
+      const dirs = new Set([...library.directories(), ...storage.dirs()]
+        .filter((dir) => scope.group === null || dir.groupId === scope.group).map((dir) => dir.id))
+      return {
+      total: Number(db.prepare(`SELECT count(*) FROM recordings r WHERE ${groupRecord}`).pluck().get(scope)),
       ready: Number(
-        db.prepare('SELECT count(DISTINCT recording_id) FROM transcripts WHERE is_active').pluck().get(),
+        db.prepare(`SELECT count(DISTINCT t.recording_id) FROM transcripts t JOIN recordings r
+          ON r.id=t.recording_id WHERE t.is_active AND ${groupRecord}`).pluck().get(scope),
       ),
-      failed: Number(db.prepare("SELECT count(*) FROM recordings WHERE asr_status='failed'").pluck().get()),
+      failed: Number(db.prepare(`SELECT count(*) FROM recordings r WHERE asr_status='failed' AND ${groupRecord}`).pluck().get(scope)),
       failedItems: db.prepare(`
         SELECT r.id recordingId,r.title,
           (SELECT substr(j.last_error,1,300) FROM jobs j
            WHERE j.type='asr' AND j.status='failed' AND json_extract(j.payload_json,'$.id')=r.id
            ORDER BY j.id DESC LIMIT 1) error
-        FROM recordings r WHERE r.asr_status='failed' ORDER BY r.recorded_at DESC,r.id DESC LIMIT 100
-      `).all() as MediaResults['subtitleInit']['failedItems'],
+        FROM recordings r WHERE r.asr_status='failed' AND ${groupRecord} ORDER BY r.recorded_at DESC,r.id DESC LIMIT 100
+      `).all(scope) as MediaResults['subtitleInit']['failedItems'],
       active:
         (db
           .prepare(
-            "SELECT r.title,j.progress FROM jobs j JOIN recordings r ON r.id=json_extract(j.payload_json,'$.id') WHERE j.type='asr' AND j.status='running' LIMIT 1",
+            `SELECT r.title,j.progress FROM jobs j JOIN recordings r ON r.id=json_extract(j.payload_json,'$.id')
+             WHERE j.type='asr' AND j.status='running' AND ${groupRecord} LIMIT 1`,
           )
-          .get() as { title: string; progress: number } | undefined) ?? null,
+          .get(scope) as { title: string; progress: number } | undefined) ?? null,
       engine: aiSettings.read().autoAsr,
-      waiting: [...library.waiting(), ...sync.waiting()],
-      directories: library.directories().length + storage.dirs().length,
-      zspace: zspaceSubtitles.state(),
-    }),
+      waiting: [...library.waiting(), ...sync.waiting()].filter((file) => dirs.has(file.dir)),
+      directories: dirs.size,
+      zspace: zspaceSubtitles.state(input?.groupId),
+      }
+    },
     initZspaceSubtitles(input) {
       const engine = input.engine ?? aiSettings.read().defaultAsr
       return zspaceSubtitles.initialize(input, (id, directoryId) =>
         queueAsr({ id, engine }, false, 0, directoryId))
     },
-    pauseZspaceSubtitles: (directoryId) => zspaceSubtitles.pause(directoryId, (ids) => queue().cancelPending(ids)),
-    retryFailedAsr(id) {
+    pauseZspaceSubtitles: (input) => zspaceSubtitles.pause(
+      typeof input === 'number' ? input : input?.directoryId,
+      (ids) => queue().cancelPending(ids),
+      typeof input === 'object' ? input.groupId : undefined,
+    ),
+    retryFailedAsr(input) {
+      const id = typeof input === 'number' ? input : null
+      const group = typeof input === 'object' ? input.groupId ?? null : null
       const { defaultAsr } = aiSettings.read()
       return db.prepare(`
-        SELECT r.id FROM recordings r WHERE r.asr_status='failed' AND (? IS NULL OR r.id=?)
+        SELECT r.id FROM recordings r WHERE r.asr_status='failed' AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.type='asr' AND j.status IN ('pending','running')
           AND json_extract(j.payload_json,'$.id')=r.id)
         ORDER BY r.recorded_at DESC,r.id DESC
-      `).pluck().all(id ?? null, id ?? null).map((recordingId) => queueAsr({ id: Number(recordingId), engine: defaultAsr }))
+      `).pluck().all({ id, group }).map((recordingId) => queueAsr({ id: Number(recordingId), engine: defaultAsr }))
     },
     readWaiting: (x) =>
       storage.dirs().some((d) => d.id === x.dir)
         ? sync.exclusive(() => sync.checkNas(x.dir, x.file, true))
         : library.readWaiting(x.dir, x.file),
-    fillSubtitles: () => {
-      for (const d of library.directories().filter((d) => d.enabled))
+    fillSubtitles: (input) => {
+      const selected = (dir: { enabled: boolean; groupId?: number | null }) =>
+        dir.enabled && (input?.groupId === undefined || dir.groupId === input.groupId)
+      for (const d of library.directories().filter(selected))
         enqueue('scan', { id: d.id, manual: true }, true)
-      for (const d of storage.dirs().filter((d) => d.enabled))
+      for (const d of storage.dirs().filter(selected))
         enqueue('sync', { action: 'scan', id: d.id, manual: true }, true)
     },
     directories: () => library.directories(),
@@ -693,9 +725,11 @@ export function createMedia(
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
       return enqueue('scan', { id }, true)
     },
-    scanLibrary: (id) => {
-      const enabled = (dir: { id: number; enabled: boolean }) =>
-        dir.enabled && (id === undefined || id === dir.id)
+    scanLibrary: (input) => {
+      const { directoryId, groupId } = typeof input === 'number' ? { directoryId: input } : input ?? {}
+      const enabled = (dir: { id: number; enabled: boolean; groupId?: number | null }) =>
+        dir.enabled && (directoryId === undefined || directoryId === dir.id) &&
+        (groupId === undefined || groupId === dir.groupId)
       const local = library.directories().filter(enabled)
       const remote = storage.dirs().filter(enabled)
       if (!local.length && !remote.length) throw new Error('请先启用要扫描的录像目录')
@@ -705,16 +739,22 @@ export function createMedia(
       ]
     },
     directoryPriorities: () => management.directories(),
+    libraryGroups: () => management.groups(),
+    libraryCount: () => Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
+    libraryFolders: (q) => management.folders(q),
+    saveLibraryGroup: (input) => management.saveGroup(input),
+    deleteLibraryGroup: (id) => sync.exclusive(() => management.deleteGroup(id)),
     setDirectoryPriority: ({ id, priority }) => management.priority(id, priority),
     libraryPolicies: () => management.policies(),
     setLibraryPolicies: (p) => management.setPolicies(p),
     librarySelect: (q) => management.select(q),
-    libraryBatchPreview: (ids) => management.preview(ids),
+    libraryBatchPreview: (input) => Array.isArray(input)
+      ? management.preview(input) : management.preview(input.recordingIds, input.groupId),
     libraryBatch: (p) =>
       p.action.type === 'delete'
         ? management.runApproved({ kind: 'batch_manage', input: p }, p.snapshot, AbortSignal.timeout(900000))
         : management.batch(p, AbortSignal.timeout(900000)),
-    libraryDuplicates: () => management.duplicates(AbortSignal.timeout(180000)),
+    libraryDuplicates: (input) => management.duplicates(AbortSignal.timeout(180000), input?.groupId),
     libraryDedupe: (p) => management.cleanup(p, AbortSignal.timeout(900000)),
     recordings: (q) => library.list(q),
     metadata: (r) => library.edit(r),
@@ -802,6 +842,8 @@ export function createMedia(
       publisher.recover()
       await cli.start()
       await sync.recover()
+      reconcileMounts(db, 'local')
+      for (const c of storage.connections()) reconcileMounts(db, 'zspace', c.id)
       db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
       for (const d of library.directories().filter((d) => d.enabled)) enqueue('scan', { id: d.id }, true)
       for (const d of storage.dirs().filter((d) => d.enabled)) schedule('sync', { action: 'scan', id: d.id })

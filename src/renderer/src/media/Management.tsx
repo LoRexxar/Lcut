@@ -10,6 +10,7 @@ import type {
   DirectoryPriority,
   DuplicateGroup,
   LibraryPolicies,
+  LibraryGroup,
   RecordingSelection,
 } from '../../../shared/ipc/management'
 import type { NasDir } from '../../../shared/ipc/nas'
@@ -78,7 +79,7 @@ export function DirectoryPriorities() {
           <div>
             <b>{d.name}</b>
             <small>
-              {d.kind === 'local' ? '本地' : '极空间'} · {d.path || '根目录'}
+              {d.groupName ?? '未分组'} · {d.kind === 'local' ? '本地' : '极空间'} · {d.path || '根目录'}
               {d.enabled ? '' : ' · 已停用'}
             </small>
           </div>
@@ -158,11 +159,13 @@ export function DirectoryPriorities() {
 export function BatchEditor({
   rows,
   remote,
+  groupId,
   close,
   refresh,
 }: {
   rows: RecordingSelection[]
   remote: NasDir[]
+  groupId?: number
   close: () => void
   refresh: () => void
 }) {
@@ -180,7 +183,7 @@ export function BatchEditor({
   const { act, busy } = useActions()
   const ids = rows.map((r) => r.id)
   useEffect(() => {
-    void act(async () => showPreview(await media('libraryBatchPreview', ids)))
+    void act(async () => showPreview(await media('libraryBatchPreview', { recordingIds: ids, groupId })))
   }, [])
   function run() {
     const action: BatchAction =
@@ -212,7 +215,7 @@ export function BatchEditor({
       return
     }
     void act(async () => {
-      show(await media('libraryBatch', { recordingIds: ids, action, snapshot: preview?.snapshot }))
+      show(await media('libraryBatch', { recordingIds: ids, groupId, action, snapshot: preview?.snapshot }))
       refresh()
       ask(false)
     })
@@ -329,7 +332,9 @@ export function BatchEditor({
                 <small>
                   {deleteMode === 'files'
                     ? '本地文件移入 Windows 回收站。极空间文件由远端删除。'
-                    : '原文件保留，移除元数据、字幕与索引。重新扫描可再次入库。'}
+                    : groupId === undefined
+                      ? '原文件保留，移除元数据、字幕与索引。重新扫描可再次入库。'
+                      : '移除当前分组的副本记录，保留原文件和其他分组中的副本。'}
                 </small>
                 {preview && (
                   <p>
@@ -373,7 +378,8 @@ export function BatchEditor({
 }
 
 type Decision = { keep: number; remove: number[] }
-export function DedupePanel({ close, refresh }: { close: () => void; refresh: () => void }) {
+export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; close: () => void; refresh: () => void }) {
+  const [groupId, setGroupId] = useState(group?.id)
   const [groups, set] = useState<DuplicateGroup[]>()
   const [decisions, setDecisions] = useState<Record<string, Decision>>({})
   const [scope, setScope] = useState<'all' | 'cross' | 'local' | 'zspace'>('all')
@@ -386,10 +392,10 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
   const load = () =>
     act(async () => {
       const [data, dirs] = await Promise.all([
-        media('libraryDuplicates', undefined),
+        media('libraryDuplicates', { groupId }),
         media('directoryPriorities', undefined),
       ])
-      setDirectories(dirs)
+      setDirectories(dirs.filter((dir) => groupId === undefined || dir.groupId === groupId))
       set(data)
       setDecisions(
         Object.fromEntries(
@@ -406,7 +412,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
     })
   useEffect(() => {
     void load()
-  }, [])
+  }, [groupId])
   const exact = groups?.filter((g) => g.kind === 'exact').length ?? 0
   const variants = groups?.filter((g) => g.kind === 'format_variant').length ?? 0
   const visible = (groups ?? []).filter((g) => {
@@ -457,6 +463,7 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
       return
     void act(async () => {
       const plan: DedupePlan = {
+        groupId,
         groups: visible.flatMap((g) => {
           const d = decisions[g.id]
           return d.remove.length
@@ -471,12 +478,25 @@ export function DedupePanel({ close, refresh }: { close: () => void; refresh: ()
   }
   return (
     <Drawer
-      title="全库去重清理"
+      title="去重清理"
       close={() => {
         if (!busy) close()
       }}
     >
       <div className="media-stack">
+        {group && <label className="inline">去重范围
+          <select aria-label="去重范围" disabled={busy} value={groupId ?? ''}
+            onChange={(event) => {
+              setGroupId(Number(event.target.value) || undefined)
+              setTargets(new Set())
+              set(undefined)
+              show(undefined)
+            }}>
+            <option value={group.id}>当前分组 · {group.name}</option>
+            <option value="">全部录像库</option>
+          </select>
+        </label>}
+        {!group && <small>范围 · 全部录像库</small>}
         <div className="media-stack">
           <b>
             精确重复 {exact} 组 · 同文件不同后缀 {variants} 组 · 疑似重复 {(groups?.length ?? 0) - exact - variants} 组

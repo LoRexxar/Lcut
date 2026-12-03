@@ -50,6 +50,13 @@
       "when": 1796112000003,
       "tag": "0006_library_management",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796267028891,
+      "tag": "0007_library_groups",
+      "breakpoints": true
     }
   ]
 }

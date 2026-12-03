@@ -35,10 +35,18 @@ export const nasConnections = sqliteTable('nas_connections', {
   preferProtocol: text('prefer_protocol').notNull().default('smb_first'),
 })
 
+export const libraryGroups = sqliteTable('library_groups', {
+  id: id(),
+  name: text('name').notNull(),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: timestamp('created_at'),
+})
+
 export const storageDirectories = sqliteTable('storage_directories', {
   id: id(),
   name: text('name').notNull(),
   kind: text('kind').notNull(),
+  groupId: integer('group_id').references(() => libraryGroups.id, { onDelete: 'set null' }),
   nasConnectionId: integer('nas_connection_id').references(() => nasConnections.id, { onDelete: 'set null' }),
   path: text('path').notNull(),
   defaultStreamer: text('default_streamer'),

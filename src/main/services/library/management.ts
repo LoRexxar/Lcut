@@ -14,11 +14,13 @@ import type {
   DuplicateGroup,
   DedupePlan,
   LibraryPolicies,
+  LibraryGroup,
   RecordingSelection,
 } from '../../../shared/ipc/management'
 import type { Params } from '../../../shared/ipc/media'
 import type { Subtitles } from '../asr/subtitles'
 import { libraryPolicies } from './policies'
+import { folders } from './groups'
 
 type Copy = DuplicateCopy & { hash: string | null; duration: number | null; enabled: number }
 type RecordRow = {
@@ -86,11 +88,48 @@ export class LibraryManagement {
     private subtitles?: Pick<Subtitles, 'save' | 'list'>,
   ) {}
 
+  groups(): LibraryGroup[] {
+    return this.db.prepare(`
+      SELECT g.id,g.name,count(DISTINCT d.id) directoryCount,count(DISTINCT l.recording_id) recordingCount
+      FROM library_groups g LEFT JOIN storage_directories d ON d.group_id=g.id AND NOT d.is_cache
+      LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
+      GROUP BY g.id ORDER BY g.sort_order,g.id
+    `).all() as LibraryGroup[]
+  }
+  saveGroup({ id, name }: Params<'saveLibraryGroup'>) {
+    const title = name.trim()
+    if (!title) throw new Error('请填写分组名称')
+    return this.db.transaction(() => {
+      if (this.groups().some((group) => group.id !== id && group.name.normalize().toLowerCase() === title.normalize().toLowerCase()))
+        throw new Error('分组名称已存在')
+      if (id === undefined) return Number(this.db.prepare(`
+        INSERT INTO library_groups(name,sort_order) SELECT ?,coalesce(max(sort_order),-1)+1 FROM library_groups
+      `).run(title).lastInsertRowid)
+      if (!this.db.prepare('UPDATE library_groups SET name=? WHERE id=?').run(title, id).changes)
+        throw new Error('录像分组已移除')
+      return id
+    })()
+  }
+  deleteGroup(id: number) {
+    this.db.transaction(() => {
+      const groups = this.groups()
+      if (!groups.some((group) => group.id === id)) throw new Error('录像分组已移除')
+      const fallback = groups.find((group) => group.id !== id)
+      if (!fallback) throw new Error('请至少保留一个录像分组')
+      this.db.prepare('UPDATE storage_directories SET group_id=? WHERE group_id=?').run(fallback.id, id)
+      this.db.prepare('DELETE FROM library_groups WHERE id=?').run(id)
+    })()
+  }
+  folders({ groupId, directoryId }: Params<'libraryFolders'>) {
+    return folders(this.db, groupId, directoryId)
+  }
   directories(): DirectoryPriority[] {
     return (
       this.db
         .prepare(
-          'SELECT id,name,path,kind,priority,enabled FROM storage_directories WHERE NOT is_cache ORDER BY priority DESC,id',
+          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.group_id groupId,g.name groupName
+          FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
+          WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
         .all() as DirectoryPriority[]
     ).map((row) => ({ ...row, enabled: !!row.enabled }))
@@ -135,7 +174,7 @@ export class LibraryManagement {
       )
       .get(id) as RecordRow | undefined
   }
-  private copies(recordingId?: number): Copy[] {
+  private copies(recordingId?: number, groupId?: number): Copy[] {
     return (
       this.db
         .prepare(
@@ -143,14 +182,15 @@ export class LibraryManagement {
       CASE WHEN d.is_cache THEN 'cache' ELSE d.kind END kind,d.priority,l.relative_path file,
       coalesce(l.observed_size,r.file_size) size,l.verified_at verifiedAt,l.observed_mtime mtime,r.fast_fingerprint hash,r.duration_ms duration,d.enabled
       FROM recording_locations l JOIN recordings r ON r.id=l.recording_id JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.state='present' AND (? IS NULL OR l.recording_id=?) ORDER BY l.id`,
+      WHERE l.state='present' AND (@recording IS NULL OR l.recording_id=@recording)
+        AND (@group IS NULL OR d.group_id=@group) ORDER BY l.id`,
         )
-        .all(recordingId ?? null, recordingId ?? null) as Omit<Copy, 'format'>[]
+        .all({ recording: recordingId ?? null, group: groupId ?? null }) as Omit<Copy, 'format'>[]
     ).map((l) => ({ ...l, format: extname(l.file).slice(1).toLowerCase() }))
   }
-  preview(ids: number[]): BatchPreview {
+  preview(ids: number[], groupId?: number): BatchPreview {
     const result: BatchPreview = {
-      snapshot: this.snapshot(ids),
+      snapshot: this.snapshot(ids, false, groupId),
       total: 0,
       local: 0,
       zspace: 0,
@@ -161,10 +201,12 @@ export class LibraryManagement {
     for (const id of new Set(ids)) {
       const row = this.record(id)
       if (!row) continue
+      const copies = this.copies(id, groupId)
+      if (groupId !== undefined && !copies.length) continue
       const { tags: _tags, thumb: _thumb, ...record } = row
       result.total++
       result.recordings.push(record)
-      for (const l of this.copies(id)) {
+      for (const l of copies) {
         if (l.kind === 'zspace') {
           result.zspace++
           result.zspaceBytes += l.size ?? 0
@@ -179,7 +221,7 @@ export class LibraryManagement {
   private execute<T>(fn: () => Promise<T>, signal: AbortSignal, locked: boolean) {
     return locked ? fn() : this.sync.exclusive(fn, signal)
   }
-  snapshot(ids: number[], locations = false) {
+  snapshot(ids: number[], locations = false, groupId?: number) {
     const list = [...new Set(ids)].sort((a, b) => a - b)
     const set = new Set(list)
     const rows = locations
@@ -188,9 +230,9 @@ export class LibraryManagement {
           .map((c) => [c.id, c.recordingId, c.directoryId, c.file, c.size, c.mtime, c.hash])
       : list.map((id) => [
           this.record(id),
-          this.copies(id).map((c) => [c.id, c.directoryId, c.file, c.size, c.mtime]),
+          this.copies(id, groupId).map((c) => [c.id, c.directoryId, c.file, c.size, c.mtime]),
         ])
-    return createHash('sha256').update(JSON.stringify(rows)).digest('hex')
+    return createHash('sha256').update(JSON.stringify(groupId === undefined ? rows : [groupId, rows])).digest('hex')
   }
   async runApproved(
     proposal: { kind: 'batch_manage'; input: BatchPlan } | { kind: 'dedupe_cleanup'; input: DedupePlan },
@@ -207,7 +249,7 @@ export class LibraryManagement {
       const total = dedupe
         ? proposal.input.groups.reduce((n, g) => n + g.deleteLocationIds.length, 0)
         : new Set(ids).size
-      if (!snapshot || this.snapshot(ids, dedupe) !== snapshot) {
+      if (!snapshot || this.snapshot(ids, dedupe, dedupe ? undefined : proposal.input.groupId) !== snapshot) {
         const result = summary(total)
         fail(result, ids[0], new Error('草案中的录像或副本已变化，请重新生成草案'), total)
         return result
@@ -219,6 +261,7 @@ export class LibraryManagement {
     const ids = [...new Set(plan.recordingIds)]
     const result = summary(ids.length)
     const action = plan.action
+    const groupId = plan.groupId
     if (action.type === 'delete') {
       try {
         return await this.execute(
@@ -226,7 +269,8 @@ export class LibraryManagement {
             for (const id of ids) {
               signal.throwIfAborted()
               const row = this.record(id)
-              if (!row) {
+              const copies = this.copies(id, groupId)
+              if (!row || (groupId !== undefined && !copies.length)) {
                 result.skipped++
                 continue
               }
@@ -234,7 +278,7 @@ export class LibraryManagement {
                 this.checkIdle(id)
                 if (action.mode === 'files') {
                   const failedBefore = result.errors.length
-                  for (const copy of this.copies(id)) {
+                  for (const copy of copies) {
                     try {
                       const checked = await this.verify(copy, signal, false)
                       await this.sync.deleteReplica(checked, this.trash, signal)
@@ -253,9 +297,17 @@ export class LibraryManagement {
                     continue
                   }
                 }
-                this.db.prepare('DELETE FROM recordings WHERE id=?').run(id)
+                const deleted = this.db.transaction(() => {
+                  if (groupId !== undefined) {
+                    this.db.prepare(`DELETE FROM recording_locations WHERE recording_id=?
+                      AND directory_id IN (SELECT id FROM storage_directories WHERE group_id=?)`).run(id, groupId)
+                    if (this.db.prepare('SELECT 1 FROM recording_locations WHERE recording_id=?').get(id)) return false
+                  }
+                  this.db.prepare('DELETE FROM recordings WHERE id=?').run(id)
+                  return true
+                })()
                 result.succeeded++
-                if (action.mode === 'files') await this.removeThumb(row.thumb, result, id)
+                if (deleted && action.mode === 'files') await this.removeThumb(row.thumb, result, id)
               } catch (error) {
                 signal.throwIfAborted()
                 fail(result, id, error)
@@ -274,12 +326,12 @@ export class LibraryManagement {
       for (const id of ids) {
         signal.throwIfAborted()
         const row = this.record(id)
-        if (!row) {
+        if (!row || (groupId !== undefined && !this.copies(id, groupId).length)) {
           result.skipped++
           continue
         }
         try {
-          const job = this.db.transaction(() => this.apply(row, action))()
+          const job = this.db.transaction(() => this.apply(row, action, groupId))()
           if (job === false) {
             result.skipped++
             continue
@@ -294,7 +346,7 @@ export class LibraryManagement {
       return result
     })()
   }
-  private apply(row: RecordRow, action: Exclude<BatchPlan['action'], { type: 'delete' }>) {
+  private apply(row: RecordRow, action: Exclude<BatchPlan['action'], { type: 'delete' }>, groupId?: number) {
     const id = row.id
     if (action.type === 'metadata') {
       const stored = JSON.parse(row.tags ?? '[]') as string[]
@@ -320,20 +372,21 @@ export class LibraryManagement {
     if (action.type === 'asr') return !action.force && hasText() ? false : this.tasks.asr(id, action.engine)
     if (action.type === 'summary') return hasText() ? this.tasks.summary(id) : false
     if (action.type === 'pull')
-      return row.syncStatus === 'nas_only' ? this.tasks.sync('pull', { action: 'pull', id }) : false
-    const copies = this.copies(id)
+      return row.syncStatus === 'nas_only' ? this.tasks.sync('pull', { action: 'pull', id, groupId }) : false
+    const copies = this.copies(id, groupId)
     if (action.type === 'evict')
       return row.syncStatus === 'synced' && copies.some((l) => l.kind === 'zspace' && l.verifiedAt)
-        ? this.tasks.sync('sync', { action: 'evict', id })
+        ? this.tasks.sync('sync', { action: 'evict', id, groupId })
         : false
-    if (!this.directories().some((d) => d.id === action.directoryId && d.kind === 'zspace' && d.enabled))
+    if (!this.directories().some((d) => d.id === action.directoryId && d.kind === 'zspace' && d.enabled &&
+      (groupId === undefined || d.groupId === groupId)))
       throw new Error('备份目标已停用或移除')
     if (
       copies.some((l) => l.directoryId === action.directoryId) ||
       !copies.some((l) => l.kind !== 'zspace' && l.enabled)
     )
       return false
-    return this.tasks.sync('sync', { action: 'backup', id, dir: action.directoryId })
+    return this.tasks.sync('sync', { action: 'backup', id, dir: action.directoryId, groupId })
   }
 
   private checkIdle(id: number) {
@@ -373,8 +426,8 @@ export class LibraryManagement {
     }
   }
 
-  async duplicates(signal: AbortSignal): Promise<DuplicateGroup[]> {
-    const copies = this.copies()
+  async duplicates(signal: AbortSignal, groupId?: number): Promise<DuplicateGroup[]> {
+    const copies = this.copies(undefined, groupId)
     const sizes = new Map<number, Copy[]>()
     for (const c of copies) {
       if (c.size === null) continue
@@ -496,10 +549,13 @@ export class LibraryManagement {
     }
   }
   private validatePlan(plan: DedupePlan) {
-    const indexed = new Map(this.copies().map((c) => [c.id, c]))
+    const indexed = new Map(this.copies(undefined, plan.groupId).map((c) => [c.id, c]))
     const keepIds = new Set(plan.groups.map((g) => g.keepLocationId))
     const deleting = new Set<number>()
     for (const group of plan.groups) {
+      if (plan.groupId !== undefined &&
+        [group.keepLocationId, ...group.deleteLocationIds].some((id) => !indexed.has(id)))
+        throw new Error('副本已移出当前分组或失效，请重新扫描')
       for (const id of group.deleteLocationIds) {
         if (keepIds.has(id) || deleting.has(id)) throw new Error('同一副本不能同时保留和删除，也不能重复删除')
         deleting.add(id)

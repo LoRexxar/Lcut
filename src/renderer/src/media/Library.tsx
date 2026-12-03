@@ -1,9 +1,11 @@
 import { BatchEditor, DedupePanel, DirectoryPriorities, sizeLabel } from './Management'
-import type { RecordingSelection } from '../../../shared/ipc/management'
-import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, RotateCw, Film, ArrowUpRight, Search } from 'lucide-react'
+import type { LibraryFolder, LibraryGroup, RecordingSelection } from '../../../shared/ipc/management'
+import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, RotateCw, Film, ArrowUpRight, Search, PanelLeftOpen, Plus, Settings2, ChevronRight } from 'lucide-react'
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
 import { NasDirectories, ReplicaPanel } from './Nas'
+import { LibraryFolders, type FolderSelection } from './LibraryFolders'
+import { GroupField, GroupManager } from './LibraryGroups'
 import type { Connection, NasDir, SyncStatus } from '../../../shared/ipc/nas'
 import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
 import { asrEngine, type AsrEngine } from '../../../shared/ipc/agent'
@@ -24,7 +26,9 @@ const syncNames: Record<SyncStatus, string> = {
   synced: '已同步极空间',
   nas_only: '仅在极空间',
 }
-function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void }) {
+function Directories({ rows, groups, groupId, refresh }: {
+  rows: Directory[]; groups: LibraryGroup[]; groupId?: number; refresh: () => void
+}) {
   const [draft, set] = useState<Params<'saveDirectory'>>(),
     { act, busy, setNotice } = useActions()
   return (
@@ -34,6 +38,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
           <div>
             <b>{d.name}</b>
             <small>
+              {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
               {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'}
             </small>
           </div>
@@ -48,12 +53,12 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
             >
               扫描
             </button>
-            <button onClick={() => set({ ...d })}>编辑</button>
+            <button onClick={() => set({ ...d, groupId: d.groupId ?? undefined })}>编辑</button>
             <button
               disabled={busy}
               onClick={() =>
                 void act(async () => {
-                  await media('saveDirectory', { ...d, enabled: !d.enabled })
+                  await media('saveDirectory', { ...d, groupId: d.groupId ?? undefined, enabled: !d.enabled })
                   refresh()
                 })
               }
@@ -79,7 +84,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
         </div>
       ))}
       {!draft ? (
-        <button onClick={() => set({ ...blank })}>添加本地目录</button>
+        <button onClick={() => set({ ...blank, groupId })}>添加本地目录</button>
       ) : (
         <form
           className="media-form"
@@ -125,6 +130,7 @@ function Directories({ rows, refresh }: { rows: Directory[]; refresh: () => void
               />
             </label>
           ))}
+          <GroupField groups={groups} value={draft.groupId} change={(groupId) => set({ ...draft, groupId })} />
           <label>
             <input
               type="checkbox"
@@ -233,6 +239,9 @@ function Detail({
       />
       {tab === 'info' && (
         <>
+          {record.folder && <p className="inline record-folder">
+            <FolderOpen size={15} /> {record.folder.directoryName}{record.folder.folderPath && ' · ' + record.folder.folderPath}
+          </p>}
           <form
             className="media-form"
             onSubmit={(e) => {
@@ -405,6 +414,12 @@ export function LibraryPage({
     return saved === 'list' || saved === 'small' ? saved : 'grid'
   })
   const [manage, setManage] = useState(false)
+  const [groups, setGroups] = useState<LibraryGroup[]>()
+  const [total, setTotal] = useState(0)
+  const [groupKey, setGroupKey] = useState(() => localStorage.getItem('lcut.libraryGroup') ?? '')
+  const [groupEditor, setGroupEditor] = useState<'new' | 'manage'>()
+  const [folders, setFolders] = useState<LibraryFolder[]>([])
+  const [collapsed, setCollapsed] = useState(false)
   const [directoryTab, setDirectoryTab] = useState<'local' | 'remote' | 'priority'>('local')
   const [selection, choose] = useState<Record<number, RecordingSelection>>({})
   const [batch, setBatch] = useState(false),
@@ -421,22 +436,26 @@ export function LibraryPage({
   const { act, busy } = useActions()
   const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
     [error, fail] = useState('')
+  const group = groupKey === 'all' ? undefined : groups?.find(({ id }) => String(id) === groupKey) ?? groups?.[0]
+  const groupId = group?.id
+  const scopeReady = groups !== undefined
   const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
   useEffect(() => {
     let live = true
     Promise.all([
       media('directories', undefined),
-      media('recordings', query),
       media('nasDirs', undefined),
       media('nasConnections', undefined),
+      media('libraryGroups', undefined),
+      media('libraryCount', undefined),
     ]).then(
-      ([d, r, n, servers]) => {
+      ([d, n, servers, groups, count]) => {
         if (live) {
           setDirs(d)
           setRemote(n)
           setConnections(servers)
-          setRows(r)
-          fail('')
+          setGroups(groups)
+          setTotal(count)
         }
       },
       (e) => {
@@ -446,19 +465,75 @@ export function LibraryPage({
     return () => {
       live = false
     }
-  }, [query, rev, revision])
-  const enabled = [...dirs, ...remote].some(
+  }, [rev, revision])
+  useEffect(() => {
+    if (!scopeReady) return
+    let live = true
+    media('recordings', { ...query, groupId }).then(
+      (next) => { if (live) { setRows(next); fail('') } },
+      (error) => { if (live) fail(String(error)) },
+    )
+    return () => { live = false }
+  }, [scopeReady, query, groupId, rev, revision])
+  useEffect(() => {
+    if (!scopeReady) return
+    let live = true
+    media('libraryFolders', { groupId }).then(
+      (next) => { if (live) setFolders(next) },
+      (error) => { if (live) fail(String(error)) },
+    )
+    return () => { live = false }
+  }, [scopeReady, groupId, rev, revision])
+  const inGroup = (dir: Directory | NasDir) => groupId === undefined || dir.groupId === groupId
+  const scopedDirs = dirs.filter(inGroup)
+  const scopedRemote = remote.filter(inGroup)
+  const enabled = [...scopedDirs, ...scopedRemote].some(
     (d) => d.enabled && (!query.directoryId || d.id === query.directoryId),
   )
   const refreshDirs = () => bump((n) => n + 1)
   useEffect(() => window.lcut.onRecordings(() => bump((n) => n + 1)), [])
-  const update = (v: Partial<typeof query>) => set({ ...query, offset: 0, ...v })
+  const update = (v: Partial<typeof query>) => set((old) => ({ ...old, offset: 0, ...v }))
+  const changeFolder = ({ directoryId, folderPath }: FolderSelection) => {
+    choose({})
+    update({ directoryId, folderPath })
+  }
+  function changeGroup(key: string) {
+    setGroupKey(key)
+    localStorage.setItem('lcut.libraryGroup', key)
+    setRows([])
+    setFolders([])
+    select(undefined)
+    changeFolder({})
+  }
+  const openedFolder = [...scopedDirs, ...scopedRemote].find((d) => d.id === query.directoryId)
+  const segments = query.folderPath ? query.folderPath.split('/') : []
   return (
     <div className="media-stack">
+      <div className="library-group-bar">
+        <nav aria-label="录像分组">
+          {groups?.map((item) => <button key={item.id} type="button" disabled={busy} aria-current={groupId === item.id ? 'page' : undefined}
+            onClick={() => { if (groupId !== item.id) changeGroup(String(item.id)) }}>
+            {item.name} <span>{item.recordingCount}</span>
+          </button>)}
+          <button type="button" disabled={busy || !scopeReady} aria-current={scopeReady && groupId === undefined ? 'page' : undefined}
+            onClick={() => { if (groupId !== undefined) changeGroup('all') }}>全部 <span>{total}</span></button>
+        </nav>
+        <div className="buttons">
+          <button type="button" onClick={() => setGroupEditor('new')}><Plus size={15} /> 新建分组</button>
+          <button type="button" onClick={() => setGroupEditor('manage')}><Settings2 size={15} /> 分组管理</button>
+        </div>
+      </div>
+      {groupEditor && <GroupManager groups={groups ?? []} create={groupEditor === 'new'}
+        close={() => setGroupEditor(undefined)} refresh={(created, deleted) => {
+          if (created !== undefined) changeGroup(String(created))
+          else if (deleted !== undefined && deleted === groupId) changeGroup('')
+          else changeFolder({})
+          refreshDirs()
+        }} />}
       <div className="collection-bar">
         <div className="inline">
           <Film size={17} />
-          <h2>全部录像</h2>
+          <h2>{group?.name ?? '全部录像'}</h2>
           <span className="count">
             {rows.length}
             {rows.length === 50 ? '＋' : ''}
@@ -475,7 +550,7 @@ export function LibraryPage({
             disabled={busy || !enabled}
             onClick={() =>
               void act(async () => {
-                const tasks = await media('scanLibrary', query.directoryId)
+                const tasks = await media('scanLibrary', { directoryId: query.directoryId, groupId })
                 notify('已加入 ' + tasks.length + ' 个目录扫描任务', 'good')
               })
             }
@@ -500,9 +575,9 @@ export function LibraryPage({
         </div>
       )}
       {batch && (
-        <BatchEditor rows={chosen} remote={remote} close={() => setBatch(false)} refresh={refreshDirs} />
+        <BatchEditor rows={chosen} remote={scopedRemote} groupId={groupId} close={() => setBatch(false)} refresh={refreshDirs} />
       )}
-      {dedupe && <DedupePanel close={() => setDedupe(false)} refresh={refreshDirs} />}
+      {dedupe && <DedupePanel group={group} close={() => setDedupe(false)} refresh={refreshDirs} />}
       {manage && (
         <Drawer title="录像目录管理" close={() => setManage(false)}>
           <Segments
@@ -518,13 +593,16 @@ export function LibraryPage({
           {directoryTab === 'priority' ? (
             <DirectoryPriorities />
           ) : directoryTab === 'local' ? (
-            <Directories rows={dirs} refresh={refreshDirs} />
+            <Directories rows={dirs} groups={groups ?? []} groupId={groupId}
+              refresh={() => { changeFolder({}); refreshDirs() }} />
           ) : (
             <NasDirectories
               inline
               connections={connections}
               directories={remote}
-              refresh={refreshDirs}
+              groups={groups ?? []}
+              groupId={groupId}
+              refresh={() => { changeFolder({}); refreshDirs() }}
               openSettings={() => {
                 setManage(false)
                 openNas()
@@ -546,18 +624,21 @@ export function LibraryPage({
         <select
           aria-label="录像目录"
           value={query.directoryId ?? ''}
-          onChange={(e) => update({ directoryId: Number(e.target.value) || undefined })}
+          onChange={(e) => {
+            const directoryId = Number(e.target.value) || undefined
+            changeFolder({ directoryId, folderPath: directoryId ? '' : undefined })
+          }}
         >
           <option value="">所有目录</option>
           <optgroup label="本地目录">
-            {dirs.map((d) => (
+            {scopedDirs.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.name}
               </option>
             ))}
           </optgroup>
           <optgroup label="极空间目录">
-            {remote.map((d) => (
+            {scopedRemote.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.name}
               </option>
@@ -608,6 +689,26 @@ export function LibraryPage({
           ]}
         />
       </div>
+      <div className={'library-layout' + (collapsed ? ' is-collapsed' : '')}>
+      {!collapsed && <LibraryFolders key={groupId ?? 'all'} folders={folders} selection={query}
+        choose={changeFolder} collapse={() => setCollapsed(true)} subtotal={query.includeSubfolders !== false} />}
+      <div className="library-results media-stack">
+      <div className="library-location-bar">
+        {collapsed && <button type="button" onClick={() => setCollapsed(false)}><PanelLeftOpen size={15} /> 文件夹</button>}
+        {openedFolder && <nav className="library-breadcrumb" aria-label="当前文件夹">
+          <button type="button" onClick={() => changeFolder({})}>全部文件夹</button>
+          <ChevronRight size={13} />
+          <button type="button" aria-current={segments.length === 0 ? 'location' : undefined}
+            onClick={() => changeFolder({ directoryId: openedFolder.id, folderPath: '' })}>{openedFolder.name}</button>
+          {segments.map((segment, index) => <span key={index}><ChevronRight size={13} />
+            <button type="button" aria-current={index === segments.length - 1 ? 'location' : undefined}
+              onClick={() => changeFolder({ directoryId: openedFolder.id, folderPath: segments.slice(0, index + 1).join('/') })}>{segment}</button>
+          </span>)}
+        </nav>}
+        {openedFolder && <Segments label="文件夹范围" value={query.includeSubfolders === false ? 'current' : 'subfolders'}
+          choices={[[ 'subfolders', '含子文件夹' ], [ 'current', '仅当前文件夹' ]]}
+          change={(value) => { choose({}); update({ includeSubfolders: value === 'subfolders' }) }} />}
+      </div>
       <div className="library-selection media-row">
         <div className="buttons">
           <button
@@ -615,7 +716,7 @@ export function LibraryPage({
             onClick={() =>
               void act(async () => {
                 const { offset: _, ...filter } = query
-                const all = await media('librarySelect', filter)
+                const all = await media('librarySelect', { ...filter, groupId })
                 choose((prev) => ({ ...prev, ...Object.fromEntries(all.map((r) => [r.id, r])) }))
                 notify('已选中当前筛选下的 ' + all.length + ' 条录像', 'good')
               })
@@ -664,6 +765,9 @@ export function LibraryPage({
                 {r.size !== null &&
                   ' · ' + (r.size / 1e6).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' MB'}
               </small>
+              {r.folder && <small className="record-folder" title={r.folder.folderPath || r.folder.directoryName}>
+                <FolderOpen size={12} /> {r.folder.directoryName}{r.folder.folderPath && ' · ' + r.folder.folderPath}
+              </small>}
               <div className="tags">
                 <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>
                   {r.asrStatus === 'failed' ? '转写失败' : statusName[r.asrStatus] || r.asrStatus}
@@ -703,6 +807,8 @@ export function LibraryPage({
         <button disabled={rows.length < 50} onClick={() => update({ offset: (query.offset ?? 0) + 50 })}>
           下一页
         </button>
+      </div>
+      </div>
       </div>
     </div>
   )

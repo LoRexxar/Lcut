@@ -8,6 +8,7 @@ import { basename, dirname, extname, join, posix } from 'node:path'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
 import { Library, fingerprint, type AsrReadiness } from '../library'
+import { excluded, excludedPaths, mountRows, owner } from '../library/mounts'
 import { Storage, relPath, localPath, smbMount } from './storage'
 import type { Entry } from '../../sidecars/rclone'
 
@@ -29,6 +30,7 @@ export type SyncTask = {
   event?: Rule['trigger']
   manual?: boolean
   afterAsrJob?: number
+  groupId?: number
 }
 const alive = new AbortController().signal
 const inspect = (p: string) =>
@@ -229,6 +231,16 @@ export class Sync {
     return hash.update(String(size)).digest('hex')
   }
   private put(id: number, dir: number, file: string, size: number, mtime: number, verified: boolean) {
+    const mount = this.dir(dir)
+    if (mount.kind !== 'cache') {
+      const mounts = mountRows(this.db, mount.kind, mount.connectionId ?? undefined)
+      const root = mounts.find((d) => d.id === dir)
+      const target = root && owner(mounts, root, file)
+      if (target && target.id !== dir) {
+        dir = target.id
+        file = mount.kind === 'local' && process.platform === 'win32' ? target.file.replaceAll('/', '\\') : target.file
+      }
+    }
     this.db
       .prepare(
         `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
@@ -270,9 +282,10 @@ export class Sync {
   private async scan(dirId: number, p: (n: number) => void, s: AbortSignal, requested = false) {
     const d = this.storage.dirs().find((d) => d.id === dirId && d.enabled)
     if (!d) throw new Error('极空间目录已停用或移除')
+    const roots = excludedPaths(mountRows(this.db, 'zspace', d.connectionId), d)
     const fs = await this.fs(this.dir(dirId), s),
       files = (await this.rc.list(fs, true, s)).filter(
-        (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path),
+        (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path) && !excluded(e.Path, roots),
       )
     const prior = new Map(this.present(dirId).map((l) => [l.file, l]))
     let skipped = 0
@@ -329,8 +342,9 @@ export class Sync {
     if (!v) throw new Error('录像已结束驻留')
     const d = this.storage.dirs().find((x) => x.id === id && x.enabled)
     const scanning = !!fs
-    if (!d) {
-      this.clearWaiting(id)
+    if (!d || excluded(file, excludedPaths(mountRows(this.db, 'zspace', d.connectionId), d))) {
+      clearTimeout(v.timer)
+      this.waitingFiles.delete(key)
       return
     }
     try {
@@ -852,8 +866,12 @@ export class Sync {
         }
         return
       }
-      const locs = this.orderedLocations(id)
+      const allowed = (dir: number) => task.groupId === undefined ||
+        !!this.db.prepare('SELECT 1 FROM storage_directories WHERE id=? AND group_id=?').get(dir, task.groupId)
+      const locs = this.orderedLocations(id).filter((loc) => allowed(loc.directoryId))
       if (task.action === 'evict') {
+        if (task.groupId !== undefined && !locs.some((loc) => loc.kind === 'zspace' && loc.verifiedAt))
+          throw new Error('当前分组缺少已验证的极空间副本')
         for (const l of locs.filter((l) => l.kind !== 'zspace')) await this.evict(l, s)
         return
       }
@@ -866,9 +884,16 @@ export class Sync {
       if (!sources.length) throw new Error('找不到已启用的源副本')
       const target = pull ? this.cacheDir() : this.dir(task.dir!)
       if (!pull && target.kind !== 'zspace') throw new Error('请指定极空间备份目录')
+      if (!pull && !allowed(target.id)) throw new Error('备份目标已移出当前分组')
       const errors: string[] = []
       for (const loc of sources) {
         try {
+          if (!pull && task.groupId !== undefined) {
+            const mounts = mountRows(this.db, 'zspace', target.connectionId ?? undefined)
+            const root = mounts.find((mount) => mount.id === target.id)
+            const destination = root && owner(mounts, root, loc.file)
+            if (destination && !allowed(destination.id)) throw new Error('备份路径由其他分组的子目录管理')
+          }
           await this.copy(loc, target, pull ? String(id) + '/' + basename(loc.file) : loc.file, null, p, s)
           return
         } catch (e) {

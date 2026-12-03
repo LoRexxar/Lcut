@@ -150,7 +150,7 @@ export class AgentTools {
         async (input) => {
           if (input.op !== 'batch') return action(input)
           if (input.plan.action.type === 'delete') throw new Error('删除操作请使用带快照的清理草案工具')
-          const batchPreview = this.management.preview(input.plan.recordingIds)
+          const batchPreview = this.management.preview(input.plan.recordingIds, input.plan.groupId)
           if (!batchPreview.total) throw new Error('所选录像不存在')
           return finish({ ...propose({ kind: 'batch_manage', input: input.plan }), batchPreview })
         }),
@@ -179,13 +179,13 @@ export class AgentTools {
               /不要.{0,12}(?:删|移除)|禁止删|不删除|仅检查/.test(userText))
           )
             throw new Error('只有用户在此轮明确要求删除时才可生成删除草案')
-          const batchPreview = this.management.preview(input.recordingIds)
+          const batchPreview = this.management.preview(input.recordingIds, input.groupId)
           if (!batchPreview.total) throw new Error('所选录像不存在')
           return finish({
             ...propose({ kind: 'batch_manage', input }),
             batchPreview,
             snapshot:
-              input.action.type === 'delete' ? this.management.snapshot(input.recordingIds) : undefined,
+              input.action.type === 'delete' ? batchPreview.snapshot : undefined,
           } satisfies Card)
         },
       ),

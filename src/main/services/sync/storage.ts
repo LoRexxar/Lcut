@@ -4,6 +4,8 @@ import { smbServerRoot, type Connection, type NasDir, type Rule, type Location, 
 import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import { realpath, lstat } from 'node:fs/promises'
 import type { Rclone } from '../../sidecars/rclone'
+import { directoryGroup } from '../library/groups'
+import { reconcileMounts } from '../library/mounts'
 
 export function relPath(input: string) {
   const path = input.replaceAll('\\', '/').replace(/\/$/, '')
@@ -144,51 +146,60 @@ export class Storage {
     return (
       this.db
         .prepare(
-          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,priority FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
+          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,priority,group_id groupId FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
         )
         .all() as NasDir[]
     ).map((d) => ({ ...d, indexOnly: !!d.indexOnly, enabled: !!d.enabled }))
   }
   saveDir(d: NasInput<'nasDirSave'>) {
-    const path = relPath(d.path),
-      args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled]
+    const path = relPath(d.path)
+    const dirs = this.dirs()
+    const old = dirs.find((x) => x.id === d.id)
+    const group = directoryGroup(this.db, d.groupId ?? old?.groupId ?? undefined)
+    const args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled, group]
     const c = this.connectionRows().find((x) => x.id === d.connectionId)
     if (!c) throw new Error('极空间实例不存在')
     if (c.preferProtocol !== 'webdav_only' && smbServerRoot(c) && !path)
       throw new Error('请先选择一个 SMB 共享根或其子目录')
     if (
-      this.dirs().some(
+      dirs.some(
         (x) =>
           x.connectionId === d.connectionId && x.path.toLowerCase() === path.toLowerCase() && x.id !== d.id,
       )
     )
       throw new Error('此目录已挂载')
     return this.db.transaction(() => {
-      if (!d.id)
-        return Number(
+      if (!d.id) {
+        const id = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,kind) VALUES(?,?,?,?,?,?,?,'zspace')",
+              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,group_id,kind) VALUES(?,?,?,?,?,?,?,?,'zspace')",
             )
             .run(...args).lastInsertRowid,
         )
-      else {
-        const old = this.dirs().find((x) => x.id === d.id)
+        reconcileMounts(this.db, 'zspace', d.connectionId)
+        return id
+      } else {
         if (!old) throw new Error('极空间目录不存在')
-        if (old.path !== path || old.connectionId !== d.connectionId)
+        if (old.path !== path || old.connectionId !== d.connectionId) {
+          reconcileMounts(this.db, 'zspace', old.connectionId, old.id)
           this.db.prepare('DELETE FROM recording_locations WHERE directory_id=?').run(d.id)
+        }
         this.db
           .prepare(
-            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=? WHERE id=?',
+            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=?,group_id=? WHERE id=?',
           )
           .run(...args, d.id)
+        reconcileMounts(this.db, 'zspace', d.connectionId)
         return d.id
       }
     })()
   }
   deleteDir(id: number) {
-    if (!this.dirs().some((d) => d.id === id)) throw new Error('极空间目录不存在')
+    const dir = this.dirs().find((d) => d.id === id)
+    if (!dir) throw new Error('极空间目录不存在')
     this.db.transaction(() => {
+      reconcileMounts(this.db, 'zspace', dir.connectionId, id)
       this.db.prepare('DELETE FROM sync_rules WHERE source_dir_id=? OR target_dir_id=?').run(id, id)
       this.db.prepare('DELETE FROM recording_locations WHERE directory_id=?').run(id)
       this.db.prepare('DELETE FROM storage_directories WHERE id=?').run(id)

@@ -5,8 +5,11 @@ const id = z.number().int().positive()
 const label = z.string().trim().max(500)
 const idList = z.array(id).min(1).max(100000)
 const tagList = z.array(label.min(1)).max(100)
+export const libraryScope = z.object({ groupId: id.optional(), directoryId: id.optional() })
 export const recordingFilter = z.object({
-  directoryId: id.optional(),
+  ...libraryScope.shape,
+  folderPath: z.string().max(4096).optional(),
+  includeSubfolders: z.boolean().optional(),
   streamer: label.optional(),
   category: label.optional(),
   storage: z.enum(['local_only', 'synced', 'nas_only']).optional(),
@@ -43,7 +46,7 @@ export const batchAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('evict') }).strict(),
   z.object({ type: z.literal('delete'), mode: z.enum(['records', 'files']) }).strict(),
 ])
-export const batchPlan = z.object({ recordingIds: idList, action: batchAction }).strict()
+export const batchPlan = z.object({ recordingIds: idList, action: batchAction, groupId: id.optional() }).strict()
 const cleanupGroup = z
   .object({
     kind: z.enum(['exact', 'suspected', 'format_variant']),
@@ -51,24 +54,29 @@ const cleanupGroup = z
     deleteLocationIds: idList,
   })
   .strict()
-export const dedupePlan = z.object({ groups: z.array(cleanupGroup).min(1).max(10000) }).strict()
+export const dedupePlan = z.object({ groups: z.array(cleanupGroup).min(1).max(10000), groupId: id.optional() }).strict()
 const dedupePolicy = z.enum(['priority', 'prefer_zspace', 'prefer_local'])
 const readPolicy = z.enum(['priority', 'local_first', 'zspace_first'])
 export const policySchema = z.object({ dedupePolicy, readPolicy }).strict()
 export const managementInputs = {
+  libraryGroups: z.undefined(),
+  libraryCount: z.undefined(),
+  saveLibraryGroup: z.object({ id: id.optional(), name: label.min(1).max(80) }),
+  deleteLibraryGroup: id,
+  libraryFolders: libraryScope,
   directoryPriorities: z.undefined(),
   setDirectoryPriority: z.object({ id, priority: z.number().int().min(-1000000).max(1000000) }),
   libraryPolicies: z.undefined(),
   setLibraryPolicies: policySchema,
   librarySelect: recordingFilter,
-  libraryBatchPreview: idList,
+  libraryBatchPreview: z.union([idList, z.object({ recordingIds: idList, groupId: id.optional() })]),
   libraryBatch: batchPlan.extend({
     snapshot: z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
   }),
-  libraryDuplicates: z.undefined(),
+  libraryDuplicates: libraryScope.pick({ groupId: true }).optional(),
   libraryDedupe: dedupePlan,
 }
 export type DirectoryPriority = {
@@ -78,6 +86,17 @@ export type DirectoryPriority = {
   kind: 'local' | 'zspace'
   priority: number
   enabled: boolean
+  groupId: number | null
+  groupName: string | null
+}
+export type LibraryGroup = { id: number; name: string; directoryCount: number; recordingCount: number }
+export type LibraryFolder = {
+  directoryId: number
+  directoryName: string
+  kind: 'local' | 'zspace'
+  folderPath: string
+  directCount: number
+  totalCount: number
 }
 export type LibraryPolicies = z.infer<typeof policySchema>
 export type RecordingSelection = Pick<
@@ -127,6 +146,11 @@ export type BatchPreview = {
   recordings: RecordingSelection[]
 }
 export interface ManagementResults {
+  libraryGroups: LibraryGroup[]
+  libraryCount: number
+  saveLibraryGroup: number
+  deleteLibraryGroup: void
+  libraryFolders: LibraryFolder[]
   directoryPriorities: DirectoryPriority[]
   setDirectoryPriority: void
   libraryPolicies: LibraryPolicies

@@ -1,4 +1,6 @@
 import { DirectoryPriorities } from './Management'
+import { GroupField } from './LibraryGroups'
+import type { LibraryGroup } from '../../../shared/ipc/management'
 import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Job } from '../../../shared/ipc'
@@ -362,12 +364,16 @@ function BrowseFolders({
 export function NasDirectories({
   connections: servers,
   directories,
+  groups,
+  groupId,
   refresh,
   openSettings,
   inline = false,
 }: {
   connections: Connection[]
   directories: NasDir[]
+  groups: LibraryGroup[]
+  groupId?: number
   refresh: () => void
   openSettings?: () => void
   inline?: boolean
@@ -378,10 +384,11 @@ export function NasDirectories({
   const edit = (next?: NasDir) => {
     setSelected([])
     set(
-      next ?? {
+      next ? { ...next, groupId: next.groupId ?? undefined } : {
         name: '',
         path: '',
         connectionId: servers[0].id,
+        groupId,
         enabled: true,
         indexOnly: true,
         defaultStreamer: '',
@@ -442,6 +449,7 @@ export function NasDirectories({
             ))}
           </select>
         </label>
+        <GroupField groups={groups} value={draft.groupId} change={(groupId) => change({ groupId })} />
         <BrowseFolders
           key={draft.connectionId}
           connectionId={draft.connectionId}
@@ -503,6 +511,7 @@ export function NasDirectories({
           <div>
             <b>{d.name}</b>
             <small>
+              {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
               {servers.find((s) => s.id === d.connectionId)?.name} / {d.path || '根目录'} ·{' '}
               {d.enabled ? '启用' : '停用'}
             </small>
@@ -521,7 +530,7 @@ export function NasDirectories({
               disabled={busy}
               onClick={() =>
                 void act(async () => {
-                  await media('nasDirSave', { ...d, enabled: !d.enabled })
+                  await media('nasDirSave', { ...d, groupId: d.groupId ?? undefined, enabled: !d.enabled })
                   refresh()
                 })
               }
@@ -548,6 +557,7 @@ export function NasDirectories({
   )
 }
 export function NasSettings({ jobs }: { jobs: Job[] }) {
+  const [groups, setGroups] = useState<LibraryGroup[]>([])
   const [overview, setOverview] = useState<NasOverview>(),
     [local, setLocal] = useState<Directory[]>([]),
     [editingConnection, setConnection] = useState<Connection | 'new'>(),
@@ -557,11 +567,12 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
     revision = changedJobs(jobs, ['sync', 'pull'])
   useEffect(() => {
     let live = true
-    Promise.all([media('nasOverview', undefined), media('directories', undefined)]).then(
-      ([o, l]) => {
+    Promise.all([media('nasOverview', undefined), media('directories', undefined), media('libraryGroups', undefined)]).then(
+      ([o, l, groups]) => {
         if (live) {
           setOverview(o)
           setLocal(l)
+          setGroups(groups)
         }
       },
       (e) => {
@@ -661,6 +672,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
       <NasDirectories
         connections={overview.connections}
         directories={overview.directories}
+        groups={groups}
         refresh={refresh}
       />
       <div className="media-row">
