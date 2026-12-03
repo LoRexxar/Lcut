@@ -8,7 +8,7 @@ import { basename, dirname, extname, join, posix } from 'node:path'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
 import { Library, fingerprint, type AsrReadiness } from '../library'
-import { Storage, relPath, localPath, smbRoot } from './storage'
+import { Storage, relPath, localPath, smbMount } from './storage'
 import type { Entry } from '../../sidecars/rclone'
 
 type Dir = {
@@ -171,17 +171,15 @@ export class Sync {
       await body.cancel()
     }
     const connection = this.storage.connections().find((c) => c.id === dir.connectionId)!
-    const root =
-      connected.protocol === 'SMB'
-        ? smbRoot(connection).replaceAll('\\', '/').toLowerCase()
-        : connection.webdavUrl.replace(/\/+$/, '')
-    const full = [dir.path, file].filter(Boolean).join('/')
+    const smb = connected.protocol === 'SMB' ? smbMount(connection, dir.path) : undefined
+    const root = (smb ? smb.root.replaceAll('\\', '/').toLowerCase() : connection.webdavUrl).replace(/\/+$/, '')
+    const full = [smb ? smb.sub : dir.path, file].filter(Boolean).join('/')
     const identity = 'remote:' + root + '/' + full.normalize('NFC').toLowerCase()
     let localIdentity: string | null = null
     let fileId: string | null = null
-    if (connected.protocol === 'SMB') {
+    if (smb?.root) {
       try {
-        const path = await localPath(smbRoot(connection), full)
+        const path = await localPath(smb.root, full)
         localIdentity = 'local:' + (await realpath(path)).toLowerCase()
         const st = await lstat(path, { bigint: true })
         fileId = st.ino ? String(st.dev) + ':' + st.ino : null
@@ -277,22 +275,26 @@ export class Sync {
         (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path),
       )
     const prior = new Map(this.present(dirId).map((l) => [l.file, l]))
-    const fresh = files.filter((e) => {
-      const old = prior.get(relPath(e.Path))
-      return !old || old.mtime !== Date.parse(e.ModTime) || old.size !== e.Size
-    })
-    for (const e of fresh) {
-      this.observeNas(d, e)
-      if (requested) this.waitingFiles.get(d.id + '/' + relPath(e.Path))!.requested = true
-    }
+    let skipped = 0
+    const errors: string[] = []
     files.sort((a, b) => Date.parse(b.ModTime) - Date.parse(a.ModTime))
     for (const [i, e] of files.entries()) {
-      const file = relPath(e.Path),
-        key = dirId + '/' + file
-      const old = prior.get(file)
-      prior.delete(file)
-      if (this.waitingFiles.has(key)) await this.checkNas(dirId, file, false, s, fs)
-      else await this.indexNas(d, fs, e, old, s)
+      s.throwIfAborted()
+      try {
+        const file = relPath(e.Path), key = dirId + '/' + file
+        const old = prior.get(file)
+        prior.delete(file)
+        if (!old || old.mtime !== Date.parse(e.ModTime) || old.size !== e.Size) {
+          this.observeNas(d, e)
+          if (requested) this.waitingFiles.get(key)!.requested = true
+        }
+        if (this.waitingFiles.has(key)) await this.checkNas(dirId, file, false, s, fs)
+        else await this.indexNas(d, fs, e, old, s)
+      } catch (error) {
+        s.throwIfAborted()
+        skipped++
+        if (errors.length < 3) errors.push(e.Path + '：' + (error as Error).message)
+      }
       p(Math.floor(((i + 1) * 98) / files.length))
     }
     this.db.transaction(() => {
@@ -301,6 +303,7 @@ export class Sync {
           .prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?")
           .run(l.id)
     })()
+    if (skipped) return '已跳过 ' + skipped + ' 个暂不可索引的文件。' + errors.join('；')
   }
   private observeNas(d: ReturnType<Storage['dirs']>[number], e: Entry) {
     const file = relPath(e.Path),
@@ -325,6 +328,7 @@ export class Sync {
       v = this.waitingFiles.get(key)
     if (!v) throw new Error('录像已结束驻留')
     const d = this.storage.dirs().find((x) => x.id === id && x.enabled)
+    const scanning = !!fs
     if (!d) {
       this.clearWaiting(id)
       return
@@ -344,7 +348,7 @@ export class Sync {
         await stream.cancel()
       } catch (error) {
         s.throwIfAborted()
-        if (manual) throw new Error('远端录像暂不可读，继续驻留。' + String(error))
+        if (manual || scanning) throw new Error('远端录像暂不可读，继续驻留。' + (error as Error).message)
         return
       }
       const old = this.db
@@ -500,6 +504,7 @@ export class Sync {
     locationId: number,
     hydrate: boolean,
     signal = AbortSignal.timeout(12000),
+    reportError = false,
   ): Promise<RemoteSource | null> {
     const l = this.orderedLocations(id).find((l) => l.id === locationId && l.kind === 'zspace')
     if (!l) return null
@@ -507,9 +512,15 @@ export class Sync {
       const fs = await this.fs(this.dir(l.directoryId), signal)
       const file = relPath(l.file)
       const item = await this.rc.stat(fs, file, signal)
-      if (!item || item.IsDir || (l.size !== null && item.Size !== l.size)) return null
-      const stream = await this.rc.read(fs, file, signal, { start: 0, end: 0 })
-      await stream.cancel()
+      if (!item || item.IsDir || (l.size !== null && item.Size !== l.size))
+        throw new Error('远端录像已移动或仍在写入，请重新扫描目录')
+      try {
+        const stream = await this.rc.read(fs, file, signal, { start: 0, end: 0 })
+        await stream.cancel()
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!reportError) throw error
+      }
       const source: RemoteSource = {
         ...(await this.rc.streamAddress(fs, file)),
         file,
@@ -528,17 +539,24 @@ export class Sync {
         )
       return source
     } catch (error) {
+      if (reportError) throw error
       console.warn('远端副本不可读', l.dirName, (error as Error).message)
       return null
     }
   }
   async asrRemote(id: number, signal: AbortSignal) {
-    for (const l of this.orderedLocations(id)) {
+    const errors: string[] = []
+    for (const l of this.orderedLocations(id).filter((l) => l.kind === 'zspace')) {
       signal.throwIfAborted()
-      const source = await this.stream(id, l.id, false, signal)
-      if (source) return source
+      try {
+        const source = await this.stream(id, l.id, false, signal, true)
+        if (source) return source
+      } catch (error) {
+        signal.throwIfAborted()
+        errors.push(l.dirName + '：' + (error as Error).message)
+      }
     }
-    throw new Error('原片离线，请检查录像目录或极空间连接')
+    throw new Error(errors.join('；') || '原片离线，请检查录像目录或极空间连接')
   }
   async direct(id: number, hydrate = true, locationId?: number) {
     for (const l of this.orderedLocations(id).filter(
@@ -547,10 +565,10 @@ export class Sync {
       const d = this.storage.dirs().find((d) => d.id === l.directoryId && d.enabled),
         c = d && this.storage.connections().find((c) => c.id === d.connectionId)
       if (!d || !c || c.preferProtocol === 'webdav_only') continue
-      const root = smbRoot(c)
+      const { root, sub } = smbMount(c, d.path)
       if (!root) continue
       try {
-        const path = await localPath(root, [d.path, l.file].filter(Boolean).join('/')),
+        const path = await localPath(root, [sub, l.file].filter(Boolean).join('/')),
           st = await stat(path)
         if (!st.isFile() || st.size !== l.size) continue
         const r = this.record(id)

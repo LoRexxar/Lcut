@@ -1,6 +1,8 @@
-import { Segments } from '../ui'
+import { Pill, Segments } from '../ui'
 import { ModelPicker, useModelCatalog } from './ModelPicker'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createSaveQueue, useAutoSave } from '../autoSave'
+import { configChanges, fromConfig, type ConfigDraft } from './configDraft'
 import type { Job } from '../../../shared/ipc'
 import type { MediaConfig, ModelStatus, Params, MediaResults } from '../../../shared/ipc/media'
 import { media, changedJobs, useActions } from './common'
@@ -21,7 +23,9 @@ const engines = [
   ['cloud', '专用云端语音'],
 ] as const
 type Engine = (typeof engines)[number][0]
-function AsrTest({ engine }: { engine?: Params<'testAsr'> }) {
+const saveQueue = createSaveQueue()
+const incompleteText = '当前项尚未填写完整，补全后自动保存'
+function AsrTest({ engine, beforeTest }: { engine?: Params<'testAsr'>; beforeTest?: () => Promise<void> }) {
   const [busy, setBusy] = useState(false)
   const [result, show] = useState<MediaResults['testAsr']>()
   const [error, fail] = useState('')
@@ -30,6 +34,7 @@ function AsrTest({ engine }: { engine?: Params<'testAsr'> }) {
     show(undefined)
     fail('')
     try {
+      await beforeTest?.()
       show(await media('testAsr', engine))
     } catch (error) {
       fail((error as Error).message)
@@ -56,7 +61,7 @@ function AsrTest({ engine }: { engine?: Params<'testAsr'> }) {
     </div>
   )
 }
-type EndpointDraft = Params<'saveConfig'>['cloud']
+type EndpointDraft = ConfigDraft['cloud']
 function EndpointFields({
   label,
   setup,
@@ -64,13 +69,15 @@ function EndpointFields({
   hasKey,
   options,
   change,
+  incomplete,
 }: {
   label: string
   setup: string
   value: EndpointDraft
   hasKey: boolean
   options?: string[][]
-  change: (v: EndpointDraft) => void
+  change: (v: EndpointDraft, immediate?: boolean) => void
+  incomplete?: boolean
 }) {
   const preset = options?.find((p) => p[1] === value.baseUrl && p[2] === value.model)?.[0] ?? ''
   return (
@@ -84,8 +91,8 @@ function EndpointFields({
             value={preset}
             onChange={(e) => {
               const p = options.find((x) => x[0] === e.target.value)
-              if (p) change({ baseUrl: p[1], model: p[2] })
-              else change({ baseUrl: '', model: '' })
+              if (p) change({ baseUrl: p[1], model: p[2] }, true)
+              else change({ baseUrl: '', model: '' }, true)
             }}
           >
             <option value="">自定义兼容接口</option>
@@ -123,11 +130,12 @@ function EndpointFields({
           <input
             type="checkbox"
             checked={value.key === ''}
-            onChange={(e) => change({ ...value, key: e.target.checked ? '' : undefined })}
+            onChange={(e) => change({ ...value, key: e.target.checked ? '' : undefined }, true)}
           />
           清除已存密钥
         </label>
       )}
+      {incomplete && <small className="form-error">{incompleteText}</small>}
     </fieldset>
   )
 }
@@ -135,7 +143,12 @@ function EndpointFields({
 export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: () => void }) {
   const [model, setModel] = useState<ModelStatus>(),
     [config, setConfig] = useState<MediaConfig>(),
-    [draft, set] = useState<Params<'saveConfig'>>()
+    [draft, set] = useState<ConfigDraft>()
+  const current = useRef<ConfigDraft>(undefined)
+  const saved = useRef<MediaConfig>(undefined)
+  const previous = useRef<Params<'saveConfig'>>({})
+  const mounted = useRef(false)
+  const { schedule, flush, flushQuietly, saving, error } = useAutoSave(saveQueue)
   const [refresh, bump] = useState(0),
     { act, setNotice, busy } = useActions()
   const revision = changedJobs(jobs, ['model'])
@@ -154,12 +167,13 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
     }
   }, [refresh, revision])
   useEffect(() => {
+    mounted.current = true
     let live = true
-    void media('config', undefined).then(
+    void saveQueue.wait().then(() => media('config', undefined)).then(
       (c) => {
         if (live) {
-          setConfig(c)
-          set(c)
+          setConfig(saved.current = c)
+          set(current.current = fromConfig(c))
         }
       },
       (e) => {
@@ -168,8 +182,37 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
     )
     return () => {
       live = false
+      mounted.current = false
     }
-  }, [refresh])
+  }, [])
+  function change(update: Partial<ConfigDraft>, immediate = false) {
+    if (!current.current) return
+    set(current.current = { ...current.current, ...update })
+    schedule(async () => {
+      const { patch } = configChanges(current.current!, saved.current!, previous.current)
+      if (!Object.keys(patch).length) return
+      const result = await media('saveConfig', patch)
+      saved.current = result
+      previous.current = { ...previous.current, ...patch }
+      if (mounted.current) setConfig(result)
+    }, immediate)
+  }
+  const changes = draft && config ? configChanges(draft, config, previous.current) : undefined
+  const incomplete = changes?.incomplete ?? new Set<keyof ConfigDraft>()
+  const pendingSave = saving || !!(changes && Object.keys(changes.patch).length)
+  const saveStatus = (className?: string) => config && (
+    <span className={className} role="status">
+      <Pill tone={error ? 'bad' : incomplete.size ? 'warn' : 'neutral'}>
+        {error ? '保存失败' : pendingSave ? '正在保存…' : incomplete.size ? '有待补全项' : '已自动保存'}
+      </Pill>
+    </span>
+  )
+  async function beforeTest(kind?: 'audio' | 'cloud') {
+    await flush()
+    if (!current.current || !saved.current) return
+    const pending = configChanges(current.current, saved.current, previous.current).incomplete
+    if ((kind && pending.has(kind)) || pending.has('hotwords')) throw new Error(incompleteText)
+  }
   const [active, setActive] = useState<Engine>('offline')
   const [paused, setPaused] = useState(false)
   const modelCatalog = useModelCatalog()
@@ -196,9 +239,9 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
       ? '独立配置 · ' +
         config.audio.endpoint.model +
         (config.audio.endpoint.hasKey ? ' · 已存密钥' : ' · 未存密钥')
-      : piModel?.ready
+      : piModel?.ready && piModel.audio
         ? piModel.provider + ' / ' + piModel.id + ' · 已授权'
-        : piSelection ? '当前所选 pi 音频模型未授权' : 'pi 音频模型尚未选择'
+        : piSelection ? '所选 pi 音频模型不可用，请重新选择' : 'pi 音频模型尚未选择'
   const summary =
     active === 'offline'
       ? 'SenseVoice-Small INT8 · ' +
@@ -212,7 +255,7 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
   return (
     <div className="media-stack settings-extra">
       <section className="panel media-box media-stack" aria-label="当前生效语音识别引擎">
-        <h2>当前生效语音识别引擎</h2>
+        <div className="media-row"><h2>当前生效语音识别引擎</h2>{saveStatus()}</div>
         <Segments
           choices={engines}
           label="默认语音识别引擎"
@@ -300,20 +343,22 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
             value={task?.progress ?? (model.ready ? 100 : (100 * model.bytes) / model.total)}
           />
         )}
-        <AsrTest engine="offline" />
+        <AsrTest engine="offline" beforeTest={beforeTest} />
       </section>
       {draft && config && (
         <form
           className="panel media-box media-form"
+          noValidate
+          onBlur={flushQuietly}
           onSubmit={(e) => {
             e.preventDefault()
-            void act(async () => {
-              await media('saveConfig', draft)
-              bump((n) => n + 1)
-              setNotice('设置已保存')
-            })
+            flushQuietly()
           }}
         >
+          <div className="wide media-row">
+            {error && <small className="form-error">{error}</small>}
+            {saveStatus('media-save-status')}
+          </div>
           {audioDraft && (
             <section className="wide media-stack" aria-label="大模型语音识别">
               <h2>大模型语音识别</h2>
@@ -325,7 +370,7 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
                 ]}
                 label="语音大模型配置方式"
                 value={audioDraft.mode}
-                change={(mode) => set({ ...draft, audio: { ...audioDraft, mode } })}
+                change={(mode) => change({ audio: { ...audioDraft, mode } }, true)}
               />
               {audioDraft.mode === 'pi' ? (
                 <ModelPicker role="audio" label="音频模型" {...modelCatalog} onOpenAuth={openAuth} />
@@ -336,11 +381,11 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
                   value={audioDraft.endpoint}
                   hasKey={config.audio.endpoint.hasKey}
                   options={audioPresets}
-                  change={(endpoint) => set({ ...draft, audio: { ...audioDraft, endpoint } })}
+                  incomplete={incomplete.has('audio')}
+                  change={(endpoint, immediate) => change({ audio: { ...audioDraft, endpoint } }, immediate)}
                 />
               )}
-              <small>测试使用已保存的配置。</small>
-              <AsrTest key={'llm' + refresh} engine="llm" />
+              <AsrTest engine="llm" beforeTest={() => beforeTest('audio')} />
             </section>
           )}
           <section className="wide media-stack" aria-label="专用云端语音">
@@ -350,27 +395,29 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
               value={draft.cloud}
               hasKey={config.cloud.hasKey}
               options={presets}
-              change={(cloud) => set({ ...draft, cloud })}
+              incomplete={incomplete.has('cloud')}
+              change={(cloud, immediate) => change({ cloud }, immediate)}
             />
-            <AsrTest key={'cloud' + refresh} engine="cloud" />
+            <AsrTest engine="cloud" beforeTest={() => beforeTest('cloud')} />
           </section>
           <EndpointFields
             label="语义向量服务"
             setup="字幕语块会发送到此服务建立索引。"
             value={draft.embedding}
             hasKey={config.embedding.hasKey}
-            change={(embedding) => set({ ...draft, embedding })}
+            incomplete={incomplete.has('embedding')}
+            change={(embedding, immediate) => change({ embedding }, immediate)}
           />
           <label>
             录像写入静默窗口（秒）
             <input
-              required
               type="number"
               min="1"
               max="3600"
               value={draft.quietSeconds}
-              onChange={(e) => set({ ...draft, quietSeconds: Number(e.target.value) })}
+              onChange={(e) => change({ quietSeconds: e.target.value })}
             />
+            {incomplete.has('quietSeconds') && <small className="form-error">{incompleteText}</small>}
           </label>
           <label className="wide">
             转写纠偏词典
@@ -378,12 +425,13 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
               rows={4}
               placeholder="每行一条：原词 => 替换词"
               value={draft.hotwords}
-              onChange={(e) => set({ ...draft, hotwords: e.target.value })}
+              onChange={(e) => change({ hotwords: e.target.value })}
             />
+            {incomplete.has('hotwords') && <small className="form-error">{incompleteText}</small>}
           </label>
           <div className="buttons wide">
-            <button disabled={busy} className="primary">
-              保存模型与转写设置
+            <button disabled={saving || busy} className="primary">
+              立即保存
             </button>
             <button
               type="button"

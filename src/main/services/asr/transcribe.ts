@@ -144,16 +144,28 @@ export class Transcriber {
     const extract = (args: string[]) =>
       this.tools.run(
         'ffmpeg',
-        ['-nostdin', '-v', 'error', '-y', ...args, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'flac', audio],
+        ['-nostdin', '-v', 'error', '-y', ...args, '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'flac', audio],
         24 * 3600 * 1000,
         signal,
       )
     try {
       try {
-        await extract(['-headers', 'Authorization: ' + remote.authorization + '\r\n', '-i', remote.url])
-      } catch {
+        await extract([
+          '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+          '-rw_timeout', '60000000',
+          '-headers', 'Authorization: ' + remote.authorization + '\r\n', '-i', remote.url,
+        ])
+      } catch (streamError) {
         signal.throwIfAborted()
-        await extract(['-i', await remote.cache(temp, signal)])
+        try {
+          const cached = await remote.cache(temp, signal)
+          await extract(['-i', cached])
+          await rm(cached, { force: true })
+        } catch (cacheError) {
+          signal.throwIfAborted()
+          throw new Error('远端流抽音失败：' + this.extractError(streamError, remote.authorization) +
+            '；缓存回退失败：' + this.extractError(cacheError))
+        }
       }
       const duration = Math.round(
         1000 *
@@ -172,8 +184,14 @@ export class Transcriber {
       onDuration(duration)
       return await this.run(audio, duration, engine, progress, signal, denoise)
     } finally {
-      await rm(temp, { recursive: true, force: true })
+      await rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
     }
+  }
+  private extractError(error: unknown, authorization?: string) {
+    const child = error as { stderr?: string; signal?: string; message?: string }
+    const detail = child.stderr?.trim() || (child.signal ? 'FFmpeg 读取超时或进程中止' : child.message || String(error))
+    const text = authorization ? detail.replaceAll(authorization, '***') : detail
+    return /matches no streams|does not contain any stream/i.test(text) ? '录像缺少音轨。' + text : text
   }
   async run(
     file: string,
@@ -183,6 +201,14 @@ export class Transcriber {
     signal: AbortSignal,
     denoise?: Denoise,
   ) {
+    if (!(duration > 0)) {
+      const seconds = await this.tools.run(
+        'ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file],
+        60_000, signal,
+      )
+      duration = Math.round(Number(seconds.trim()) * 1000)
+      if (!(duration > 0)) throw new Error('无法确定录像时长')
+    }
     const config = this.settings.read()
     if (engine === 'offline' && !(await this.model.status()).ready)
       throw new Error('请先在设置中下载离线模型')

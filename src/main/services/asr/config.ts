@@ -1,6 +1,7 @@
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
 import type { MediaConfig, Params } from '../../../shared/ipc/media'
+import { hotwordRules } from '../../../shared/ipc/media'
 
 type Service = 'cloud' | 'embedding'
 type Saved = Omit<MediaConfig, Service | 'audio'> &
@@ -40,14 +41,16 @@ export class MediaSettings {
   }
   save(input: Params<'saveConfig'>) {
     const old = this.read()
-    for (const line of input.hotwords.split(/\r?\n/).filter((line) => line.trim())) {
-      if (line.indexOf('=>') < 1 || !line.split('=>')[0].trim())
-        throw new Error('纠偏词典每行使用「原词 => 替换词」')
+    const next: Saved = {
+      ...old,
+      hotwords: input.hotwords === undefined ? old.hotwords : hotwordRules.parse(input.hotwords),
+      quietSeconds: input.quietSeconds ?? old.quietSeconds,
     }
-    const next: Saved = { ...input, audio: old.audio }
     this.db.transaction(() => {
       for (const kind of ['cloud', 'embedding'] as const) {
-        const { baseUrl, model, key } = input[kind]
+        const service = input[kind]
+        if (!service) continue
+        const { baseUrl, model, key } = service
         if (!!baseUrl !== !!model) throw new Error('请同时填写服务地址与模型名')
         next[kind] = { baseUrl: baseUrl.replace(/\/+$/, ''), model }
         if (key) this.vault.set('media.' + kind, key)

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowDownToLine, ExternalLink, LoaderCircle, RotateCw } from 'lucide-react'
-import type { Desktop, UpdateState, Settings, ProxyPreferences } from '../../shared/ipc'
+import { proxySchema, type Desktop, type UpdateState, type Settings, type ProxyPreferences } from '../../shared/ipc'
 import { notify, Pill } from './ui'
+import { createSaveQueue, useAutoSave } from './autoSave'
 
 const labels: Record<UpdateState['status'], string> = {
   idle: '尚未检查',
@@ -36,6 +37,7 @@ export function useUpdateState(api: Desktop) {
   return state
 }
 
+const proxyQueue = createSaveQueue()
 function UpdateProxy({
   api,
   settings,
@@ -51,20 +53,40 @@ function UpdateProxy({
   })
   const [busy, setBusy] = useState(false)
   const [feedback, show] = useState<{ text: string; failed: boolean }>()
-  const changed = draft.proxyMode !== settings.proxyMode || draft.proxyUrl !== settings.proxyUrl
-  async function act(test: boolean) {
+  const current = useRef(draft)
+  const saved = useRef<ProxyPreferences>(draft)
+  const edited = useRef(false)
+  const { schedule, flush, flushQuietly, saving, error } = useAutoSave(proxyQueue)
+  useEffect(() => {
+    saved.current = { proxyMode: settings.proxyMode, proxyUrl: settings.proxyUrl }
+    if (!edited.current) set(current.current = saved.current)
+  }, [settings.proxyMode, settings.proxyUrl])
+  const validated = proxySchema.safeParse(draft)
+  const incomplete = !validated.success
+  const pendingSave = saving || (validated.success && (validated.data.proxyMode !== settings.proxyMode ||
+    validated.data.proxyUrl !== settings.proxyUrl))
+  function change(next: ProxyPreferences, immediate = false) {
+    edited.current = true
+    set(current.current = next)
+    show(undefined)
+    schedule(async () => {
+      const next = current.current
+      const parsed = proxySchema.safeParse(next.proxyMode === 'custom' ? next : { ...next, proxyUrl: saved.current.proxyUrl })
+      if (!parsed.success) return
+      if (parsed.data.proxyMode === saved.current.proxyMode && parsed.data.proxyUrl === saved.current.proxyUrl) return
+      const updated = await api.setProxy(parsed.data)
+      saved.current = { proxyMode: updated.proxyMode, proxyUrl: updated.proxyUrl }
+      onSave(updated)
+    }, immediate)
+  }
+  async function test() {
     setBusy(true)
     show(undefined)
     try {
-      if (test) {
-        const result = await api.testUpdateConnection()
-        show({ text: '更新源连通 · ' + result.route + ' · ' + result.durationMs + ' 毫秒', failed: false })
-      } else {
-        const saved = await api.setProxy(draft)
-        set({ proxyMode: saved.proxyMode, proxyUrl: saved.proxyUrl })
-        onSave(saved)
-        show({ text: '代理已保存并生效', failed: false })
-      }
+      await flush()
+      if (incomplete) throw new Error('请填写有效的自定义代理地址')
+      const result = await api.testUpdateConnection()
+      show({ text: '更新源连通 · ' + result.route + ' · ' + result.durationMs + ' 毫秒', failed: false })
     } catch (error) {
       show({ text: (error as Error).message, failed: true })
     } finally {
@@ -76,20 +98,20 @@ function UpdateProxy({
       className="row update-proxy"
       onSubmit={(e) => {
         e.preventDefault()
-        void act(false)
+        flushQuietly()
       }}
     >
       <div>
         <b>更新代理</b>
-        <small>保存后立即生效。连通性测试使用已保存的代理访问 GitHub Releases。</small>
+        <small>连通性测试访问 GitHub Releases。</small>
         <div className="inline">
           <select
             aria-label="代理模式"
             value={draft.proxyMode}
             disabled={busy}
             onChange={(e) => {
-              show(undefined)
-              set({ ...draft, proxyMode: e.target.value as ProxyPreferences['proxyMode'] })
+              const proxyMode = e.target.value as ProxyPreferences['proxyMode']
+              change({ ...draft, proxyMode, proxyUrl: proxyMode === 'custom' ? draft.proxyUrl : saved.current.proxyUrl }, true)
             }}
           >
             <option value="system">跟随系统</option>
@@ -100,16 +122,16 @@ function UpdateProxy({
             <input
               aria-label="代理地址"
               placeholder="http://127.0.0.1:7897"
-              required
               disabled={busy}
               value={draft.proxyUrl}
-              onChange={(e) => {
-                show(undefined)
-                set({ ...draft, proxyUrl: e.target.value })
-              }}
+              onChange={(e) => change({ ...draft, proxyUrl: e.target.value })}
+              onBlur={flushQuietly}
             />
           )}
         </div>
+        <small role="status" className={error || incomplete ? 'update-error' : undefined}>
+          {error || (pendingSave ? '正在保存…' : incomplete ? '填写有效的代理地址后自动保存' : '已自动保存')}
+        </small>
         {feedback && (
           <small role="status" className={feedback.failed ? 'update-error' : undefined}>
             {feedback.text}
@@ -117,8 +139,7 @@ function UpdateProxy({
         )}
       </div>
       <div className="buttons">
-        <button disabled={busy || !changed}>保存代理</button>
-        <button type="button" disabled={busy || changed} onClick={() => void act(true)}>
+        <button type="button" disabled={busy || incomplete} onClick={() => void test()}>
           {busy ? '处理中…' : '测试更新连通性'}
         </button>
       </div>

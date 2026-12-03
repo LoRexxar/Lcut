@@ -811,6 +811,7 @@ legend {
 .nas-folders button { justify-content: space-between; }
 
 .asr-test { display:grid; gap:5px; justify-items:start; }
+.media-save-status { margin-left: auto; }
 .asr-test-result { border-left:2px solid var(--accent); padding:7px 10px; background:var(--accent-bg); }
 .asr-test-result p { margin:4px 0 0; }
 

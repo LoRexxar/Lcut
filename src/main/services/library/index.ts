@@ -543,7 +543,7 @@ export class Library {
     const result = await this.pick(id, hydrate, false)
     return typeof result === 'string' ? result : null
   }
-  async pick(id: number, hydrate = true, stream = true): Promise<Source | null> {
+  async pick(id: number, hydrate = true, stream = true, localOnly = false): Promise<Source | null> {
     for (const v of this.residents.values()) if (v.partial === id) return v.path
     const { readPolicy } = libraryPolicies(this.db)
     const rows = this.db
@@ -565,6 +565,7 @@ export class Library {
     }[]
     for (const r of rows) {
       if (r.kind === 'zspace') {
+        if (localOnly) continue
         const path = await this.nas?.source(id, hydrate, r.id)
         if (path) return path
         const remote = stream && (await this.nas?.stream?.(id, r.id, hydrate))

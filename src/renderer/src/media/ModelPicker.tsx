@@ -55,7 +55,7 @@ export function ModelPicker({
   const term = query.trim().toLowerCase()
   const choices = open ? available.filter((m) => (m.provider + ' ' + m.name + ' ' + m.id).toLowerCase().includes(term)) : []
   const active = catalog?.models.find((m) => m.provider === selected?.provider && m.id === selected.id)
-  const unavailable = Boolean(selected && !active?.ready)
+  const unavailable = Boolean(selected && (!active?.ready || (role === 'audio' && !active.audio)))
   const choose = (model: Catalog['selection']['chat'], thinking?: Catalog['thinking']) =>
     act(async () => {
       await media('aiChoose', { role, model, thinking })
@@ -79,7 +79,7 @@ export function ModelPicker({
         }}
       >
         {label} ·{' '}
-        {unavailable ? '当前所选未授权' : selected?.id ||
+        {unavailable ? (role === 'audio' ? '所选音频模型不可用，请重新选择' : '当前所选模型不可用') : selected?.id ||
           (role === 'background' ? '跟随主模型' : role === 'chat' ? '自动选择已就绪模型' : '选择模型')}{' '}
         ▾
       </button>

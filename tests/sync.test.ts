@@ -189,6 +189,18 @@ test('真实 WebDAV 回退、备份校验、冷释放和缓存拉回，取消限
     )
     assert.match(lines.map((x) => x.text).join(''), /早上.*下午/)
     assert.deepEqual(await readdir(join(root, 'asr-tmp')), [])
+    let cached = 0
+    const fallback = await asr.runRemote({
+      ...remoteSource,
+      authorization: 'Basic invalid',
+      cache: (dir, signal) => {
+        cached++
+        return remoteSource.cache(dir, signal)
+      },
+    }, 'offline', () => {}, s, () => {})
+    assert.equal(cached, 1)
+    assert.match(fallback.map((x) => x.text).join(''), /早上.*下午/)
+    assert.deepEqual(await readdir(join(root, 'asr-tmp')), [])
 
     assert.ok(
       db
@@ -259,7 +271,7 @@ test('盘符直读按需探测，双向规则只补齐各自缺少的录像', as
   const root = await mkdtemp(join(tmpdir(), 'lcut-mounted-')),
     local = join(root, '本地'),
     share = join(root, '已挂载共享')
-  await Promise.all([mkdir(join(local, '子目录'), { recursive: true }), mkdir(share)])
+  await Promise.all([mkdir(join(local, '子目录'), { recursive: true }), mkdir(join(share, '节目'), { recursive: true })])
   const rc = new Rclone(resolve('resources/bin')),
     tools = new SidecarManager(resolve('resources/bin')),
     db = openDatabase(':memory:', resolve('resources/migrations')).sqlite
@@ -272,6 +284,9 @@ test('盘符直读按需探测，双向规则只补齐各自缺少的录像', as
       webdavUrl: '',
       preferProtocol: 'smb_only',
     })
+    const [connection] = storage.connections()
+    assert.deepEqual(await storage.discoverShares(connection), [{ name: '节目', path: '节目' }])
+    assert.deepEqual(await storage.browse(nas, ''), [{ name: '节目', path: '节目' }])
     storage.saveDir({
       name: '原片库',
       connectionId: nas,
@@ -330,7 +345,16 @@ test('盘符直读按需探测，双向规则只补齐各自缺少的录像', as
       'libx264',
       source,
     ])
-    await sync.run({ action: 'scan', id: dir.id }, () => {}, s)
+    const list = rc.list.bind(rc)
+    rc.list = async (path, recursive, signal) => {
+      const rows = await list(path, recursive, signal)
+      return path === share.replaceAll('\\', '/') && recursive ? [
+        { Path: '../不可索引.mp4', Size: 1, IsDir: false, ModTime: new Date().toISOString() }, ...rows,
+      ] : rows
+    }
+    const warning = await sync.run({ action: 'scan', id: dir.id }, () => {}, s)
+    rc.list = list
+    assert.match(warning ?? '', /已跳过 1 个.*不可索引\.mp4/)
     const [r] = lib.list({})
     assert.equal(r.syncStatus, 'nas_only')
     assert.equal(db.prepare('SELECT fast_fingerprint FROM recordings').pluck().get(), null)

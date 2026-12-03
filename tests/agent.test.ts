@@ -12,6 +12,7 @@ import { Subtitles } from '../src/main/services/asr/subtitles'
 import { modelEndpoint } from './agent-provider'
 import { readyModels } from '../src/renderer/src/media/modelChoices'
 import { HighlightSkills } from '../src/main/services/agent/skills'
+import { AgentSettings } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 
 test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
@@ -123,14 +124,44 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
             api: 'openai-completions',
             models: ['chat', 'cheap', 'test-audio'].map((id) => ({ id })),
           },
+          'fixture-expired': {
+            baseUrl: http.url, api: 'openai-completions', models: [{ id: 'chat' }],
+          },
         },
       }),
     )
     await writeFile(
       join(pi, 'auth.json'),
-      JSON.stringify({ fixture: { type: 'api_key', key: 'fixture-key' } }),
+      JSON.stringify({
+        fixture: { type: 'api_key', key: 'fixture-key' },
+        'fixture-expired': { type: 'api_key', key: 'expired-fixture-key' },
+      }),
     )
     const c = await m.aiCatalog(undefined)
+    const formerAudio = c.models.find((x) => x.provider === 'opencode' && x.id.includes('gemini'))
+    assert.ok(formerAudio)
+    assert.ok(c.models.filter((x) => /^opencode/.test(x.provider) && x.id.includes('gemini')).every((x) => !x.audio))
+    db.prepare("INSERT INTO media_settings(key,value) VALUES('pi.selection',?)").run(JSON.stringify({
+      selection: { chat: null, background: null, audio: { provider: formerAudio.provider, id: formerAudio.id } },
+      thinking: 'off',
+    }))
+    assert.equal((await m.asrModel(undefined))?.ready, false)
+    await assert.rejects(async () => m.testAsr('llm'), /请选择有效且已授权的音频模型/)
+    const good = await m.aiTestProvider('fixture')
+    assert.equal(good.ok, true, good.message)
+    assert.equal(good.model, 'chat')
+    const expired = await m.aiTestProvider('fixture-expired')
+    assert.equal(expired.ok, false)
+    assert.match(expired.message, /401.*Fixture key expired/s)
+    await m.aiDisableProvider({ provider: 'fixture', disabled: true })
+    const filtered = await m.aiCatalog(undefined)
+    assert.equal(filtered.providers.find((p) => p.id === 'fixture')?.disabled, true)
+    assert.ok(!readyModels(filtered.models, 'chat').some((x) => x.provider === 'fixture'))
+    const reopened = new AgentSettings(db, { get: () => undefined, set() {}, remove() {} })
+    const fallback = await reopened.agent('chat', '')
+    assert.notEqual(fallback.state.model?.provider, 'fixture')
+    await reopened.stop()
+    await m.aiDisableProvider({ provider: 'fixture', disabled: false })
     assert.deepEqual(
       c.models
         .filter((x) => x.provider === 'fixture' && x.ready)

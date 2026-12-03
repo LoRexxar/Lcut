@@ -31,7 +31,15 @@ export async function modelEndpoint() {
       name = '',
       args: unknown,
       step = ''
-    if (model === 'test-audio') {
+    if (prompt === '回复 OK。') {
+      if (req.headers.authorization === 'Bearer expired-fixture-key') {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'Fixture key expired' } }))
+        return
+      }
+      step = 'probe'
+      answer = 'OK'
+    } else if (model === 'test-audio') {
       const part = content.find((x: { type: string }) => x.type === 'input_audio')
       if (
         Buffer.from(part.input_audio.data, 'base64').toString('ascii', 0, 4) !== 'RIFF' ||
@@ -176,7 +184,7 @@ export async function modelEndpoint() {
         step = 'done'
       }
     }
-    calls.push({ model, tools: names, step })
+    if (step !== 'probe') calls.push({ model, tools: names, step })
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
     const chunk = (delta: unknown, finish_reason: string | null = null) =>
       res.write(

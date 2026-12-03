@@ -15,6 +15,7 @@ import { Subtitles, correctText, parseSubtitles, formatSubtitles } from '../src/
 import { SubtitleSearch } from '../src/main/services/search'
 import { ModelManager } from '../src/main/services/asr/model'
 import { Transcriber } from '../src/main/services/asr/transcribe'
+import { configChanges, fromConfig } from '../src/renderer/src/media/configDraft'
 
 const signal = new AbortController().signal
 const config = () => ({
@@ -26,6 +27,28 @@ const config = () => ({
 const vault = { get: () => undefined, set: () => {}, remove: () => {} }
 const tools = () => new SidecarManager(resolve('resources/bin'))
 const migrations = resolve('resources/migrations')
+
+test('热保存只落盘有效改动，保留待补全服务原有配置', () => {
+  const db = openDatabase(':memory:', migrations).sqlite
+  try {
+    const settings = new MediaSettings(db, vault)
+    settings.save({ cloud: { baseUrl: 'https://asr.example/v1', model: 'sensevoice' } })
+    const saved = settings.public()
+    const draft = fromConfig(saved)
+    draft.cloud.baseUrl = 'https://'
+    draft.quietSeconds = '43'
+    draft.hotwords = '正在输入'
+    const { patch, incomplete } = configChanges(draft, saved)
+    assert.deepEqual(patch, { quietSeconds: 43 })
+    assert.deepEqual([...incomplete], ['cloud', 'hotwords'])
+    settings.save(patch)
+    assert.deepEqual(settings.read().cloud, { baseUrl: 'https://asr.example/v1', model: 'sensevoice' })
+    assert.equal(settings.read().quietSeconds, 43)
+    assert.equal(draft.cloud.baseUrl, 'https://')
+  } finally {
+    db.close()
+  }
+})
 
 test('两个目录的同一录像经过静默守卫后共用资产，移除目录保留资产', async () => {
   const root = await fs.mkdtemp(join(tmpdir(), 'lcut-library-')),

@@ -1,13 +1,13 @@
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
-import type { Connection, NasDir, Rule, Location, NasInput, NasDiagnostic } from '../../../shared/ipc/nas'
+import { smbServerRoot, type Connection, type NasDir, type Rule, type Location, type NasInput, type NasDiagnostic } from '../../../shared/ipc/nas'
 import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import { realpath, lstat } from 'node:fs/promises'
 import type { Rclone } from '../../sidecars/rclone'
 
 export function relPath(input: string) {
   const path = input.replaceAll('\\', '/').replace(/\/$/, '')
-  if (!path && !input.startsWith('/')) return ''
+  if (!input) return ''
   if (
     path
       .split('/')
@@ -56,6 +56,11 @@ export function smbRoot(c: Pick<Connection, 'smbHost' | 'smbShare'>) {
   if (win32.isAbsolute(c.smbHost)) return join(c.smbHost, relPath(c.smbShare))
   return c.smbHost && c.smbShare ? '\\\\' + c.smbHost + '\\' + relPath(c.smbShare).replaceAll('/', '\\') : ''
 }
+export function smbMount(c: Connection, path: string) {
+  if (!smbServerRoot(c)) return { root: smbRoot(c), sub: path }
+  const [share, ...rest] = relPath(path).split('/')
+  return { root: smbRoot({ ...c, smbShare: share }), sub: rest.join('/') }
+}
 export class Storage {
   constructor(
     readonly db: Store['sqlite'],
@@ -89,13 +94,16 @@ export class Storage {
   saveConnection(c: NasInput<'nasSave'>) {
     const before = c.id && this.connectionRows().find((x) => x.id === c.id)
     if (c.id && !before) throw new Error('实例不存在')
-    const root = smbRoot(c)
+    const root = smbRoot(c) || smbServerRoot(c)
     if (
       (c.preferProtocol === 'smb_only' && !root) ||
       (c.preferProtocol === 'webdav_only' && !c.webdavUrl) ||
       (!root && !c.webdavUrl)
     )
       throw new Error('请配置策略所需的 SMB 或 WebDAV 地址')
+    if (c.id && c.preferProtocol !== 'webdav_only' && smbServerRoot(c) &&
+      this.dirs().some((d) => d.connectionId === c.id && !d.path))
+      throw new Error('此实例已挂载根目录，请先为该目录指定 SMB 共享名')
     return this.db.transaction(() => {
       const id =
         c.id ??
@@ -144,6 +152,10 @@ export class Storage {
   saveDir(d: NasInput<'nasDirSave'>) {
     const path = relPath(d.path),
       args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled]
+    const c = this.connectionRows().find((x) => x.id === d.connectionId)
+    if (!c) throw new Error('极空间实例不存在')
+    if (c.preferProtocol !== 'webdav_only' && smbServerRoot(c) && !path)
+      throw new Error('请先选择一个 SMB 共享根或其子目录')
     if (
       this.dirs().some(
         (x) =>
@@ -252,43 +264,50 @@ export class Storage {
       fs = await this.rc.remote('webdav', { url: c.webdavUrl, vendor: 'other', ...config })
     } else {
       const root = smbRoot(c)
-      const unc = /^\\\\([^\\]+)\\(.+)$/.exec(root)
+      const unc = /^\\\\([^\\]+)\\(.+)$/.exec(win32.normalize(root))
+      const useRemote = smbServerRoot(c) || (unc && (config.user || config.pass ||
+        (!win32.isAbsolute(c.smbHost) && !win32.isAbsolute(c.smbShare))))
+      const address = smbServerRoot(c) ? c.smbHost : unc?.[1]
+      const endpoint = address && /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(address)
+      const network: Record<string, string> = {
+        host: (endpoint?.[1] ?? address ?? '').replace(/^\[|\]$/g, ''),
+        port: endpoint?.[2] ?? '445',
+      }
       fs =
-        unc && (config.user || config.pass || (!win32.isAbsolute(c.smbHost) && !win32.isAbsolute(c.smbShare)))
-          ? (await this.rc.remote('smb', { host: unc[1], ...config })) + unc[2].replaceAll('\\', '/')
+        useRemote
+          ? (await this.rc.remote('smb', { ...network, ...config })) + (unc?.[2].replaceAll('\\', '/') ?? '')
           : root.replaceAll('\\', '/')
     }
     if (path) fs += (/[:/]$/.test(fs) ? '' : '/') + path
-    const item = await this.rc.stat(fs, '', signal)
-    if (!item?.IsDir) throw new Error('目录不存在或不可读')
     return { fs, listing: await this.rc.list(fs, false, signal) }
   }
 
   private configured(c: Pick<Connection, 'smbHost' | 'smbShare' | 'webdavUrl'>): NasDiagnostic['protocol'][] {
     const protocols: NasDiagnostic['protocol'][] = []
-    if (smbRoot(c)) protocols.push('SMB')
+    if (smbRoot(c) || smbServerRoot(c)) protocols.push('SMB')
     if (c.webdavUrl) protocols.push('WebDAV')
     return protocols
   }
 
   async testDraft(c: NasInput<'nasTestDraft'>): Promise<NasDiagnostic[]> {
     const protocols = this.configured(c)
-    if (!protocols.length) throw new Error('请填写 SMB 主机和共享目录、映射盘或 WebDAV 地址')
+    if (!protocols.length) throw new Error('请填写 SMB 主机、映射盘或 WebDAV 地址')
     const cred = this.mergeCredentials(c)
     return Promise.all(
       protocols.map(async (protocol) => {
         try {
-          await this.open(c, protocol, cred, '', AbortSignal.timeout(12_000))
-          return { protocol, ok: true, message: '连通，目录可读' }
+          const { listing } = await this.open(c, protocol, cred, '', AbortSignal.timeout(15_000))
+          const folders = protocol === 'SMB' && !c.smbShare ? this.folders('', listing) : undefined
+          return { protocol, ok: true, message: folders ? '连通，发现 ' + folders.length + ' 个目录' : '连通，目录可读', folders }
         } catch (error) {
           const message = (error as Error).message
           return {
             protocol,
             ok: false,
-            message: /401|unauthori[sz]ed|logon.failure/i.test(message)
+            message: /401|unauthori[sz]ed|logon.failure|access.denied/i.test(message)
               ? '账号或密码错误（' + message + '）'
               : /aborted|timeout/i.test(message)
-                ? '连接超时，请核对地址和网络'
+                ? '连接超时，请核对地址和网络（' + message + '）'
                 : message,
           }
         }
@@ -296,7 +315,7 @@ export class Storage {
     )
   }
 
-  private async openSaved(id: number, path: string, signal?: AbortSignal) {
+  private async openSaved(id: number, path: string, signal?: AbortSignal, connect = false) {
     const c = this.connectionRows().find((x) => x.id === id)
     if (!c) throw new Error('极空间实例不存在')
     const cred = this.credentials(id)
@@ -309,7 +328,11 @@ export class Storage {
         continue
       signal?.throwIfAborted()
       try {
-        return { ...(await this.open(c, protocol, cred, path, signal)), protocol }
+        const root = connect ? (protocol === 'SMB' && smbServerRoot(c) ? path.split('/')[0] : '') : path
+        const remainder = connect ? (root ? path.split('/').slice(1).join('/') : path) : ''
+        const opened = await this.open(c, protocol, cred, root, signal)
+        const fs = remainder ? opened.fs + (/[:/]$/.test(opened.fs) ? '' : '/') + remainder : opened.fs
+        return { ...opened, fs, protocol }
       } catch (error) {
         signal?.throwIfAborted()
         diagnostics.push(protocol + '：' + (error as Error).message)
@@ -319,13 +342,24 @@ export class Storage {
   }
 
   async connect(id: number, sub: string, signal?: AbortSignal) {
-    const { fs, protocol } = await this.openSaved(id, '', signal)
-    return { fs: sub ? fs + (/[:/]$/.test(fs) ? '' : '/') + relPath(sub) : fs, protocol }
+    const { fs, protocol } = await this.openSaved(id, relPath(sub), signal, true)
+    return { fs, protocol }
   }
 
   async browse(id: number, path: string) {
     const directory = relPath(path)
     const { listing } = await this.openSaved(id, directory, AbortSignal.timeout(15_000))
+    return this.folders(directory, listing)
+  }
+
+  async discoverShares(c: NasInput<'nasDiscoverShares'>) {
+    const root = { ...c, smbShare: !c.smbHost || win32.isAbsolute(c.smbShare) || /^[a-z]:$/i.test(c.smbShare) ? c.smbShare : '' }
+    if (!this.configured(root).includes('SMB')) throw new Error('请填写 SMB 主机、完整 UNC 路径或映射盘')
+    const { listing } = await this.open(root, 'SMB', this.mergeCredentials(c), '', AbortSignal.timeout(15_000))
+    return this.folders('', listing)
+  }
+
+  private folders(directory: string, listing: Awaited<ReturnType<Rclone['list']>>) {
     return listing
       .filter((entry) => entry.IsDir)
       .map((entry) => ({

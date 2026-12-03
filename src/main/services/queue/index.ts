@@ -5,7 +5,7 @@ import { jobs } from '../../db/schema'
 type Job = typeof jobs.$inferSelect
 type Handler = {
   concurrency: number
-  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal) => Promise<void>
+  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal) => Promise<void | string>
 }
 
 export class ManualJobError extends Error {}
@@ -177,9 +177,10 @@ export class JobQueue {
   private async execute(job: Job, handler: Handler) {
     const controller = this.controllers.get(job.id)!
     const signal = AbortSignal.any([controller.signal, this.stopSignal.signal])
+    let warning: void | string
     try {
       signal.throwIfAborted()
-      await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
+      warning = await handler.run(job, (progress) => this.update(job.id, { progress }), signal)
       // 平台回执已持久化后，迟到的取消不能覆盖成功状态。
       if (job.type !== 'publish') signal.throwIfAborted()
     } catch (error) {
@@ -196,7 +197,7 @@ export class JobQueue {
       }
       return
     }
-    this.update(job.id, { status: 'succeeded', progress: 100, lastError: null })
+    this.update(job.id, { status: 'succeeded', progress: 100, lastError: warning || null })
   }
 
   completeReviewed(id: number) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { Catalog, ProviderLogin } from '../../../shared/ipc/agent'
+import type { Catalog, ProviderLogin, ProviderTest } from '../../../shared/ipc/agent'
 import { notify, Pill } from '../ui'
 import { media, useActions } from './common'
 
@@ -9,6 +9,14 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
   const { act, busy, setNotice } = useActions()
   const [login, state] = useState<ProviderLogin | null>(null),
     [answer, respond] = useState('')
+  const [diagnostic, showDiagnostic] = useState<ProviderTest>()
+  const [started, setStarted] = useState<number>()
+  const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    if (started === undefined) return
+    const timer = setInterval(() => setElapsed(Date.now() - started), 100)
+    return () => clearInterval(timer)
+  }, [started])
   const working = login?.status === 'working'
   const checkLogin = useCallback(async () => {
     const next = await media('aiLoginState', undefined)
@@ -24,6 +32,22 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
   const ready = catalog?.providers.filter((p) => p.ready) ?? []
   const provider = (working ? login.provider : picked) || ready[0]?.id || catalog?.providers[0]?.id || ''
   const selected = catalog?.providers.find((p) => p.id === provider)
+  async function testProvider() {
+    pick(provider)
+    showDiagnostic(undefined)
+    setElapsed(0)
+    setStarted(Date.now())
+    try {
+      if (key.trim()) {
+        await media('aiProviderKey', { provider, key })
+        secret('')
+        await reload()
+      }
+      showDiagnostic(await media('aiTestProvider', provider))
+    } finally {
+      setStarted(undefined)
+    }
+  }
   return (
     <section id="provider-access" className="panel media-box media-stack provider-access" aria-labelledby="provider-access-title" tabIndex={-1}>
       <header className="provider-heading">
@@ -40,11 +64,12 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
             onChange={(e) => {
               pick(e.target.value)
               secret('')
+              showDiagnostic(undefined)
             }}
           >
             {catalog?.providers.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} · {p.local ? 'Lcut 已授权' : p.ready ? '本机 pi 已就绪' : '未授权'}
+                {p.name} · {p.disabled ? '已在 Lcut 停用' : p.local ? 'Lcut 已授权' : p.ready ? '本机 pi 已就绪' : '未授权'}
               </option>
             ))}
           </select>
@@ -70,12 +95,32 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
             void act(async () => {
               await media('aiProviderKey', { provider, key })
               secret('')
+              showDiagnostic(undefined)
               await reload()
               setNotice('授权已保存')
             })
           }
         >
           保存授权
+        </button>
+        <button
+          type="button"
+          disabled={busy || working || !selected || selected.disabled}
+          onClick={() => void act(testProvider)}
+        >
+          {started !== undefined ? '正在测试…' : key.trim() ? '保存密钥并测试连接' : '测试连接'}
+        </button>
+        <button
+          type="button"
+          disabled={busy || working || !selected}
+          onClick={() => void act(async () => {
+            pick(provider)
+            await media('aiDisableProvider', { provider, disabled: !selected?.disabled })
+            showDiagnostic(undefined)
+            await reload()
+          })}
+        >
+          {selected?.disabled ? '在 Lcut 中恢复启用' : '在 Lcut 中停用'}
         </button>
         {selected?.local && (
           <button
@@ -84,6 +129,7 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
             onClick={() => void act(async () => {
               await media('aiProviderKey', { provider, key: '' })
               secret('')
+              showDiagnostic(undefined)
               await reload()
               setNotice('已清除 Lcut 密钥')
             })}
@@ -120,6 +166,16 @@ export function ProviderAccess({ catalog, reload }: { catalog: Catalog | undefin
           >
             退出 pi 授权
           </button>
+        )}
+      </div>
+      <div aria-live="polite">
+        {started !== undefined && <small>正在测试连接 · {(elapsed / 1000).toFixed(1)} 秒</small>}
+        {diagnostic && (
+          <div className="media-stack">
+            <div><Pill tone={diagnostic.ok ? 'good' : 'bad'}>{diagnostic.ok ? '测试通过' : '测试失败'}</Pill>
+              {' '}{diagnostic.model && diagnostic.model + ' · '}{diagnostic.durationMs} 毫秒</div>
+            <small className={diagnostic.ok ? undefined : 'form-error'}>{diagnostic.message}</small>
+          </div>
         )}
       </div>
       {login?.provider === provider && (

@@ -25,6 +25,7 @@ export const nasInputs = {
   nasConnections: z.undefined(),
   nasSave: connectionDraft,
   nasTestDraft: connectionDraft.extend({ name: str }),
+  nasDiscoverShares: connectionDraft.extend({ name: str }),
   nasBrowse: z.object({ connectionId: id, path: str }),
   nasDelete: id,
   nasTest: id,
@@ -38,6 +39,10 @@ export const nasInputs = {
     indexOnly: z.boolean(),
     enabled: z.boolean(),
   }),
+  nasDirsMount: z.array(z.object({
+    connectionId: id, name, path: str, defaultStreamer: str, defaultCategory: str,
+    indexOnly: z.boolean(), enabled: z.boolean(),
+  })).min(1).max(500),
   nasDirDelete: id,
   nasScan: id,
   ruleSave: z.object({
@@ -61,11 +66,14 @@ export const nasInputs = {
   cacheClean: z.undefined(),
 }
 export type NasInput<K extends keyof typeof nasInputs> = z.infer<(typeof nasInputs)[K]>
+export function smbServerRoot(c: Pick<NasInput<'nasSave'>, 'smbHost' | 'smbShare'>) {
+  return !!c.smbHost && !c.smbShare && !/^(?:[a-z]:|[\\/])/i.test(c.smbHost)
+}
 export type Connection = Required<Omit<NasInput<'nasSave'>, 'credentials' | 'clearPassword'>> & {
   username: string
   hasCredentials: boolean
 }
-export type NasDiagnostic = { protocol: 'SMB' | 'WebDAV'; ok: boolean; message: string }
+export type NasDiagnostic = { protocol: 'SMB' | 'WebDAV'; ok: boolean; message: string; folders?: NasFolder[] }
 export type NasFolder = { name: string; path: string }
 export type NasDir = Required<NasInput<'nasDirSave'>> & { priority?: number }
 export type Rule = Required<NasInput<'ruleSave'>>
@@ -94,9 +102,11 @@ export interface NasResults {
   nasDelete: void
   nasTest: string
   nasTestDraft: NasDiagnostic[]
+  nasDiscoverShares: NasFolder[]
   nasBrowse: NasFolder[]
   nasConnections: Connection[]
   nasDirSave: void
+  nasDirsMount: void
   nasDirDelete: void
   nasScan: number
   ruleSave: void

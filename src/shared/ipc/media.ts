@@ -8,6 +8,10 @@ import { clipInputs, type ClipResults } from './clips'
 const id = z.number().int().positive()
 const short = z.string().trim().max(500)
 const filters = z.object({ directoryId: id.optional(), streamer: short.optional() })
+export const hotwordRules = z.string().max(64000).refine(
+  (text) => text.split(/\r?\n/).every((line) => !line.trim() || (line.includes('=>') && !!line.split('=>')[0].trim())),
+  '纠偏词典每行使用「原词 => 替换词」',
+)
 export type { Denoise } from './agent'
 export type Waveform = { durationMs: number; rms: number[]; peak: number[] }
 export const mediaInputs = {
@@ -71,9 +75,9 @@ export const mediaInputs = {
     cloud: endpoint,
     audio: z.object({ mode: z.enum(['pi', 'custom']), endpoint }).optional(),
     embedding: endpoint,
-    hotwords: z.string().max(64000),
+    hotwords: hotwordRules,
     quietSeconds: z.number().int().min(1).max(3600),
-  }),
+  }).partial(),
   model: z.undefined(),
   download: z.undefined(),
   removeModel: z.undefined(),
@@ -177,7 +181,7 @@ export interface MediaResults
   asrModel: { label: string; ready: boolean } | null
   testAsr: { engine: 'offline' | 'llm' | 'cloud'; modelLabel: string; durationMs: number; text: string }
   config: MediaConfig
-  saveConfig: void
+  saveConfig: MediaConfig
   model: ModelStatus
   download: number
   removeModel: void

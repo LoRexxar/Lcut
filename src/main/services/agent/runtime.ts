@@ -3,7 +3,7 @@ import type { Model, Api, Context, SimpleStreamOptions, AssistantMessage } from 
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
 import { join } from 'node:path'
-import type { AiSettings, Catalog, ProviderLogin } from '../../../shared/ipc/agent'
+import type { AiSettings, Catalog, ProviderLogin, ProviderTest } from '../../../shared/ipc/agent'
 import type { Params } from '../../../shared/ipc/media'
 
 type Role = 'chat' | 'background'
@@ -159,8 +159,56 @@ export class AgentSettings {
         }),
       )
   }
+  private disabledProviders(): Set<string> {
+    const row = this.db.prepare("SELECT value FROM media_settings WHERE key='pi.disabled_providers'").pluck().get() as
+      | string
+      | undefined
+    return new Set(row ? JSON.parse(row) : [])
+  }
+  async disableProvider({ provider, disabled }: Params<'aiDisableProvider'>) {
+    const { runtime } = await this.models()
+    if (!runtime.getProvider(provider)) throw new Error('提供商不存在')
+    const providers = this.disabledProviders()
+    if (disabled) providers.add(provider)
+    else providers.delete(provider)
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('pi.disabled_providers',?)")
+      .run(JSON.stringify([...providers]))
+  }
+  async testProvider(provider: string): Promise<ProviderTest> {
+    const started = Date.now()
+    const { runtime, registry } = await this.models()
+    const models = registry.getAll().filter((m) => m.provider === provider && m.input.includes('text'))
+    const model = models.find((m) => !m.reasoning && !/embed|image|tts|live|audio/i.test(m.id)) ?? models[0]
+    const result = (ok: boolean, message: string): ProviderTest =>
+      ({ ok, model: model?.id ?? '', durationMs: Date.now() - started, message })
+    if (!model) return result(false, '此提供商没有可用于测试的对话模型')
+    if (this.disabledProviders().has(provider)) return result(false, '请在 Lcut 中恢复启用此提供商后再测试')
+    if (!runtime.hasConfiguredAuth(provider)) return result(false, '请先保存有效的 API Key 或完成 pi 授权')
+    const signal = AbortSignal.timeout(15_000)
+    try {
+      const reply = await runtime.completeSimple(model, {
+        messages: [{ role: 'user', timestamp: Date.now(), content: '回复 OK。' }],
+      }, { signal, maxTokens: 16 })
+      signal.throwIfAborted()
+      if (reply.stopReason === 'error' || reply.stopReason === 'aborted')
+        throw new Error(reply.errorMessage || '提供商未完成请求')
+      return result(true, '提供商已响应')
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const detail = signal.aborted ? '请求超过 15 秒。' + raw : raw
+      const suggestion = /401|403|invalid.{0,10}key|unauthori[sz]ed/i.test(detail)
+        ? '请更新 API Key 或检查模型访问权限'
+        : /402|429|quota|credit|balance|billing/i.test(detail)
+          ? '请检查余额、配额和请求限流'
+          : '请检查网络代理、服务地址和模型可用性'
+      const key = this.vault.get('pi.provider.' + provider)
+      return result(false, (key ? detail.replaceAll(key, '***') : detail) +
+        '。' + suggestion + '，也可在 Lcut 中停用此提供商。')
+    }
+  }
   async catalog(): Promise<Catalog> {
     const { runtime, registry, preset } = await this.models()
+    const disabled = this.disabledProviders()
     const prefs = this.prefs(),
       available = new Set(registry.getAvailable().map((m) => m.provider + '\n' + m.id))
     const models = registry.getAll().map((m) => ({
@@ -168,7 +216,7 @@ export class AgentSettings {
       id: m.id,
       name: m.name,
       reasoning: !!m.reasoning,
-      ready: available.has(m.provider + '\n' + m.id),
+      ready: !disabled.has(m.provider) && available.has(m.provider + '\n' + m.id),
       audio: audioFormat(m) !== undefined,
     }))
     if (preset && !models.some((m) => m.provider === preset.provider && m.id === preset.id))
@@ -177,7 +225,7 @@ export class AgentSettings {
         id: preset.id,
         name: preset.name,
         reasoning: false,
-        ready: runtime.hasConfiguredAuth('openai'),
+        ready: !disabled.has('openai') && runtime.hasConfiguredAuth('openai'),
         audio: true,
       })
     const providers = runtime.getProviders().map((p) => ({
@@ -185,7 +233,8 @@ export class AgentSettings {
       name: registry.getProviderDisplayName(p.id),
       oauth: !!p.auth.oauth,
       signedIn: runtime.isUsingOAuth(p.id),
-      ready: runtime.hasConfiguredAuth(p.id),
+      disabled: disabled.has(p.id),
+      ready: !disabled.has(p.id) && runtime.hasConfiguredAuth(p.id),
       local: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + p.id),
     }))
     return { ...prefs, models, providers }
@@ -286,6 +335,7 @@ export class AgentSettings {
     const { registry, preset } = await this.models(),
       prefs = this.prefs()
     if (x.model) {
+      if (this.disabledProviders().has(x.model.provider)) throw new Error('此提供商已在 Lcut 停用，请重新选择模型')
       const m =
         registry.find(x.model.provider, x.model.id) ??
         (x.role === 'audio' && x.model.provider === preset?.provider && x.model.id === preset.id
@@ -314,25 +364,34 @@ export class AgentSettings {
   private async resolve(role: Role | 'audio') {
     const { registry, runtime, preset } = await this.models(),
       { selection, thinking } = this.prefs()
+    const disabled = this.disabledProviders()
     const selected = selection[role] ?? (role === 'background' ? selection.chat : null)
-    const model = selected
-      ? (registry.find(selected.provider, selected.id) ??
-        (role === 'audio' && selected.provider === preset?.provider && selected.id === preset.id
+    if (role === 'audio' && selected && disabled.has(selected.provider))
+      throw new Error('所选音频模型的提供商已停用，请在设置中重新选择有效的音频模型')
+    const active = selected && !disabled.has(selected.provider) ? selected : null
+    const model = active
+      ? (registry.find(active.provider, active.id) ??
+        (role === 'audio' && active.provider === preset?.provider && active.id === preset.id
           ? preset
           : undefined))
       : role === 'audio'
         ? undefined
-        : registry.getAvailable()[0]
+        : registry.getAvailable().find((m) => !disabled.has(m.provider))
+    if (role === 'audio' && (!model || !audioFormat(model) || !runtime.hasConfiguredAuth(model.provider)))
+      throw new Error('请选择有效且已授权的音频模型，或配置独立语音服务')
     if (!model) throw new Error('请在设置中选择已授权的模型')
     return { model, runtime, thinking }
   }
   async audioSelection() {
     const selection = this.prefs().selection.audio
     if (!selection) return null
-    const { runtime } = await this.models()
+    const { runtime, registry, preset } = await this.models()
+    const model = registry.find(selection.provider, selection.id) ??
+      (selection.provider === preset?.provider && selection.id === preset.id ? preset : undefined)
     return {
       label: selection.provider + ' / ' + selection.id,
-      ready: runtime.hasConfiguredAuth(selection.provider),
+      ready: !!model && !!audioFormat(model) && !this.disabledProviders().has(selection.provider) &&
+        runtime.hasConfiguredAuth(selection.provider),
     }
   }
 
@@ -370,6 +429,7 @@ export class AgentSettings {
 function audioFormat(m: Model<Api>) {
   if (
     (m.api === 'google-generative-ai' || m.api === 'google-vertex') &&
+    (m.provider === 'google' || m.provider === 'google-vertex') &&
     /^gemini-(?:[23][.\d]*-)(?:pro|flash)/i.test(m.id) &&
     !/image|tts|live|embedding/i.test(m.id)
   )

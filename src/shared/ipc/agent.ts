@@ -123,7 +123,7 @@ const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().m
 export type ModelChoice = z.infer<typeof choice>
 export type Catalog = {
   models: (ModelChoice & { name: string; ready: boolean; audio: boolean; reasoning: boolean })[]
-  providers: { id: string; name: string; ready: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
+  providers: { id: string; name: string; ready: boolean; disabled: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
   selection: Record<'chat' | 'background' | 'audio', ModelChoice | null>
   thinking: 'off' | 'low' | 'medium' | 'high'
 }
@@ -135,6 +135,7 @@ export type ProviderLogin = {
   link: boolean
   prompt?: { label: string; secret: boolean; options?: { id: string; label: string }[] }
 }
+export type ProviderTest = { ok: boolean; model: string; durationMs: number; message: string }
 export const skillName = z.string().trim().min(1).max(128)
 export type SkillInfo = {
   name: string
@@ -158,6 +159,8 @@ export const agentInputs = {
     thinking: z.enum(['off', 'low', 'medium', 'high']).optional(),
   }),
   aiProviderKey: z.object({ provider: z.string().min(1).max(160), key: z.string().trim().max(8192) }),
+  aiTestProvider: z.string().min(1).max(160),
+  aiDisableProvider: z.object({ provider: z.string().min(1).max(160), disabled: z.boolean() }),
   automation: z.object({
     autoAsr: engineMode,
     defaultAsr: asrEngine.optional(),
@@ -209,6 +212,8 @@ export interface AgentResults {
   aiCatalog: Catalog
   aiChoose: void
   aiProviderKey: void
+  aiTestProvider: ProviderTest
+  aiDisableProvider: void
   automation: void
   aiDrafts: Card[]
   aiSettings: AiSettings

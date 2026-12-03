@@ -3,6 +3,7 @@ import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Directory } from '../../../shared/ipc/media'
+import { smbServerRoot } from '../../../shared/ipc/nas'
 import type {
   Connection,
   NasDir,
@@ -67,19 +68,21 @@ function Form({
   children,
   busy,
   inline = false,
+  submit = '保存',
 }: {
   save: (e: FormEvent) => void
   close: () => void
   children: ReactNode
   busy: boolean
   inline?: boolean
+  submit?: string
 }) {
   const form = (
     <form className="media-form nas-form" onSubmit={save}>
       {children}
       <div className="buttons wide">
         <button className="primary" disabled={busy}>
-          保存
+          {submit}
         </button>
         <button type="button" onClick={close}>
           取消
@@ -125,18 +128,28 @@ function ConnectionEditor({
   const [result, show] = useState<NasDiagnostic[]>()
   const [failure, fail] = useState('')
   const [testing, test] = useState(false)
+  const [shares, showShares] = useState<NasFolder[]>()
+  const [shareBase, setShareBase] = useState('')
   const { act, busy } = useActions()
   const change = (patch: Partial<typeof draft>) => {
     set({ ...draft, ...patch })
     show(undefined)
     fail('')
+    if (patch.smbHost !== undefined || patch.credentials || patch.clearPassword !== undefined)
+      showShares(undefined)
   }
-  async function diagnose() {
+  async function diagnose(discover = false) {
     test(true)
     show(undefined)
     fail('')
+    setShareBase(/^(?:[a-z]:|[\\/])/i.test(draft.smbShare) ? draft.smbShare.replace(/[\\/]$/, '') : '')
     try {
-      show(await media('nasTestDraft', draft))
+      if (discover) showShares(await media('nasDiscoverShares', draft))
+      else {
+        const diagnostics = await media('nasTestDraft', draft)
+        show(diagnostics)
+        if (!draft.smbShare) showShares(diagnostics.find((d) => d.protocol === 'SMB')?.folders)
+      }
     } catch (e) {
       fail((e as Error).message)
     } finally {
@@ -151,7 +164,7 @@ function ConnectionEditor({
       '192.168.1.100 或 Z:\\',
       '填写局域网 IP，或 Windows 中已可访问的路径。',
     ],
-    ['smbShare', 'SMB 共享目录', '个人空间', '填写 SMB 共享名。已在上一栏填写完整共享路径时留空。'],
+    ['smbShare', 'SMB 共享目录', '个人空间', '留空可在挂载时从全部共享目录中选择。'],
     [
       'webdavUrl',
       'WebDAV 地址',
@@ -173,14 +186,29 @@ function ConnectionEditor({
     >
       <fieldset className="wide nas-fields" disabled={busy || testing}>
         {fields.map(([key, label, placeholder, hint]) => (
+          <div key={key} className="media-stack">
           <Field
-            key={key}
             name={label}
             placeholder={placeholder}
             hint={hint}
             value={draft[key]}
             onChange={(v) => change({ [key]: v })}
           />
+          {key === 'smbShare' && <>
+            <button type="button" disabled={!draft.smbHost.trim() && !draft.smbShare.trim()} onClick={() => void diagnose(true)}>
+              扫描共享目录
+            </button>
+            {shares && (
+              <div className="buttons" aria-label="扫描到的共享目录">
+                {shares.length ? shares.map((folder) => {
+                  const path = shareBase ? shareBase + '/' + folder.path : folder.path
+                  return <button type="button" key={folder.path} aria-pressed={draft.smbShare === path}
+                    onClick={() => change({ smbShare: path })}>{folder.name}</button>
+                }) : <small>没有可用的共享目录</small>}
+              </div>
+            )}
+          </>}
+          </div>
         ))}
         <label>
           协议策略
@@ -241,14 +269,22 @@ function ConnectionEditor({
 
 function BrowseFolders({
   connectionId,
+  initialPath,
   selected,
-  select,
+  toggle,
+  mount,
+  serverRoot,
+  disabled,
 }: {
   connectionId: number
-  selected: string
-  select: (p: string) => void
+  initialPath: string
+  selected: string[]
+  toggle: (path: string) => void
+  mount: (path: string) => void
+  serverRoot: boolean
+  disabled: boolean
 }) {
-  const [path, enter] = useState(selected.replaceAll('\\', '/').replace(/\/$/, ''))
+  const [path, enter] = useState(initialPath.replaceAll('\\', '/').replace(/\/$/, ''))
   const [rows, set] = useState<NasFolder[]>()
   const [error, fail] = useState('')
   useEffect(() => {
@@ -266,39 +302,51 @@ function BrowseFolders({
     }
   }, [connectionId, path])
   const visit = (p: string) => {
+    if (p === path) return
     set(undefined)
     fail('')
     enter(p)
   }
+  const segments = path ? path.split('/') : []
   return (
     <section className="wide nas-browser" aria-label="浏览极空间文件夹">
       <div className="media-row">
         <div>
           <b>远端文件夹</b>
-          <small>{path || '根目录'}</small>
+          <div className="buttons" aria-label="当前路径">
+            <button type="button" disabled={!path} onClick={() => visit('')}>{serverRoot ? '全部共享' : '根目录'}</button>
+            {segments.map((segment, i) => (
+              <button type="button" key={i} disabled={i === segments.length - 1}
+                onClick={() => visit(segments.slice(0, i + 1).join('/'))}>
+                {segment}{serverRoot && i === 0 ? ' · 共享根' : ''}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="buttons">
-          <button
-            type="button"
-            disabled={!path}
-            onClick={() => visit(path.split('/').slice(0, -1).join('/'))}
-          >
-            返回上级
-          </button>
-          <button type="button" disabled={!rows} onClick={() => select(path)}>
-            选择当前路径
+          <button className="primary" type="button" disabled={disabled || !rows || (serverRoot && !path)}
+            onClick={() => mount(path)}>
+            直接挂载当前位置
           </button>
         </div>
       </div>
+      {serverRoot && !path && <small>请选择一个共享根或进入共享目录，设备根不可挂载。</small>}
       {error ? (
         <p className="form-error">{error}</p>
       ) : rows ? (
         rows.length ? (
           <div className="nas-folders">
             {rows.map((folder) => (
-              <button type="button" key={folder.path} onClick={() => visit(folder.path)}>
-                {folder.name} ›
-              </button>
+              <div className="media-row" key={folder.path}>
+                <button type="button" disabled={disabled} onClick={() => visit(folder.path)}>
+                  {folder.name}{serverRoot && !path ? ' · 共享根' : ''} ›
+                </button>
+                <label className="inline">
+                  <input type="checkbox" disabled={disabled} checked={selected.includes(folder.path)}
+                    onChange={() => toggle(folder.path)} />
+                  选定此目录
+                </label>
+              </div>
             ))}
           </div>
         ) : (
@@ -325,10 +373,10 @@ export function NasDirectories({
   inline?: boolean
 }) {
   const [draft, set] = useState<NasInput<'nasDirSave'>>()
-  const [browser, browse] = useState(false)
+  const [selected, setSelected] = useState<string[]>([])
   const { act, busy, setNotice } = useActions()
   const edit = (next?: NasDir) => {
-    browse(false)
+    setSelected([])
     set(
       next ?? {
         name: '',
@@ -351,19 +399,30 @@ export function NasDirectories({
   if (draft) {
     const close = () => set(undefined)
     const change = (patch: Partial<typeof draft>) => set({ ...draft, ...patch })
+    const server = servers.find((x) => x.id === draft.connectionId)!
+    const serverRoot = server.preferProtocol !== 'webdav_only' && smbServerRoot(server)
+    const inferredName = (path: string) => path.replaceAll('\\', '/').replace(/\/$/, '').split('/').at(-1) || server.name + ' · 根目录'
+    const save = (paths: string[]) => void act(async () => {
+      if (serverRoot && paths.includes('')) throw new Error('请先选择一个 SMB 共享根或其子目录')
+      if (draft.id || paths.length === 1) {
+        await media('nasDirSave', { ...draft, path: paths[0], name: draft.name || inferredName(paths[0]) })
+      } else {
+        const { id: _id, ...options } = draft
+        await media('nasDirsMount', paths.map((path) => ({ ...options, path, name: inferredName(path) })))
+      }
+      refresh()
+      close()
+      setNotice(paths.length > 1 ? '已挂载 ' + paths.length + ' 个目录' : '极空间目录已保存')
+    })
     return (
       <Form
         inline={inline}
         busy={busy}
         close={close}
+        submit={selected.length > 1 ? '挂载所选 ' + selected.length + ' 个目录' : draft.id ? '保存目录' : '挂载目录'}
         save={(e) => {
           e.preventDefault()
-          void act(async () => {
-            await media('nasDirSave', draft)
-            refresh()
-            close()
-            setNotice('极空间目录已保存')
-          })
+          save(selected.length ? selected : [draft.path])
         }}
       >
         <label>
@@ -371,7 +430,10 @@ export function NasDirectories({
           <select
             aria-label="所属极空间"
             value={draft.connectionId}
-            onChange={(e) => change({ connectionId: +e.target.value, path: '' })}
+            onChange={(e) => {
+              setSelected([])
+              change({ connectionId: +e.target.value, path: '' })
+            }}
           >
             {servers.map((n) => (
               <option value={n.id} key={n.id}>
@@ -380,32 +442,37 @@ export function NasDirectories({
             ))}
           </select>
         </label>
+        <BrowseFolders
+          key={draft.connectionId}
+          connectionId={draft.connectionId}
+          initialPath={draft.path}
+          selected={selected}
+          serverRoot={serverRoot}
+          disabled={busy}
+          mount={(path) => save([path])}
+          toggle={(path) => setSelected((paths) => paths.includes(path)
+            ? paths.filter((item) => item !== path) : draft.id ? [path] : [...paths, path])}
+        />
+        {!!selected.length && <div className="wide buttons" aria-label="所选挂载目录">
+          {selected.map((path) => <button type="button" key={path} onClick={() => setSelected(selected.filter((item) => item !== path))}>
+            {path} ×
+          </button>)}
+        </div>}
         <Field
           name="目录名称"
           value={draft.name}
-          placeholder="例如 游戏录像"
+          placeholder={inferredName(selected[0] ?? draft.path)}
           onChange={(name) => change({ name })}
         />
         <Field
-          name="相对目录（留空为根目录）"
-          value={draft.path}
+          name={serverRoot ? '相对目录（从 SMB 共享名开始）' : '相对目录（留空为根目录）'}
+          value={selected.length === 1 ? selected[0] : draft.path}
           placeholder="个人空间/直播录像/游戏"
-          onChange={(path) => change({ path })}
+          onChange={(path) => {
+            setSelected([])
+            change({ path })
+          }}
         />
-        <button type="button" onClick={() => browse(!browser)}>
-          {browser ? '收起文件夹浏览' : '浏览远端文件夹'}
-        </button>
-        {browser && (
-          <BrowseFolders
-            key={draft.connectionId}
-            connectionId={draft.connectionId}
-            selected={draft.path}
-            select={(path) => {
-              change({ path, name: draft.name || path.split('/').at(-1) || '极空间根目录' })
-              browse(false)
-            }}
-          />
-        )}
         <Field
           name="默认主播"
           value={draft.defaultStreamer}

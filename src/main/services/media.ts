@@ -46,7 +46,7 @@ import { Extractor, type ClipJob } from './extractor'
 import type { Job } from '../../shared/ipc'
 
 type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
-type Run = (job: Job, progress: (n: number) => void, signal: AbortSignal) => Promise<void>
+type Run = (job: Job, progress: (n: number) => void, signal: AbortSignal) => Promise<void | string>
 
 export function createMedia(
   store: Store,
@@ -301,8 +301,9 @@ export function createMedia(
       concurrency: 1,
       async run(job, p, s) {
         const x = JSON.parse(job.payloadJson)
-        await sync.run(x, p, s)
+        const warning = await sync.run(x, p, s)
         if (x.action === 'scan') fill(x.id, x.manual)
+        return warning
       },
     },
     pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
@@ -327,26 +328,17 @@ export function createMedia(
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
         try {
-          const src = await library.pick(id, false)
+          const local = await library.pick(id, false, false, true)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
-          if (!src) throw new Error('原片离线，请检查录像目录或极空间连接')
-          const path = typeof src === 'string' && !duration ? await library.pick(id) : src
           const lines =
-            typeof path === 'string'
-              ? await asr.run(
-                  path,
-                  Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id)),
-                  engine,
-                  p,
-                  signal,
-                  denoise,
-                )
+            typeof local === 'string'
+              ? await asr.run(local, duration, engine, p, signal, denoise)
               : await asr.runRemote(
-                  path ?? (await sync.asrRemote(id, signal)),
+                  await sync.asrRemote(id, signal),
                   engine,
                   p,
                   signal,
-                  (d) => db.prepare('UPDATE recordings SET duration_ms=coalesce(duration_ms,?) WHERE id=?').run(d, id),
+                  (d) => db.prepare('UPDATE recordings SET duration_ms=? WHERE id=? AND (duration_ms IS NULL OR duration_ms=0)').run(d, id),
                   denoise,
                 )
           signal.throwIfAborted()
@@ -450,6 +442,8 @@ export function createMedia(
     aiLoginAnswer: (v) => aiSettings.answer(v),
     aiLogout: (p) => aiSettings.logout(p),
     aiCatalog: () => aiSettings.catalog(),
+    aiTestProvider: (provider) => aiSettings.testProvider(provider),
+    aiDisableProvider: (input) => aiSettings.disableProvider(input),
     aiChoose: (x) => aiSettings.choose(x),
     aiProviderKey: (x) => aiSettings.providerKey(x),
     automation: configureAutomation,
@@ -533,6 +527,7 @@ export function createMedia(
     nasDirs: () => storage.dirs(),
     nasConnections: () => storage.connections(),
     nasTestDraft: (draft) => storage.testDraft(draft),
+    nasDiscoverShares: (draft) => storage.discoverShares(draft),
     nasBrowse: ({ connectionId, path }) => storage.browse(connectionId, path),
     nasSave: (c) => sync.exclusive(() => storage.saveConnection(c)),
     nasDelete: (id) => sync.exclusive(() => storage.deleteConnection(id)),
@@ -542,6 +537,11 @@ export function createMedia(
         const id = storage.saveDir(d)
         sync.clearWaiting(id)
         if (d.enabled) schedule('sync', { action: 'scan', id })
+      }),
+    nasDirsMount: (dirs) =>
+      sync.exclusive(() => {
+        const ids = db.transaction(() => dirs.map((d) => storage.saveDir(d)))()
+        for (const [i, id] of ids.entries()) if (dirs[i].enabled) schedule('sync', { action: 'scan', id })
       }),
     nasDirDelete: (id) =>
       sync.exclusive(() => {
@@ -759,6 +759,7 @@ export function createMedia(
           index()
         }
       })()
+      return settings.public()
     },
     model: () => model.status(),
     download: () => enqueue('model', {}, true),
