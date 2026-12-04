@@ -20,6 +20,7 @@ const blank: Params<'saveDirectory'> = {
   defaultCategory: '',
   enabled: true,
   watchEnabled: true,
+  autoAsr: true,
 }
 const syncNames: Record<SyncStatus, string> = {
   local_only: '仅本地',
@@ -39,7 +40,7 @@ function Directories({ rows, groups, groupId, refresh }: {
             <b>{d.name}</b>
             <small>
               {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
-              {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'}
+              {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'} · {d.autoAsr ? '自动转写' : '手动转写'}
             </small>
           </div>
           <div className="buttons">
@@ -138,6 +139,11 @@ function Directories({ rows, groups, groupId, refresh }: {
               onChange={(e) => set({ ...draft, watchEnabled: e.target.checked })}
             />{' '}
             自动监听新增与变更
+          </label>
+          <label>
+            <input type="checkbox" checked={!!draft.autoAsr}
+              onChange={(e) => set({ ...draft, autoAsr: e.target.checked })} />
+            新增录像自动转写字幕
           </label>
           <div className="buttons">
             <button disabled={busy}>保存目录</button>
@@ -383,11 +389,13 @@ export function LibraryPage({
   viewClip,
   openNas,
   openAgent,
+  openDedupeAgent,
 }: {
   jobs: Job[]
   viewClip: (id: number) => void
   openNas: () => void
   openAgent: (rows: RecordingSelection[]) => void
+  openDedupeAgent: (draft: string) => void
 }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
     [connections, setConnections] = useState<Connection[]>([]),
@@ -563,7 +571,8 @@ export function LibraryPage({
       {batch && (
         <BatchEditor rows={chosen} remote={scopedRemote} groupId={groupId} close={() => setBatch(false)} refresh={refreshDirs} />
       )}
-      {dedupe && <DedupePanel group={group} close={() => setDedupe(false)} refresh={refreshDirs} />}
+      {dedupe && <DedupePanel groupId={group?.id} libraryGroups={groups ?? []} close={() => setDedupe(false)} refresh={refreshDirs}
+        openAgent={(draft) => { setDedupe(false); openDedupeAgent(draft) }} />}
       {manage && (
         <Drawer title="录像目录管理" close={() => setManage(false)}>
           <Segments

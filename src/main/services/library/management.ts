@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { basename, extname, join } from 'node:path'
+import { basename, extname, join, posix } from 'node:path'
 import { rm } from 'node:fs/promises'
 import type { Store } from '../../db'
 import type { Sync, SyncTask } from '../sync'
@@ -12,6 +12,7 @@ import type {
   DirectoryPriority,
   DuplicateCopy,
   DuplicateGroup,
+  DuplicateQuery,
   DedupePlan,
   LibraryPolicies,
   LibraryGroup,
@@ -20,7 +21,7 @@ import type {
 import type { Params } from '../../../shared/ipc/media'
 import type { Subtitles } from '../asr/subtitles'
 import { libraryPolicies } from './policies'
-import { directoryGroup, folders } from './groups'
+import { directoryGroup, folders, slashPath } from './groups'
 
 type Copy = DuplicateCopy & { hash: string | null; duration: number | null; enabled: number }
 type RecordRow = {
@@ -53,19 +54,24 @@ const normalize = (value: string) =>
     .toLocaleLowerCase('zh-CN')
     .replace(/[\p{P}\p{Z}\s]+/gu, '')
 const base = (c: DuplicateCopy) => normalize(basename(c.file.replaceAll('\\', '/'), extname(c.file)))
+const folderPath = (c: DuplicateCopy) => posix.dirname(posix.normalize(slashPath(c.file))).replace(/^\.$/, '')
+const folderKey = (c: DuplicateCopy) => c.directoryId + '/' + folderPath(c)
+const fileStem = (c: DuplicateCopy) => posix.basename(slashPath(c.file), extname(c.file)).toLowerCase()
 const sameTitle = (a: Copy, b: Copy) => normalize(a.title) !== '' && normalize(a.title) === normalize(b.title)
 const durationKnown = (copy: Copy) => (copy.duration ?? 0) > 0
 const durationClose = (a: Copy, b: Copy) => Math.abs(a.duration! - b.duration!) <= 5000
-function formatVariant(a: Copy, b: Copy) {
-  return !!a.format && !!b.format && a.format !== b.format && (
+function formatVariant(a: Copy, b: Copy, sameDirectoryOnly = false) {
+  if (!a.format || !b.format || a.format === b.format) return false
+  if (sameDirectoryOnly) return fileStem(a) === fileStem(b)
+  return (
     (base(a) !== '' && base(a) === base(b)) ||
     (sameTitle(a, b) && (!durationKnown(a) || !durationKnown(b) || durationClose(a, b)))
   )
 }
-function suspected(a: Copy, b: Copy) {
+function suspected(a: Copy, b: Copy, sameDirectoryOnly = false) {
   return (
     a.recordingId !== b.recordingId &&
-    !formatVariant(a, b) &&
+    !formatVariant(a, b, sameDirectoryOnly) &&
     sameTitle(a, b) && durationKnown(a) && durationKnown(b) && durationClose(a, b)
   )
 }
@@ -73,8 +79,19 @@ function suspected(a: Copy, b: Copy) {
 const sameFile = (a: Replica, b: Replica) =>
   a.identity === b.identity || (a.fileId !== null && a.fileId === b.fileId)
 type Replica = Awaited<ReturnType<Sync['safeReplica']>>
-const matchesGroup = (kind: DuplicateGroup['kind'], a: Copy, b: Copy) =>
-  kind === 'format_variant' ? formatVariant(a, b) : suspected(a, b)
+const matchesGroup = (kind: DuplicateGroup['kind'], a: Copy, b: Copy, sameDirectoryOnly?: boolean) =>
+  kind === 'format_variant' ? formatVariant(a, b, sameDirectoryOnly) : suspected(a, b, sameDirectoryOnly)
+
+function bucketBy<T>(copies: Copy[], keyOf: (copy: Copy) => T) {
+  const buckets = new Map<T, Copy[]>()
+  for (const copy of copies) {
+    const key = keyOf(copy)
+    const bucket = buckets.get(key)
+    if (bucket) bucket.push(copy)
+    else buckets.set(key, [copy])
+  }
+  return buckets
+}
 
 export class LibraryManagement {
   constructor(
@@ -142,13 +159,13 @@ export class LibraryManagement {
     return (
       this.db
         .prepare(
-          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.group_id groupId,g.name groupName,
+          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.group_id groupId,g.name groupName,
           (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND l.state='present') recordingCount
           FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
           WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
         .all() as DirectoryPriority[]
-    ).map((row) => ({ ...row, enabled: !!row.enabled }))
+    ).map((row) => ({ ...row, enabled: !!row.enabled, autoAsr: !!row.autoAsr }))
   }
   priority(id: number, priority: number) {
     if (
@@ -190,7 +207,7 @@ export class LibraryManagement {
       )
       .get(id) as RecordRow | undefined
   }
-  private copies(recordingId?: number, groupId?: number): Copy[] {
+  private copies(recordingId?: number, groupId?: number, directoryId?: number): Copy[] {
     return (
       this.db
         .prepare(
@@ -199,9 +216,9 @@ export class LibraryManagement {
       coalesce(l.observed_size,r.file_size) size,l.verified_at verifiedAt,l.observed_mtime mtime,r.fast_fingerprint hash,r.duration_ms duration,d.enabled
       FROM recording_locations l JOIN recordings r ON r.id=l.recording_id JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.state='present' AND (@recording IS NULL OR l.recording_id=@recording)
-        AND (@group IS NULL OR d.group_id=@group) ORDER BY l.id`,
+        AND (@group IS NULL OR d.group_id=@group) AND (@dir IS NULL OR l.directory_id=@dir) ORDER BY l.id`,
         )
-        .all({ recording: recordingId ?? null, group: groupId ?? null }) as Omit<Copy, 'format'>[]
+        .all({ recording: recordingId ?? null, group: groupId ?? null, dir: directoryId ?? null }) as Omit<Copy, 'format'>[]
     ).map((l) => ({ ...l, format: extname(l.file).slice(1).toLowerCase() }))
   }
   preview(ids: number[], groupId?: number): BatchPreview {
@@ -442,16 +459,38 @@ export class LibraryManagement {
     }
   }
 
-  async duplicates(signal: AbortSignal, groupId?: number): Promise<DuplicateGroup[]> {
-    const copies = this.copies(undefined, groupId)
-    const sizes = new Map<number, Copy[]>()
-    for (const c of copies) {
-      if (c.size === null) continue
-      const items = sizes.get(c.size) ?? []
-      items.push(c)
-      sizes.set(c.size, items)
+  async duplicates(signal: AbortSignal, { groupId, directoryId, sameDirectoryOnly = false, kind }: DuplicateQuery = {}) {
+    const copies = this.copies(undefined, groupId, directoryId)
+    const buckets = sameDirectoryOnly ? bucketBy(copies, folderKey).values() : [copies]
+    const groups: DuplicateGroup[] = []
+    const { dedupePolicy } = this.policies()
+    for (const bucket of buckets) {
+      signal.throwIfAborted()
+      if (bucket.length < 2) continue
+      const add = (type: DuplicateGroup['kind'], sets: Copy[][]) => {
+        for (const set of sets) groups.push(this.group(type, set, dedupePolicy))
+      }
+      if (!kind || kind !== 'format_variant') await this.readDuplicateHashes(bucket, signal, kind === 'suspected')
+      if (!kind || kind === 'exact') add('exact', this.exactGroups(bucket))
+      if (kind === 'exact') continue
+      const variants = sameDirectoryOnly
+        ? [...bucketBy(bucket.filter((copy) => copy.format), fileStem).values()]
+            .filter((set) => new Set(set.map((copy) => copy.format)).size > 1)
+        : this.variantGroups(bucket)
+      if (!kind || kind === 'format_variant') add('format_variant', variants)
+      if (!kind || kind === 'suspected') {
+        const variantsIds = new Set(variants.flatMap((set) => set.map((copy) => copy.id)))
+        add('suspected', this.suspectedGroups(bucket.filter((copy) => !variantsIds.has(copy.id)), sameDirectoryOnly))
+      }
     }
-    for (const items of sizes.values()) {
+    return groups
+  }
+  private async readDuplicateHashes(copies: Copy[], signal: AbortSignal, suspectedOnly: boolean) {
+    const sizes = bucketBy(copies.filter((copy) => copy.size !== null), (copy) => copy.size)
+    const buckets = suspectedOnly
+      ? [...sizes.values()].flatMap((set) => [...bucketBy(set, (copy) => normalize(copy.title)).values()])
+      : sizes.values()
+    for (const items of buckets) {
       if (new Set(items.map((c) => c.recordingId)).size < 2) continue
       for (const c of items) {
         signal.throwIfAborted()
@@ -463,12 +502,11 @@ export class LibraryManagement {
         }
       }
     }
+  }
+  private exactGroups(copies: Copy[]) {
     const hashes = new Map<string, Copy[]>()
-    const ids = new Map<number, Copy[]>()
+    const ids = bucketBy(copies, (copy) => copy.recordingId)
     for (const c of copies) {
-      const same = ids.get(c.recordingId) ?? []
-      same.push(c)
-      ids.set(c.recordingId, same)
       if (!c.hash) continue
       const key = c.size + ':' + c.hash
       const group = hashes.get(key) ?? []
@@ -486,18 +524,11 @@ export class LibraryManagement {
       for (const c of more) claimed.add(c.id)
       exact.push(more)
     }
-    const candidates = new Map<string, Copy[]>()
-    const names = new Map<string, Copy[]>()
-    for (const copy of copies) {
-      const title = normalize(copy.title)
-      const name = base(copy)
-      for (const [key, map] of [[title, candidates], [name, names]] as const) {
-        if (!key) continue
-        const group = map.get(key)
-        if (group) group.push(copy)
-        else map.set(key, [copy])
-      }
-    }
+    return exact
+  }
+  private variantGroups(copies: Copy[]) {
+    const candidates = bucketBy(copies.filter((copy) => normalize(copy.title)), (copy) => normalize(copy.title))
+    const names = bucketBy(copies.filter((copy) => base(copy)), base)
     const variants: Copy[][] = []
     const variantIds = new Set<number>()
     for (const first of copies) {
@@ -515,44 +546,31 @@ export class LibraryManagement {
       for (const copy of group) variantIds.add(copy.id)
       variants.push(group)
     }
+    return variants
+  }
+  private suspectedGroups(copies: Copy[], sameDirectoryOnly: boolean) {
     const potential: Copy[][] = []
-    const seen = new Set<string>()
-    for (const group of candidates.values()) {
-      let rest = group.filter((copy) => !variantIds.has(copy.id))
+    const candidates = bucketBy(copies.filter((copy) => normalize(copy.title)), (copy) => normalize(copy.title))
+    for (let rest of candidates.values()) {
       while (rest.length > 1) {
         const [first, ...tail] = rest
         const matches: Copy[] = []
         for (const c of tail) {
           if (
             [first, ...matches].every(
-              (peer) => (!peer.hash || !c.hash || c.hash !== peer.hash) && suspected(peer, c),
+              (peer) => (!peer.hash || !c.hash || c.hash !== peer.hash) && suspected(peer, c, sameDirectoryOnly),
             )
           )
             matches.push(c)
         }
-        if (matches.length) {
-          const list = [first, ...matches]
-          const key = list
-            .map((c) => c.id)
-            .sort((a, b) => a - b)
-            .join(',')
-          if (!seen.has(key)) {
-            potential.push(list)
-            seen.add(key)
-          }
-        }
+        if (matches.length) potential.push([first, ...matches])
         const used = new Set(matches)
         rest = tail.filter((c) => !used.has(c))
       }
     }
-    return [
-      ...exact.map((c) => this.group('exact', c)),
-      ...variants.map((c) => this.group('format_variant', c)),
-      ...potential.map((c) => this.group('suspected', c)),
-    ]
+    return potential
   }
-  private group(kind: DuplicateGroup['kind'], copies: Copy[]): DuplicateGroup {
-    const { dedupePolicy } = this.policies()
+  private group(kind: DuplicateGroup['kind'], copies: Copy[], dedupePolicy: LibraryPolicies['dedupePolicy']): DuplicateGroup {
     const preferred =
       dedupePolicy === 'prefer_zspace' ? 'zspace' : dedupePolicy === 'prefer_local' ? 'local' : null
     const ordered = [...copies].sort(
@@ -566,6 +584,7 @@ export class LibraryManagement {
         a.id - b.id,
     )
     const [keep, ...remove] = ordered
+    const sameDirectory = remove.every((copy) => folderKey(copy) === folderKey(keep))
     return {
       id:
         kind +
@@ -575,20 +594,25 @@ export class LibraryManagement {
           .sort((a, b) => a - b)
           .join(','),
       kind,
+      sameDirectory,
+      ...(sameDirectory && { directoryName: keep.directory, folderPath: folderPath(keep) }),
       copies: ordered.map(({ enabled: _enabled, hash: _hash, duration: _duration, ...copy }) => copy),
       keepLocationId: keep.id,
       estimatedBytes: remove.reduce((sum, c) => sum + (c.size ?? 0), 0),
     }
   }
   private validatePlan(plan: DedupePlan) {
-    const indexed = new Map(this.copies(undefined, plan.groupId).map((c) => [c.id, c]))
+    const indexed = new Map(this.copies(undefined, plan.groupId, plan.directoryId).map((c) => [c.id, c]))
     const keepIds = new Set(plan.groups.map((g) => g.keepLocationId))
     const deleting = new Set<number>()
     for (const group of plan.groups) {
-      if (plan.groupId !== undefined &&
-        [group.keepLocationId, ...group.deleteLocationIds].some((id) => !indexed.has(id)))
-        throw new Error('副本已移出当前分组或失效，请重新扫描')
+      const keep = indexed.get(group.keepLocationId)
+      if ((plan.groupId !== undefined || plan.directoryId !== undefined || plan.sameDirectoryOnly) &&
+        (!keep || group.deleteLocationIds.some((id) => !indexed.has(id))))
+        throw new Error('副本已移出检查范围或失效，请重新扫描')
       for (const id of group.deleteLocationIds) {
+        if (plan.sameDirectoryOnly && folderKey(keep!) !== folderKey(indexed.get(id)!))
+          throw new Error('待清理副本与保留副本不在同一文件夹')
         if (keepIds.has(id) || deleting.has(id)) throw new Error('同一副本不能同时保留和删除，也不能重复删除')
         deleting.add(id)
       }
@@ -603,7 +627,7 @@ export class LibraryManagement {
       const remove = item.deleteLocationIds.map((id) => {
         const target = indexed.get(id)
         if (!target) throw new Error('待删副本已失效，请重新扫描')
-        if (item.kind !== 'exact' && !matchesGroup(item.kind, keep, target))
+        if (item.kind !== 'exact' && !matchesGroup(item.kind, keep, target, plan.sameDirectoryOnly))
           throw new Error('待清理副本不属于所选的重复分组')
         if (item.kind === 'exact' && keep.recordingId !== target.recordingId && keep.size !== target.size)
           throw new Error('副本大小不一致')
@@ -661,7 +685,7 @@ export class LibraryManagement {
                   throw new Error('目录配置指向同一个物理文件，已保留全部副本')
                 if (
                   (exact && (replica.size !== retention.size || replica.hash !== retention.hash)) ||
-                  (!exact && !matchesGroup(group.kind, keep, target))
+                  (!exact && !matchesGroup(group.kind, keep, target, plan.sameDirectoryOnly))
                 )
                   throw new Error('待删副本与保留副本的分组校验失败')
                 prepared.push({ target, replica })

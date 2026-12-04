@@ -83,6 +83,7 @@ export function SearchPage({
         defaultCategory: '',
         enabled: true,
         watchEnabled: true,
+        autoAsr: true,
       })
       setDirs({ local: await media('directories', undefined), zspace: dirs.zspace })
       await refresh()
@@ -132,7 +133,7 @@ export function SearchPage({
                 }} />新增录像自动转写</label>
               <button onClick={() => setRefreshHistory(true)}>刷新历史字幕</button>
               <button
-                disabled={busy || !init.directories}
+                disabled={busy}
                 onClick={() =>
                   void act(async () => {
                     await media('fillSubtitles', { groupId })

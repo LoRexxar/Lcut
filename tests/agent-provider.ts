@@ -116,6 +116,27 @@ export async function modelEndpoint() {
               { recordingIds: [1], action: { type: 'metadata', category: 'AI 验收分类', addTags: ['赛事'] } },
             ],
           ]
+        : prompt.includes('制定去重清理方案')
+          ? (() => {
+            const status = responses[0] && JSON.parse(textResult(responses[0]))
+            const explicitId = Number(/directoryId=(\d+)/.exec(prompt)?.[1])
+            const directory = status?.directories.find((dir: { id: number; name: string }) =>
+              explicitId ? dir.id === explicitId : prompt.includes(dir.name))
+            const scope = { groupId: directory?.groupId, directoryId: directory?.id, sameDirectoryOnly: true }
+            const scan = responses[1] && JSON.parse(textResult(responses[1]))
+            return [
+              ['get_library_status', {}],
+              ['scan_duplicates', { ...scope, kind: 'format_variant' }],
+              ['propose_dedupe_cleanup', {
+                ...scope,
+                groups: scan?.groups.map((g: { copies: { id: number; format: string }[] }) => ({
+                  kind: 'format_variant',
+                  keepLocationId: g.copies.find((c) => c.format === 'mp4')?.id,
+                  deleteLocationIds: g.copies.filter((c) => c.format === 'flv').map((c) => c.id),
+                })),
+              }],
+            ]
+          })()
         : prompt.includes('清理重复副本')
           ? [
               ['scan_duplicates', {}],
@@ -123,7 +144,7 @@ export async function modelEndpoint() {
                 'propose_dedupe_cleanup',
                 {
                   groups: responses.length
-                    ? JSON.parse(textResult(responses[0]))
+                    ? JSON.parse(textResult(responses[0])).groups
                         .filter((g: { kind: string }) => g.kind === 'exact')
                         .slice(0, 1)
                         .map((g: { copies: { id: number; kind: string }[] }) => {

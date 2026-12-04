@@ -7,6 +7,7 @@ import { createSaveQueue, useAutoSave } from '../autoSave'
 import { configChanges, fromConfig, type ConfigDraft } from './configDraft'
 import type { Job } from '../../../shared/ipc'
 import type { AsrPriority } from '../../../shared/ipc/agent'
+import type { DirectoryPriority } from '../../../shared/ipc/management'
 import type { MediaConfig, ModelStatus, Params, MediaResults } from '../../../shared/ipc/media'
 import { media, changedJobs, useActions } from './common'
 
@@ -22,6 +23,59 @@ const audioPresets = [
 ]
 const saveQueue = createSaveQueue()
 const incompleteText = '当前项尚未填写完整，补全后自动保存'
+
+function AutoAsrDirectories() {
+  const [rows, setRows] = useState<DirectoryPriority[]>()
+  const [saved, setSaved] = useState(false)
+  const { act, busy } = useActions()
+  const refresh = async () => setRows(await media('directoryPriorities', undefined))
+  useEffect(() => { void act(refresh) }, [])
+
+  const save = (changes: { id: number; autoAsr: boolean }[]) => void act(async () => {
+    setSaved(false)
+    try {
+      for (const change of changes) await media('setDirectoryAutoAsr', change)
+      setSaved(true)
+    } finally {
+      await refresh()
+    }
+  })
+  const apply = (mode: 'all' | 'local' | 'none') => {
+    const changes = (rows ?? []).flatMap((dir) => {
+      const autoAsr = mode === 'all' || (mode === 'local' && dir.kind === 'local')
+      return autoAsr === dir.autoAsr ? [] : [{ id: dir.id, autoAsr }]
+    })
+    save(changes.sort((a, b) => Number(b.autoAsr) - Number(a.autoAsr)))
+  }
+  return (
+    <section className="panel media-box media-stack auto-asr-directories" aria-label="自动转写目录范围">
+      <div className="media-row">
+        <h2>自动转写目录范围</h2>
+        {rows && <Pill tone="info">已开启 {rows.filter((dir) => dir.autoAsr).length} / {rows.length} 个目录</Pill>}
+      </div>
+      <small>全局开启自动转写后，仅下方勾选的目录在新增录像时会自动转写。其他目录仍可随时手动转写或按需初始化。</small>
+      {!!rows?.length && <div className="buttons">
+        <button disabled={busy} onClick={() => apply('all')}>全部开启</button>
+        <button disabled={busy} onClick={() => apply('local')}>仅本地目录</button>
+        <button disabled={busy} onClick={() => apply('none')}>全部关闭</button>
+        <span role="status">{busy ? '正在保存…' : saved ? '已自动保存' : ''}</span>
+      </div>}
+      {rows?.length === 0 && <small>请先在录像目录管理中挂载目录。</small>}
+      {rows?.map((dir) => <div className="media-row" key={dir.id}>
+        <div>
+          <b>{dir.name}</b>{' '}
+          <Pill tone={dir.kind === 'local' ? 'neutral' : 'info'}>{dir.kind === 'local' ? '本地' : '极空间'}</Pill>
+          <small>{dir.groupName ?? '未分组'} · {dir.path || '根目录'}{dir.enabled ? '' : ' · 已停用'}</small>
+        </div>
+        <label className="inline">
+          <input type="checkbox" aria-label={dir.name + ' 自动转写'} checked={dir.autoAsr} disabled={busy}
+            onChange={(e) => save([{ id: dir.id, autoAsr: e.target.checked }])} />
+          自动转写
+        </label>
+      </div>)}
+    </section>
+  )
+}
 function AsrTest({ engine, beforeTest }: { engine?: Params<'testAsr'>; beforeTest?: () => Promise<void> }) {
   const [busy, setBusy] = useState(false)
   const [result, show] = useState<MediaResults['testAsr']>()
@@ -290,6 +344,7 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
           <button onClick={() => setRefreshHistory(true)}>刷新历史字幕</button>
         </div>
       </section>
+      <AutoAsrDirectories />
       {refreshHistory && <AsrRefresh close={() => setRefreshHistory(false)}
         initialEngine={enabled.find((engine) => engine !== 'offline')} />}
       <section className="panel media-box">

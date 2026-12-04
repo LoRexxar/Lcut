@@ -106,12 +106,12 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT id,name,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,
-      watch_enabled watchEnabled,enabled,priority,group_id groupId FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
+      watch_enabled watchEnabled,enabled,auto_asr autoAsr,priority,group_id groupId FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
       )
       .all() as Directory[]
-    return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled }))
+    return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled, autoAsr: !!r.autoAsr }))
   }
-  async save(input: Params<'saveDirectory'>) {
+  async save(input: Params<'saveDirectory'>, onAutoAsrDisabled?: () => void) {
     if (!isAbsolute(input.path)) throw new Error('请选择绝对目录')
     const old = this.directories().find((d) => d.id === input.id)
     const path = input.path === old?.path ? old.path : await realpath(input.path)
@@ -122,6 +122,7 @@ export class Library {
     if (this.directories().some((d) => d.id !== input.id && d.path.toLowerCase() === path.toLowerCase()))
       throw new Error('目录已存在')
     const group = directoryGroup(this.db, input.groupId ?? old?.groupId ?? undefined)
+    const autoAsr = input.autoAsr ?? old?.autoAsr ?? true
     const values = [
       input.name,
       path,
@@ -130,13 +131,14 @@ export class Library {
       +input.enabled,
       +input.watchEnabled,
       group,
+      +autoAsr,
     ]
     const id = this.db.transaction(() => {
       if (input.id === undefined) {
         const created = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,group_id,kind) VALUES(?,?,?,?,?,?,?,'local')",
+              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,group_id,auto_asr,kind) VALUES(?,?,?,?,?,?,?,?,'local')",
             )
             .run(...values).lastInsertRowid,
         )
@@ -150,10 +152,11 @@ export class Library {
       }
       this.db
         .prepare(
-          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=?,group_id=? WHERE id=?',
+          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=?,group_id=?,auto_asr=? WHERE id=?',
         )
         .run(...values, old.id)
       reconcileMounts(this.db, 'local')
+      if (old.autoAsr && !autoAsr) onAutoAsrDisabled?.()
       return old.id
     })()
     await this.refreshMounts(id, [path, ...(old ? [old.path] : [])])

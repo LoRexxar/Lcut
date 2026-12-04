@@ -1,0 +1,1 @@
+ALTER TABLE `storage_directories` ADD `auto_asr` integer DEFAULT true NOT NULL;

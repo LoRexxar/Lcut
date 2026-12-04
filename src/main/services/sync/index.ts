@@ -78,7 +78,7 @@ export class Sync {
     private library: Library,
     private enqueue: (type: 'sync' | 'pull', task: SyncTask) => number,
     private quietMs = () => 0,
-    private ready?: (id: number, state: AsrReadiness) => void,
+    private ready?: (id: number, dir: number, state: AsrReadiness) => void,
   ) {
     this.db
       .prepare("INSERT OR IGNORE INTO media_settings(key,value) VALUES('transfer_namespace',?)")
@@ -376,7 +376,7 @@ export class Sync {
       const rid = recording ?? old?.recordingId
       if (rid) {
         if (manual && !old) v.partial = rid
-        this.ready?.(rid, {
+        this.ready?.(rid, id, {
           priority: manual || v.changed > v.since ? 2 : 0,
           requested: manual || !!v.requested,
           reread: manual || (!!v.partial && old?.mtime !== Date.parse(e.ModTime)),

@@ -71,6 +71,13 @@
       "when": 1796304450347,
       "tag": "0009_jobs_status_id",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796342815787,
+      "tag": "0010_directory_auto_asr",
+      "breakpoints": true
     }
   ]
 }

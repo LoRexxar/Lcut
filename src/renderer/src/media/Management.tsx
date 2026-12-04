@@ -378,41 +378,56 @@ export function BatchEditor({
 }
 
 type Decision = { keep: number; remove: number[] }
-export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; close: () => void; refresh: () => void }) {
-  const [groupId, setGroupId] = useState(group?.id)
+const duplicateTypes = {
+  exact: '精确重复',
+  format_variant: '同名不同后缀',
+  suspected: '同标题疑似重复',
+}
+export function DedupePanel({ groupId: initialGroup, libraryGroups, close, refresh, openAgent }: {
+  groupId?: number
+  libraryGroups: LibraryGroup[]
+  close: () => void
+  refresh: () => void
+  openAgent: (draft: string) => void
+}) {
+  const [groupId, setGroupId] = useState(initialGroup)
+  const [directoryId, setDirectoryId] = useState<number>()
+  const [sameDirectoryOnly, setSameDirectoryOnly] = useState(true)
   const [groups, set] = useState<DuplicateGroup[]>()
   const [decisions, setDecisions] = useState<Record<string, Decision>>({})
   const [scope, setScope] = useState<'all' | 'cross' | 'local' | 'zspace'>('all')
-  const [kind, setKind] = useState<'all' | DuplicateGroup['kind']>('all')
-  const [directories, setDirectories] = useState<DirectoryPriority[]>([])
+  const [kind, setKind] = useState<'all' | DuplicateGroup['kind']>('format_variant')
+  const [mounted, setMounted] = useState<DirectoryPriority[]>([])
   const [targets, setTargets] = useState(new Set<number>())
   const [format, setFormat] = useState('mp4')
   const [result, show] = useState<BatchResult>()
   const { act, busy } = useActions()
-  const load = () =>
-    act(async () => {
-      const [data, dirs] = await Promise.all([
-        media('libraryDuplicates', { groupId }),
-        media('directoryPriorities', undefined),
-      ])
-      setDirectories(dirs.filter((dir) => groupId === undefined || dir.groupId === groupId))
-      set(data)
-      setDecisions(
-        Object.fromEntries(
-          data.map((g) => [
-            g.id,
-            {
-              keep: g.keepLocationId,
-              remove:
-                g.kind === 'exact' && !targets.size ? g.copies.filter((c) => c.id !== g.keepLocationId).map((c) => c.id) : [],
-            },
-          ]),
-        ),
-      )
-    })
+  const selectedGroup = libraryGroups.find((item) => item.id === groupId)
+  const inGroup = mounted.filter((dir) => groupId === undefined || dir.groupId === groupId)
+  const selectedDir = inGroup.find((dir) => dir.id === directoryId)
+  const directories = directoryId === undefined ? inGroup : inGroup.filter((dir) => dir.id === directoryId)
+  const query = { groupId, directoryId, sameDirectoryOnly, kind: kind === 'all' ? undefined : kind }
+  const load = async () => {
+    set(undefined)
+    const [data, dirs] = await Promise.all([
+      media('libraryDuplicates', query),
+      media('directoryPriorities', undefined),
+    ])
+    setMounted(dirs)
+    setDecisions(Object.fromEntries(data.map((g) => [
+      g.id,
+      {
+        keep: g.keepLocationId,
+        remove: g.kind === 'exact' && !targets.size
+          ? g.copies.filter((c) => c.id !== g.keepLocationId).map((c) => c.id) : [],
+      },
+    ])))
+    set(data)
+  }
   useEffect(() => {
-    void load()
-  }, [groupId])
+    show(undefined)
+    void act(load)
+  }, [groupId, directoryId, sameDirectoryOnly, kind])
   const exact = groups?.filter((g) => g.kind === 'exact').length ?? 0
   const variants = groups?.filter((g) => g.kind === 'format_variant').length ?? 0
   const visible = (groups ?? []).filter((g) => {
@@ -464,6 +479,8 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
     void act(async () => {
       const plan: DedupePlan = {
         groupId,
+        directoryId,
+        sameDirectoryOnly,
         groups: visible.flatMap((g) => {
           const d = decisions[g.id]
           return d.remove.length
@@ -476,6 +493,18 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
       await load()
     })
   }
+  function handoff() {
+    const groupLabel = selectedGroup ? `「${selectedGroup.name}」（groupId=${groupId}）` : '全部录像分组'
+    const dirLabel = selectedDir ? `「${selectedDir.name}」（directoryId=${directoryId}）` : '全部检查目录'
+    const sources = { all: '', cross: '。仅看跨本地与极空间的组', local: '。仅看本地组', zspace: '。仅看极空间组' }
+    openAgent([
+      '请检查重复副本并制定去重清理方案。',
+      `范围：${groupLabel}，${dirLabel}。sameDirectoryOnly=${sameDirectoryOnly}（${sameDirectoryOnly ? '仅比较同一挂载目录中同一文件夹的副本' : '允许跨目录比较'}）${sources[scope]}。`,
+      kind === 'all' ? '检查全部重复类型。' : `只检查${duplicateTypes[kind]}（kind=${kind}）。`,
+      format === 'priority' ? '按目录优先级保留副本。' : `同名不同后缀的副本优先保留 ${format.toUpperCase()}。`,
+      '请核对每组保留与待清理的文件并列出预计释放空间。生成清理草案后，等我确认再执行。',
+    ].join('\n'))
+  }
   return (
     <Drawer
       title="去重清理"
@@ -484,31 +513,51 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
       }}
     >
       <div className="media-stack">
-        {group && <label className="inline">去重范围
-          <select aria-label="去重范围" disabled={busy} value={groupId ?? ''}
-            onChange={(event) => {
+        <div className="media-form">
+          <label>录像分组
+            <select disabled={busy} value={groupId ?? ''} onChange={(event) => {
               setGroupId(Number(event.target.value) || undefined)
+              setDirectoryId(undefined)
               setTargets(new Set())
-              set(undefined)
-              show(undefined)
             }}>
-            <option value={group.id}>当前分组 · {group.name}</option>
-            <option value="">全部录像库</option>
-          </select>
-        </label>}
-        {!group && <small>范围 · 全部录像库</small>}
+              <option value="">全部录像库</option>
+              {libraryGroups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+          <label>检查目录
+            <select disabled={busy} value={directoryId ?? ''} onChange={(event) => {
+              setDirectoryId(Number(event.target.value) || undefined)
+              setTargets(new Set())
+              setScope('all')
+            }}>
+              <option value="">全部目录</option>
+              {inGroup.map((dir) => <option key={dir.id} value={dir.id}>
+                {dir.name} · {dir.kind === 'local' ? '本地' : '极空间'}
+              </option>)}
+            </select>
+          </label>
+          <label className="wide">
+            <input type="checkbox" checked={sameDirectoryOnly} disabled={busy} onChange={(event) => {
+              setSameDirectoryOnly(event.target.checked)
+              if (scope === 'cross') setScope('all')
+            }} />
+            仅检查同一目录（同文件夹）内
+          </label>
+        </div>
         <div className="media-stack">
-          <b>
-            精确重复 {exact} 组 · 同名不同后缀 {variants} 组 · 疑似重复 {(groups?.length ?? 0) - exact - variants} 组
-          </b>
+          {groups && <b>{kind === 'all'
+            ? `精确重复 ${exact} 组 · 同名不同后缀 ${variants} 组 · 疑似重复 ${groups.length - exact - variants} 组`
+            : `${duplicateTypes[kind]} ${groups.length} 组`}</b>}
           <small>
             勾选 {chosen.length} 份 · 预计本地 {sizeLabel(bytes('local'))} · 极空间{' '}
             {sizeLabel(bytes('zspace'))}
           </small>
-          <Segments label="来源范围" value={scope} change={setScope}
-            choices={[[ 'all', '全部' ], [ 'cross', '跨本地与极空间' ], [ 'local', '仅本地' ], [ 'zspace', '仅极空间' ]]} />
+          {directoryId === undefined && <Segments label="来源范围" value={scope} change={setScope}
+            choices={sameDirectoryOnly
+              ? [['all', '全部'], ['local', '仅本地'], ['zspace', '仅极空间']]
+              : [['all', '全部'], ['cross', '跨本地与极空间'], ['local', '仅本地'], ['zspace', '仅极空间']]} />}
           <Segments label="重复类型" value={kind} change={setKind}
-            choices={[[ 'all', '全部类型' ], [ 'exact', '精确重复' ], [ 'format_variant', '同名不同后缀（' + variants + '）' ], [ 'suspected', '同标题疑似重复' ]]} />
+            choices={[[ 'all', '全部类型' ], [ 'exact', '精确重复' ], [ 'format_variant', '同名不同后缀' ], [ 'suspected', '同标题疑似重复' ]]} />
           {(kind === 'format_variant' || (kind === 'all' && variants > 0)) && <div className="buttons dedupe-format-actions">
             <label htmlFor="dedupe-format">优先保留后缀</label>
             <select id="dedupe-format" value={format} disabled={busy} onChange={(e) => setFormat(e.target.value)}>
@@ -521,7 +570,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
             <summary>指定清理目录{targets.size ? ' · 已选 ' + targets.size + ' 项' : ''}</summary>
             <div className="buttons">
               {directories.map((d) => <label key={d.id} className="buttons">
-                <input type="checkbox" checked={targets.has(d.id)} onChange={(e) => {
+                <input type="checkbox" checked={targets.has(d.id)} disabled={busy} onChange={(e) => {
                   const next = new Set(targets)
                   if (e.target.checked) next.add(d.id)
                   else next.delete(d.id)
@@ -535,16 +584,17 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
           </details>
           {conflict && <p role="alert">部分副本同时被选为保留和清理，请调整勾选后再执行。</p>}
           <div className="buttons">
-            <button disabled={busy} onClick={() => void load()}>
+            <button disabled={busy} onClick={() => void act(load)}>
               重新扫描
             </button>
+            <button disabled={busy} onClick={handoff}>交给 AI 助手分析去重</button>
             <button className="danger" disabled={busy || !chosen.length || conflict} onClick={clean}>
               清理勾选副本
             </button>
           </div>
         </div>
         {result && <ResultSummary result={result} />}
-        {busy && !groups && <p role="status">正在扫描副本并比对指纹…</p>}
+        {busy && !groups && <p role="status">正在检查重复副本…</p>}
         {!busy && groups && !visible.length && <p>当前范围内未发现重复副本。</p>}
         {visible.map((g) => (
           <details className="duplicate-group" key={g.id} open>
@@ -552,6 +602,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
               <Pill tone={g.kind === 'exact' ? 'info' : 'warn'}>
                 {{ exact: '精确重复', format_variant: '同名不同后缀', suspected: '疑似重复（需人工核对）' }[g.kind]}
               </Pill>{' '}
+              {g.sameDirectory && <><Pill tone="info">同目录</Pill>{' '}{g.directoryName} / {g.folderPath || '根目录'} · </>}
               {g.copies[0].title} · {g.copies.length} 份
             </summary>
             {g.copies.map((c) => (
@@ -569,7 +620,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
                   </small>
                 </div>
                 <div className="duplicate-decisions">
-                  <label>
+                  <label className="inline">
                     <input
                       type="radio"
                       name={g.id}
@@ -579,7 +630,7 @@ export function DedupePanel({ group, close, refresh }: { group?: LibraryGroup; c
                     />
                     保留
                   </label>
-                  <label>
+                  <label className="inline">
                     <input
                       type="checkbox"
                       checked={decisions[g.id]?.remove.includes(c.id) ?? false}

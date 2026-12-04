@@ -43,6 +43,7 @@ export const mediaInputs = {
     defaultStreamer: short,
     defaultCategory: short,
     enabled: z.boolean(),
+    autoAsr: z.boolean().optional(),
     watchEnabled: z.boolean(),
   }),
   removeDirectory: id,

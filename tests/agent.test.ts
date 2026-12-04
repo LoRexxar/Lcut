@@ -12,6 +12,7 @@ import { Subtitles } from '../src/main/services/asr/subtitles'
 import { modelEndpoint } from './agent-provider'
 import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
 import type { Catalog } from '../src/shared/ipc/agent'
+import type { DirectoryPriority, DuplicateGroup, LibraryGroup } from '../src/shared/ipc/management'
 import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
@@ -371,6 +372,50 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     )?.card
     assert.equal(protectedCard?.status, 'pending')
     assert.equal((await m.recordings({})).length, 1)
+    const mounted = (await m.nasDirs(undefined))[0]
+    const addVariant = async (format: string) => {
+      const rel = '去重验收.' + format
+      const file = join(share, rel)
+      await writeFile(file, '不同后缀副本 ' + format)
+      const { size, mtimeMs } = await stat(file)
+      const recording = Number(db.prepare('INSERT INTO recordings(title,file_size) VALUES(?,?)')
+        .run('去重验收', size).lastInsertRowid)
+      const replica = Number(db.prepare(`INSERT INTO recording_locations(recording_id,directory_id,relative_path,observed_size,observed_mtime,verified_at)
+        VALUES(?,?,?,?,?,?)`).run(recording, mounted.id, rel, size, mtimeMs, Date.now()).lastInsertRowid)
+      return { recording, replica, file }
+    }
+    const mp4 = await addVariant('mp4'), flv = await addVariant('flv')
+    new Subtitles(db, () => {}).save(flv.recording, 'imported', [{ startMs: 0, endMs: 400, text: '合并到 MP4' }])
+    const scopedRequest = '检查归档的同文件夹不同后缀副本，保留 MP4 清理 FLV，请制定去重清理方案'
+    const analyze = async () => {
+      await m.aiSend({ id: s.id, text: scopedRequest })
+      return (await m.aiLoad(s.id)).items.filter((item) => item.kind === 'tool').slice(-3)
+    }
+    const [status, scan, proposal] = await analyze()
+    const library = JSON.parse(status.result!) as { groups: LibraryGroup[]; directories: DirectoryPriority[] }
+    assert.ok(library.groups.some((group) => group.id === mounted.groupId))
+    assert.deepEqual(library.directories.find((dir) => dir.id === mounted.id),
+      (await m.directoryPriorities(undefined)).find((dir) => dir.id === mounted.id))
+    assert.equal(library.directories.find((dir) => dir.id === mounted.id)?.autoAsr, false)
+    const scanResult = JSON.parse(scan.result!) as { total: number; groups: (DuplicateGroup & { groupId: string })[] }
+    assert.equal(scanResult.total, 1)
+    assert.equal(scanResult.groups[0].sameDirectory, true)
+    assert.deepEqual(new Set(scanResult.groups[0].copies.map((copy) => copy.id)), new Set([mp4.replica, flv.replica]))
+    const scoped = proposal.card!
+    assert.equal(scoped.status, 'pending')
+    assert.match(scoped.snapshot!, /^[0-9a-f]{64}$/)
+    assert.ok(await stat(flv.file))
+    db.prepare('UPDATE recording_locations SET observed_mtime=observed_mtime-1 WHERE id=?').run(flv.replica)
+    const stale = await m.aiDecide({ session: s.id, card: scoped.id, confirm: true })
+    await wait(() => queue.list().some((j) => j.id === stale.jobs[0] && j.status === 'succeeded'))
+    assert.equal((await m.aiDecide({ session: s.id, card: scoped.id, confirm: true })).result?.failed, 1)
+    assert.ok(await stat(flv.file))
+    const fresh = (await analyze())[2].card!
+    const approvedScoped = await m.aiDecide({ session: s.id, card: fresh.id, confirm: true })
+    await wait(() => queue.list().some((j) => j.id === approvedScoped.jobs[0] && j.status === 'succeeded'))
+    assert.equal((await m.aiDecide({ session: s.id, card: fresh.id, confirm: true })).result?.succeeded, 1)
+    assert.equal((await m.transcript(mp4.recording))[0].text, '合并到 MP4')
+    await assert.rejects(stat(flv.file), { code: 'ENOENT' })
     const paused = m.aiSend({ id: s.id, text: '停止测试' })
     await wait(() => http.calls.some((c) => c.step === 'abort'))
     await m.aiAbort(s.id)

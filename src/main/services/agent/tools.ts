@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentTool } from '@earendil-works/pi-agent-core'
-import { batchPlan, dedupePlan, recordingQuery } from '../../../shared/ipc/management'
+import { batchPlan, dedupePlan, duplicateQuery, recordingQuery, type DuplicateGroup, type DuplicateQuery } from '../../../shared/ipc/management'
 import type { LibraryManagement } from '../library/management'
 import { mediaInputs, type MediaResults, type Params } from '../../../shared/ipc/media'
 import { defaultBili } from '../publish'
@@ -84,6 +84,7 @@ export class AgentTools {
   }
   definitions(userText = '', session = '', mode: AiSettings['executionMode'] = 'confirm') {
     const insights = this.insights
+    const scans: { scope: DuplicateQuery; groups: DuplicateGroup[] }[] = []
     const propose = (proposal: Proposal) => {
       this.validate(proposal)
       return { id: randomUUID(), proposal, status: 'pending', jobs: [] } satisfies Card
@@ -164,9 +165,20 @@ export class AgentTools {
       ),
       tool(
         'scan_duplicates',
-        '只读扫描全库精确和疑似重复副本，返回保留建议和预计释放空间',
-        z.strictObject({}),
-        (_, signal) => this.management.duplicates(signal ?? AbortSignal.timeout(180000)),
+        '只读扫描重复副本。可按分组、目录、同一文件夹和重复类型筛选，返回副本 ID、格式、大小与验证时间',
+        duplicateQuery.extend({ limit: z.number().int().min(1).max(200).default(50) }),
+        async ({ limit, ...scope }, signal) => {
+          const data = await this.management.duplicates(signal ?? AbortSignal.timeout(180000), scope)
+          const groups = data.slice(0, limit)
+          scans.push({ scope, groups })
+          const counts = { exact: 0, format_variant: 0, suspected: 0 }
+          for (const group of data) counts[group.kind]++
+          return {
+            total: data.length,
+            counts,
+            groups: groups.map(({ id: groupId, ...group }) => ({ groupId, ...group })),
+          }
+        },
       ),
       tool(
         'propose_batch_manage',
@@ -191,11 +203,20 @@ export class AgentTools {
       ),
       tool(
         'propose_dedupe_cleanup',
-        '用去重扫描提供的副本 ID 生成需人工确认的清理草案，每组必须明确保留副本',
+        '当用户明确要求清理或去重时，用本轮扫描返回的副本 ID 生成需人工确认的草案。沿用扫描分组、目录及同一文件夹范围，每组明确保留副本',
         dedupePlan,
         (input) => {
-          if (!/清理|删除|移除/.test(userText) || /不要.*(?:删|清理)|禁止删|不删除|仅检查/.test(userText))
+          if (!/清理|删除|移除|去重/.test(userText) ||
+              /(?:不要|禁止|无需|暂不|先不|不必|只分析|仅分析|只读).{0,12}(?:删|移除|清理|去重)|不删除|(?:仅|只)检查(?:重复|副本|录像|$)/.test(userText))
             throw new Error('先向用户展示只读去重建议')
+          const matchesScan = input.groups.every((item) => scans.some(({ scope, groups }) =>
+            scope.groupId === input.groupId && scope.directoryId === input.directoryId &&
+            !!scope.sameDirectoryOnly === !!input.sameDirectoryOnly && groups.some((group) =>
+              group.kind === item.kind && group.copies.some((copy) => copy.id === item.keepLocationId) &&
+              item.deleteLocationIds.every((id) => group.copies.some((copy) => copy.id === id)),
+            ),
+          ))
+          if (!matchesScan) throw new Error('请先在本轮扫描范围内核对要保留和清理的副本')
           return {
             ...propose({ kind: 'dedupe_cleanup', input }),
             dedupePreview: this.management.describeDedupe(input),
@@ -229,9 +250,8 @@ export class AgentTools {
               counts: db
                 .prepare('SELECT sync_status status,count(*) count FROM recordings GROUP BY sync_status')
                 .all(),
-              directories: db
-                .prepare('SELECT id,name,kind FROM storage_directories WHERE is_cache=0 ORDER BY id')
-                .all(),
+              groups: this.management.groups(),
+              directories: this.management.directories(),
               recent: db
                 .prepare(
                   'SELECT id,title,streamer_name streamer FROM recordings ORDER BY recorded_at DESC LIMIT 30',

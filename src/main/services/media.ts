@@ -96,7 +96,7 @@ export function createMedia(
     if (active) {
       if (active.status === 'pending') {
         const pending = JSON.parse(active.payload_json) as AsrPayload
-        if ((force || !pending.force) && (priority || !automatic) && (!automatic || pending.zspaceInit === undefined))
+        if ((force || !pending.force) && (priority || !automatic) && (!automatic || pending.automatic))
           updateAsrJob.run(priority, JSON.stringify(payload), active.id)
         return active.id
       }
@@ -119,7 +119,7 @@ export function createMedia(
     queue().notify()
     return result
   })
-  const queueAsrBatch = db.transaction((candidates: AsrCandidate[], forceEngine?: AsrEngine, skipActive = false) => {
+  const queueAsrBatch = db.transaction((candidates: AsrCandidate[], forceEngine?: AsrEngine, skipActive = false, automatic = false) => {
     if (!candidates.length) return []
     const active = new Map<number, ActiveAsr>()
     const jobs = db.prepare(`SELECT id,status,payload_json,json_extract(payload_json,'$.id') recordingId
@@ -131,7 +131,7 @@ export function createMedia(
     }
 
     const results = candidates.filter(({ id }) => !skipActive || !active.has(id)).map(({ id, revision }) =>
-      prepareAsr({ id, revision, automatic: false, ...(forceEngine && { engine: forceEngine, force: true }) }, active.get(id), 0))
+      prepareAsr({ id, revision, automatic, ...(forceEngine && { engine: forceEngine, force: true }) }, active.get(id), 0))
     const pending = results.filter((result): result is AsrPayload => typeof result !== 'number')
     const inserted = queue().enqueueBatch('asr', pending, 1)
     if (results.length && !inserted.length) queue().notify()
@@ -157,11 +157,12 @@ export function createMedia(
       window()?.webContents.send('recordings-changed')
     }, 120)
   }
-  function onReady(id: number, state: AsrReadiness) {
+  const autoAsrDirectory = db.prepare('SELECT 1 FROM storage_directories WHERE id=? AND enabled AND auto_asr AND NOT is_cache')
+  function onReady(id: number, dir: number, state: AsrReadiness) {
     recordingsChanged()
     if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
 
-    if (!state.requested && aiSettings.read().autoAsr === 'off') return
+    if (!state.requested && (aiSettings.read().autoAsr === 'off' || !autoAsrDirectory.get(dir))) return
     if (!state.reread && db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
       return
     return queueAsr({ id }, !state.requested, state.priority)
@@ -174,7 +175,7 @@ export function createMedia(
     (id) => enqueue('scan', { id }, true),
     {
       ready: (id, dir, state) => {
-        const job = onReady(id, state)
+        const job = onReady(id, dir, state)
         if (!state.partial) sync.trigger('after_ready', id, dir, job)
       },
       match: (size, hash, s) => sync.matchRemote(size, hash, s),
@@ -194,11 +195,11 @@ export function createMedia(
     const candidates = db
       .prepare(
         `SELECT r.id,r.recorded_at revision FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND d.kind='local' AND NOT d.is_cache AND d.id=?)
+      WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND d.auto_asr AND d.kind='local' AND NOT d.is_cache AND d.id=?)
       AND NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active) ORDER BY r.recorded_at DESC,r.id DESC`,
       )
       .all(dir) as AsrCandidate[]
-    queueAsrBatch(candidates)
+    queueAsrBatch(candidates, undefined, true, true)
   }
   const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source)
@@ -344,7 +345,7 @@ export function createMedia(
       async run(job, p, s) {
         const x = JSON.parse(job.payloadJson)
         await sync.exclusive(async () => {
-          await library.scan(x.id, p, s, x.manual)
+          await library.scan(x.id, p, s)
           if (x.manual) fill(x.id)
         })
       },
@@ -401,12 +402,16 @@ export function createMedia(
     if (engine) aiSettings.setAsrPriority(aiSettings.legacyAsrPriority(engine))
     if (x.autoAsr === 'off') cancelPendingAutomaticAsr()
   }
-  const cancelPendingAutomaticAsr = db.transaction(() => {
+  const cancelPendingAutomaticAsr = db.transaction((checkDirectories = false) => {
     const pending = db
       .prepare(
-        "SELECT id,json_extract(payload_json,'$.id') recordingId FROM jobs WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1",
+        `SELECT id,json_extract(payload_json,'$.id') recordingId FROM jobs
+        WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1
+        AND (NOT ? OR NOT EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+          WHERE l.recording_id=json_extract(jobs.payload_json,'$.id') AND l.state='present'
+            AND d.enabled AND d.auto_asr AND NOT d.is_cache))`,
       )
-      .all() as { id: number; recordingId: number }[]
+      .all(+checkDirectories) as { id: number; recordingId: number }[]
     queue().cancelPending(pending.map((job) => job.id))
     if (!pending.length) return
     db.prepare(`
@@ -423,6 +428,7 @@ export function createMedia(
     `).run(JSON.stringify(pending.map((job) => job.recordingId)))
     recordingsChanged()
   })
+  const cancelOutOfScopeAsr = () => cancelPendingAutomaticAsr(true)
   const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
     LEFT JOIN library_groups g ON g.id=d.group_id
     WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND NOT d.is_cache
@@ -622,7 +628,7 @@ export function createMedia(
     nasDirSave: (d) =>
       sync.exclusive(() => {
         const previous = storage.dirs().find((dir) => dir.id === d.id)
-        const id = storage.saveDir(d)
+        const id = storage.saveDir(d, cancelOutOfScopeAsr)
         refreshNasMounts([{ ...d, id }, ...(previous ? [previous] : [])])
       }),
     nasDirsMount: (dirs) =>
@@ -778,19 +784,18 @@ export function createMedia(
         ? sync.exclusive(() => sync.checkNas(x.dir, x.file, true))
         : library.readWaiting(x.dir, x.file),
     fillSubtitles: (input) => {
-      const selected = (dir: { enabled: boolean; groupId?: number | null }) =>
-        dir.enabled && (input?.groupId === undefined || dir.groupId === input.groupId)
-      for (const d of library.directories().filter(selected))
+      const selected = library.directories().filter((dir) =>
+        dir.enabled && dir.autoAsr && (input?.groupId === undefined || dir.groupId === input.groupId))
+      if (!selected.length) throw new Error('当前范围内没有启用自动转写的本地目录，请在转写设置中开启后重试')
+      for (const d of selected)
         enqueue('scan', { id: d.id, manual: true }, true)
-      for (const d of storage.dirs().filter(selected))
-        enqueue('sync', { action: 'scan', id: d.id, manual: true }, true)
     },
     directories: () => library.directories(),
     async chooseFolder() {
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
       return r.canceled ? null : r.filePaths[0]
     },
-    saveDirectory: (d) => sync.exclusive(() => library.save(d)),
+    saveDirectory: (d) => sync.exclusive(() => library.save(d, cancelOutOfScopeAsr)),
     removeDirectory: (id) => sync.exclusive(() => library.remove(id)),
     scan: (id) => {
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
@@ -817,6 +822,12 @@ export function createMedia(
     assignDirectoryGroup: (input) => sync.exclusive(() => management.assignDirectory(input)),
     deleteLibraryGroup: (id) => sync.exclusive(() => management.deleteGroup(id)),
     setDirectoryPriority: ({ id, priority }) => management.priority(id, priority),
+    setDirectoryAutoAsr: db.transaction(({ id, autoAsr }: Params<'setDirectoryAutoAsr'>) => {
+      if (!db.prepare('UPDATE storage_directories SET auto_asr=? WHERE id=? AND NOT is_cache').run(+autoAsr, id).changes)
+        throw new Error('录像目录不存在')
+      if (!autoAsr) cancelOutOfScopeAsr()
+      recordingsChanged()
+    }),
     libraryPolicies: () => management.policies(),
     setLibraryPolicies: (p) => management.setPolicies(p),
     librarySelect: (q) => management.select(q),
@@ -826,7 +837,7 @@ export function createMedia(
       p.action.type === 'delete'
         ? management.runApproved({ kind: 'batch_manage', input: p }, p.snapshot, AbortSignal.timeout(900000))
         : management.batch(p, AbortSignal.timeout(900000)),
-    libraryDuplicates: (input) => management.duplicates(AbortSignal.timeout(180000), input?.groupId),
+    libraryDuplicates: (input) => management.duplicates(AbortSignal.timeout(180000), input),
     libraryDedupe: (p) => management.cleanup(p, AbortSignal.timeout(900000)),
     recordings: (q) => library.list(q),
     metadata: (r) => library.edit(r),

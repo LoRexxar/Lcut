@@ -77,7 +77,7 @@ const confirmation = {
   publish: '保存文案',
   highlights: '保存高光',
   batch_manage: '确认执行',
-  dedupe_cleanup: '确认清理',
+  dedupe_cleanup: '确认执行',
   operation: '确认执行',
 }
 
@@ -326,17 +326,30 @@ function ExecutionMode() {
     {mode === 'direct' && <small>物理删除与冷释放仍需确认</small>}
   </div>
 }
-export function AgentPage(links: Links & { selection: RecordingSelection[]; clearSelection: () => void; openAuth: () => void }) {
+export function AgentPage(links: Links & {
+  selection: RecordingSelection[]
+  clearSelection: () => void
+  openAuth: () => void
+  initialDraft?: string
+  consumeDraft: () => void
+}) {
   const modelCatalog = useModelCatalog()
   const [rows, setRows] = useState<SessionRow[]>([]),
     [id, select] = useState(''),
     [view, show] = useState<SessionView>(),
-    [text, setText] = useState(''),
+    [text, setText] = useState(links.initialDraft ?? ''),
     [sending, setSending] = useState('')
   const [drafts, setDrafts] = useState<Card[]>(),
     { act, setNotice } = useActions()
   const bottom = useRef<HTMLDivElement>(null),
     follow = useRef(true)
+  const input = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    if (!links.initialDraft) return
+    setText(links.initialDraft)
+    input.current?.focus()
+    links.consumeDraft()
+  }, [links.initialDraft])
   const list = async () => {
     const l = await media('aiList', undefined)
     setRows(l)
@@ -563,6 +576,7 @@ export function AgentPage(links: Links & { selection: RecordingSelection[]; clea
             }}
           >
             <textarea
+              ref={input}
               aria-label="对话内容"
               placeholder="输入消息，Shift + Enter 换行"
               maxLength={32000}

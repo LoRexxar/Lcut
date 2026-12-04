@@ -58,6 +58,7 @@ test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及�
     assert.equal(ai.read().autoAsr, 'off')
     assert.equal(db.prepare("SELECT 1 FROM media_settings WHERE key='asr.priority'").pluck().get(), 1)
     assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null])
+    assert.deepEqual(db.prepare('SELECT auto_asr FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 1])
     assert.equal(db.prepare('SELECT relative_path FROM recording_locations').pluck().get(), '旧录像.mp4')
     assert.equal(new Subtitles(db, () => {}).list(1)[0].text, '升级保留字幕')
     assert.equal((db.pragma('foreign_key_check') as unknown[]).length, 0)
@@ -294,6 +295,7 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
       manager.directories().map((d) => d.priority),
       [40, 20, 0],
     )
+    assert.equal(manager.directories().find((d) => d.id === remote)?.autoAsr, false)
     const r = record('同一原片', 100),
       mixed = record('副本别名', 250),
       other = record('独立作品', 990)
@@ -383,6 +385,33 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     await assert.rejects(stat(join(nas, '直播导出.ts')), { code: 'ENOENT' })
     assert.ok(await stat(join(a, '归档片段.mp4')))
 
+    await Promise.all([join(a, '同批'), join(a, '不同子目录')].map((dir) => mkdir(dir)))
+    const current = record('当前封装', 450), legacy = record('旧封装', 451)
+    const mp4 = await file(current, high, a, '同批/live.mp4', '当前封装')
+    const flv = await file(legacy, high, a, '同批/live.flv', '旧封装')
+    const anotherFolder = await file(record('旧封装', 452), high, a, '不同子目录/live.flv', '独立录像')
+    await file(record('当前封装', 453), high, a, '同批/li-ve.ts', '其他录像')
+    const backupCopy = await file(current, remote, nas, 'live.mp4', '当前封装')
+    subs.save(legacy, 'imported', [{ startMs: 0, endMs: 400, text: '沿用旧封装字幕' }])
+    const scope = { directoryId: high, sameDirectoryOnly: true, kind: 'format_variant' as const }
+    const [sameFolder, ...extra] = await manager.duplicates(signal, scope)
+    assert.deepEqual(extra, [])
+    assert.deepEqual([sameFolder.sameDirectory, sameFolder.directoryName, sameFolder.folderPath], [true, '待整理', '同批'])
+    assert.deepEqual(sameFolder.copies.map((copy) => copy.id), [mp4, flv])
+    const choice = selectDedupe(sameFolder, new Set([high]), 'mp4')
+    assert.deepEqual(choice, { keep: mp4, remove: [flv] })
+    const planFor = (deleteLocationIds: number[]) => ({
+      directoryId: high, sameDirectoryOnly: true,
+      groups: [{ kind: sameFolder.kind, keepLocationId: choice.keep, deleteLocationIds }],
+    })
+    assert.equal((await manager.cleanup(planFor([backupCopy]), signal)).failed, 1)
+    assert.equal((await manager.cleanup(planFor([anotherFolder]), signal)).failed, 1)
+    assert.equal((await manager.cleanup(planFor(choice.remove), signal)).succeeded, 1)
+    assert.equal(subs.list(current)[0].text, '沿用旧封装字幕')
+    assert.ok(await stat(join(a, '同批', 'live.mp4')))
+    assert.ok(await stat(join(nas, 'live.mp4')))
+    await assert.rejects(stat(join(a, '同批', 'live.flv')), { code: 'ENOENT' })
+
     await link(join(a, '归档片段.mp4'), join(b, '硬链接.mp4'))
     const hardStat = await stat(join(b, '硬链接.mp4'))
     const hard = Number(db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path,observed_size,observed_mtime) VALUES(?,?,?,?,?)')
@@ -416,7 +445,7 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     const gone = await manager.batch({ recordingIds: [r], action: { type: 'delete', mode: 'files' } }, signal)
     assert.equal(gone.succeeded, 1, JSON.stringify(gone))
     await assert.rejects(stat(join(nas, '原片归档.mp4')), { code: 'ENOENT' })
-    assert.equal(recycled, 3)
+    assert.equal(recycled, 4)
   } finally {
     await queue.stop()
     await sync.stopMonitoring()

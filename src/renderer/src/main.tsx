@@ -308,6 +308,7 @@ function Tasks({
 function App() {
   const [publishDraft, setPublishDraft] = useState<number>()
   const [agentSelection, setAgentSelection] = useState<RecordingSelection[]>([])
+  const [agentDraft, setAgentDraft] = useState<string>()
   const [page, setPage] = useState<Page>('系统状态概览')
   const content = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -520,6 +521,11 @@ function App() {
                 setAgentSelection(rows)
                 setPage('AI 助手')
               }}
+              openDedupeAgent={(draft) => {
+                setAgentSelection([])
+                setAgentDraft(draft)
+                setPage('AI 助手')
+              }}
               viewClip={viewClip}
               openNas={() => {
                 setCategory('极空间与同步')
@@ -651,6 +657,8 @@ function App() {
             <AgentPage
               openAuth={openProviderAccess}
               selection={agentSelection}
+              initialDraft={agentDraft}
+              consumeDraft={() => setAgentDraft(undefined)}
               clearSelection={() => setAgentSelection([])}
               jobStatus={(id) => {
                 const job = jobs.find((j) => j.id === id)

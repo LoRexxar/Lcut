@@ -146,17 +146,18 @@ export class Storage {
     return (
       this.db
         .prepare(
-          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,priority,group_id groupId FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
+          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,auto_asr autoAsr,priority,group_id groupId FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
         )
         .all() as NasDir[]
-    ).map((d) => ({ ...d, indexOnly: !!d.indexOnly, enabled: !!d.enabled }))
+    ).map((d) => ({ ...d, indexOnly: !!d.indexOnly, enabled: !!d.enabled, autoAsr: !!d.autoAsr }))
   }
-  saveDir(d: NasInput<'nasDirSave'>) {
+  saveDir(d: NasInput<'nasDirSave'>, onAutoAsrDisabled?: () => void) {
     const path = relPath(d.path)
     const dirs = this.dirs()
     const old = dirs.find((x) => x.id === d.id)
     const group = directoryGroup(this.db, d.groupId ?? old?.groupId ?? undefined)
-    const args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled, group]
+    const autoAsr = d.autoAsr ?? old?.autoAsr ?? false
+    const args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled, group, +autoAsr]
     const c = this.connectionRows().find((x) => x.id === d.connectionId)
     if (!c) throw new Error('极空间实例不存在')
     if (c.preferProtocol !== 'webdav_only' && smbServerRoot(c) && !path)
@@ -173,7 +174,7 @@ export class Storage {
         const id = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,group_id,kind) VALUES(?,?,?,?,?,?,?,?,'zspace')",
+              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,group_id,auto_asr,kind) VALUES(?,?,?,?,?,?,?,?,?,'zspace')",
             )
             .run(...args).lastInsertRowid,
         )
@@ -187,10 +188,11 @@ export class Storage {
         }
         this.db
           .prepare(
-            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=?,group_id=? WHERE id=?',
+            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=?,group_id=?,auto_asr=? WHERE id=?',
           )
           .run(...args, d.id)
         reconcileMounts(this.db, 'zspace', d.connectionId)
+        if (old.autoAsr && !autoAsr) onAutoAsrDisabled?.()
         return d.id
       }
     })()

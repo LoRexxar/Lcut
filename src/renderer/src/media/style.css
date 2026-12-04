@@ -900,6 +900,9 @@ legend {
 
 .dedupe-directories, .asr-failures { border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
 .dedupe-directories > .buttons, .dedupe-directories > button, .asr-failures > button { margin-top: 8px; }
+.auto-asr-directories .media-row > div { min-width: 0; overflow-wrap: anywhere; }
+.auto-asr-directories .media-row > div small { display: block; }
+.auto-asr-directories .media-row .inline { flex: none; }
 .asr-failures .media-row { margin-top: 8px; }
 .asr-failures .media-row small { display: block; overflow-wrap: anywhere; }
 .clip-cue input[type="checkbox"] { flex: none; margin: 0 3px 0 2px; }

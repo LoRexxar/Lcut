@@ -213,7 +213,6 @@ test('大库启动扫描保留历史转写，手动补齐与取消合并写入�
     t.diagnostic('扫描并补齐 750 条本地历史字幕 ' + (performance.now() - fillStart).toFixed(1) + ' ms')
     assert.equal(asrJobs(), 750)
     notices = 0
-    db.exec("UPDATE jobs SET payload_json=json_set(payload_json,'$.automatic',1) WHERE type='asr'")
     const cancelStart = performance.now()
     media.methods.setAutoAsr(false)
     t.diagnostic('批量取消 750 条自动转写 ' + (performance.now() - cancelStart).toFixed(1) + ' ms')
@@ -224,6 +223,72 @@ test('大库启动扫描保留历史转写，手动补齐与取消合并写入�
   } finally {
     await queue.stop()
     await media.stop()
+    await tools.stop()
+    db.close()
+  }
+})
+
+test('目录转写范围过滤入库和补齐，并原子取消自动排队，保留手动及其他开启目录的任务', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lcut-directory-asr-'))
+  const paths = ['允许', '待关闭'].map((name) => join(root, name))
+  await Promise.all(paths.map((path) => mkdir(path)))
+  const store = openDatabase(':memory:', migrations), db = store.sqlite
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const { methods: api, handlers, stop } = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  const queue = new JobQueue(store.orm, handlers, () => {})
+  try {
+    await api.saveConfig({ quietSeconds: 1 })
+    await api.automation({ autoAsr: 'offline' })
+    for (const [i, path] of paths.entries()) {
+      await api.saveDirectory({ name: String(i), path, defaultStreamer: '', defaultCategory: '', watchEnabled: false, enabled: true })
+    }
+    const [enabled, disabled] = await api.directories(undefined)
+    assert.equal(enabled.autoAsr && disabled.autoAsr, true)
+    const video = (dir: number, name: string, color: string) => tools.run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':s=64x64:d=1', '-c:v', 'libx264', join(paths[dir], name + '.mp4'),
+    ])
+    await Promise.all([video(0, '保留排队', 'red'), video(1, '取消排队', 'blue'), video(1, '手动排队', 'green')])
+    const scan = async (id: number) => {
+      const job = await api.scan(id)
+      await handlers.scan.run(queue.list().find((item) => item.id === job)!, () => {}, AbortSignal.timeout(8000))
+    }
+    await scan(enabled.id)
+    await scan(disabled.id)
+    const byTitle = () => new Map(db.prepare('SELECT id,title,asr_status FROM recordings').all().map((row) => {
+      const record = row as { id: number; title: string; asr_status: string }
+      return [record.title, record] as const
+    }))
+    const stale = byTitle().get('取消排队')!
+    const manualId = byTitle().get('手动排队')!.id
+    const manual = await api.asr({ id: manualId })
+    const keptId = byTitle().get('保留排队')!.id
+    const location = db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,?,?)')
+    location.run(keptId, disabled.id, '另一份副本.mp4')
+    db.function('test_transaction', () => Number(db.inTransaction))
+    db.exec(`CREATE TRIGGER asr_directory_transaction BEFORE UPDATE OF auto_asr ON storage_directories
+      WHEN NOT test_transaction() BEGIN SELECT raise(ABORT,'缺少目录更新事务'); END;`)
+    await api.setDirectoryAutoAsr({ id: disabled.id, autoAsr: false })
+    const jobs = () => queue.list().filter((item) => item.type === 'asr')
+    assert.deepEqual(jobs().filter((job) => job.status === 'cancelled').map((job) => JSON.parse(job.payloadJson).id), [stale.id])
+    assert.equal(byTitle().get('取消排队')?.asr_status, 'pending')
+    assert.equal(jobs().find((job) => job.id === manual)?.status, 'pending')
+    assert.equal(jobs().find((job) => JSON.parse(job.payloadJson).id === keptId)?.status, 'pending')
+    await video(1, '关闭后入库', 'yellow')
+    await scan(disabled.id)
+    const late = byTitle().get('关闭后入库')!
+    assert.equal(late.asr_status, 'pending')
+    assert.ok(!jobs().some((job) => JSON.parse(job.payloadJson).id === late.id))
+    const before = Math.max(...queue.list().map((job) => job.id))
+    await api.fillSubtitles(undefined)
+    const fills = queue.list().filter((job) => job.id > before)
+    assert.deepEqual(fills.map((job) => [job.type, JSON.parse(job.payloadJson).id]), [['scan', enabled.id]])
+    const explicit = await api.asr({ id: late.id })
+    assert.equal(JSON.parse(jobs().find((job) => job.id === explicit)!.payloadJson).automatic, false)
+    await api.setDirectoryAutoAsr({ id: enabled.id, autoAsr: false })
+    assert.throws(() => api.fillSubtitles(undefined), /没有启用自动转写的本地目录/)
+  } finally {
+    await queue.stop()
+    await stop()
     await tools.stop()
     db.close()
   }

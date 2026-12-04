@@ -47,14 +47,17 @@ export const batchAction = z.discriminatedUnion('type', [
   z.object({ type: z.literal('delete'), mode: z.enum(['records', 'files']) }).strict(),
 ])
 export const batchPlan = z.object({ recordingIds: idList, action: batchAction, groupId: id.optional() }).strict()
+const duplicateKind = z.enum(['exact', 'format_variant', 'suspected'])
+const dedupeScope = libraryScope.extend({ sameDirectoryOnly: z.boolean().optional() })
+export const duplicateQuery = dedupeScope.extend({ kind: duplicateKind.optional() }).strict()
 const cleanupGroup = z
   .object({
-    kind: z.enum(['exact', 'suspected', 'format_variant']),
+    kind: duplicateKind,
     keepLocationId: id,
     deleteLocationIds: idList,
   })
   .strict()
-export const dedupePlan = z.object({ groups: z.array(cleanupGroup).min(1).max(10000), groupId: id.optional() }).strict()
+export const dedupePlan = dedupeScope.extend({ groups: z.array(cleanupGroup).min(1).max(10000) }).strict()
 const dedupePolicy = z.enum(['priority', 'prefer_zspace', 'prefer_local'])
 const readPolicy = z.enum(['priority', 'local_first', 'zspace_first'])
 export const policySchema = z.object({ dedupePolicy, readPolicy }).strict()
@@ -70,6 +73,7 @@ export const managementInputs = {
   assignDirectoryGroup: z.object({ directoryId: id, groupId: id }),
   directoryPriorities: z.undefined(),
   setDirectoryPriority: z.object({ id, priority: z.number().int().min(-1000000).max(1000000) }),
+  setDirectoryAutoAsr: z.object({ id, autoAsr: z.boolean() }),
   libraryPolicies: z.undefined(),
   setLibraryPolicies: policySchema,
   librarySelect: recordingFilter,
@@ -80,7 +84,7 @@ export const managementInputs = {
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
   }),
-  libraryDuplicates: libraryScope.pick({ groupId: true }).optional(),
+  libraryDuplicates: duplicateQuery.optional(),
   libraryDedupe: dedupePlan,
 }
 export type DirectoryPriority = {
@@ -90,6 +94,7 @@ export type DirectoryPriority = {
   kind: 'local' | 'zspace'
   priority: number
   enabled: boolean
+  autoAsr: boolean
   groupId: number | null
   groupName: string | null
   recordingCount: number
@@ -114,6 +119,7 @@ export type RecordingSelection = Pick<
 export type BatchAction = z.infer<typeof batchAction>
 export type BatchPlan = z.infer<typeof batchPlan>
 export type DedupePlan = z.infer<typeof dedupePlan>
+export type DuplicateQuery = z.infer<typeof duplicateQuery>
 export type BatchResult = {
   total: number
   succeeded: number
@@ -140,6 +146,9 @@ export type DuplicateCopy = {
 export type DuplicateGroup = {
   id: string
   kind: 'exact' | 'suspected' | 'format_variant'
+  sameDirectory: boolean
+  directoryName?: string
+  folderPath?: string
   copies: DuplicateCopy[]
   keepLocationId: number
   estimatedBytes: number
@@ -162,6 +171,7 @@ export interface ManagementResults {
   libraryFolders: LibraryFolder[]
   directoryPriorities: DirectoryPriority[]
   setDirectoryPriority: void
+  setDirectoryAutoAsr: void
   libraryPolicies: LibraryPolicies
   setLibraryPolicies: void
   librarySelect: RecordingSelection[]
