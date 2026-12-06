@@ -1,4 +1,5 @@
-import type { Favorite } from '../../../shared/ipc/clips'
+import { feedGroupFilter, feedGroupName } from '../library/groups'
+import type { ClipFilter, LibraryAsset, Favorite } from '../../../shared/ipc/clips'
 import { sourceExtension, sourceInput, type Source } from '../source'
 import { randomUUID } from 'node:crypto'
 import { mkdir, stat, rename, rm, writeFile } from 'node:fs/promises'
@@ -278,6 +279,31 @@ export class Extractor {
       )
       .all(id) as Asset[]
   }
+  async allClips(filter: ClipFilter = {}): Promise<LibraryAsset[]> {
+    const rows = this.db.prepare(`
+      SELECT a.id,a.extracted_clip_id clipId,a.title,a.file_path path,a.duration_ms durationMs,
+        a.source_type source,c.extract_mode mode,c.start_ms startMs,c.end_ms endMs,
+        a.recording_id recordingId,r.title recordingTitle,a.created_at createdAt,${feedGroupName} groupName
+      FROM publish_assets a LEFT JOIN extracted_clips c ON c.id=a.extracted_clip_id
+      LEFT JOIN recordings r ON r.id=a.recording_id
+      WHERE ${feedGroupFilter}
+        AND (@recording IS NULL OR r.id=@recording) AND (@source='all' OR a.source_type=@source)
+        AND (instr(lower(a.title),lower(@keyword)) OR instr(lower(r.title),lower(@keyword)))
+      ORDER BY a.created_at DESC,a.id DESC
+    `).all({ group: filter.groupId ?? null, recording: filter.recordingId ?? null,
+      source: filter.source ?? 'all', keyword: filter.keyword?.trim() ?? '' }) as LibraryAsset[]
+    return Promise.all(rows.map(async (row) => {
+      const file = await stat(row.path).catch(() => null)
+      return { ...row, exists: !!file?.isFile(), fileSize: file?.size ?? null }
+    }))
+  }
+
+  playbackAsset(id: number) {
+    return this.db.prepare(`SELECT file_path path, duration_ms durationMs, NULL audioCodec FROM publish_assets
+      WHERE id=?`).get(id) as
+      { path: string; durationMs: number; audioCodec: null } | undefined
+  }
+
   async attach(recordingId: number, clipId: number | null, file: string) {
     this.recording(recordingId)
     const duration = await this.inspect(file)
@@ -295,9 +321,9 @@ export class Extractor {
   asset(id: number) {
     const a = this.db
       .prepare(
-        "SELECT file_path path,source_type source,extracted_clip_id clipId FROM publish_assets WHERE id=? AND source_type IN ('extracted_clip','external_refined')",
+        "SELECT file_path path,source_type source,extracted_clip_id clipId FROM publish_assets WHERE id=?",
       )
-      .get(id) as Pick<Asset, 'path' | 'source' | 'clipId'> | undefined
+      .get(id) as Pick<LibraryAsset, 'path' | 'source' | 'clipId'> | undefined
     if (!a) throw new Error('资产记录不存在')
     return a
   }

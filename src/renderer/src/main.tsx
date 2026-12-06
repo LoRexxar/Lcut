@@ -35,6 +35,8 @@ import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
 import { Clips, ClipPreferences } from './media/Clips'
 import { notify, Pill, Segments, Toasts } from './ui'
+import { ClipsLibrary } from './media/ClipsLibrary'
+import { HighlightsPage } from './media/HighlightsPage'
 import { PublishPage } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
 import { NasSettings } from './media/Nas'
@@ -63,7 +65,9 @@ const nav = [
   ['系统状态概览', LayoutDashboard],
   ['录像库', Clapperboard],
   ['字幕搜索', Search],
+  ['AI 高光', Sparkles],
   ['片段提取', Scissors],
+  ['成片与片段', FolderOpen],
   ['多平台发布', Upload],
   ['AI 助手', Sparkles],
   ['任务中心', ListChecks],
@@ -71,8 +75,8 @@ const nav = [
 ] as const
 type Page = (typeof nav)[number][0]
 const navGroups = [
-  ['工作流', nav.slice(1, 6)],
-  ['系统', [nav[0], ...nav.slice(6)]],
+  ['工作流', nav.slice(1, 8)],
+  ['系统', [nav[0], ...nav.slice(8)]],
 ] as const
 const labels = {
   pending: '等待中',
@@ -210,11 +214,13 @@ function Status({ info }: { info: Overview }) {
 function Tasks({
   jobs,
   retry,
+  retryAsr,
   cancel,
   refresh,
   busy,
 }: {
   jobs: Job[]
+  retryAsr: () => void
   retry: (id: number) => void
   cancel: (id: number) => void
   refresh: () => void
@@ -251,6 +257,8 @@ function Tasks({
               </option>
             ))}
           </select>
+          {jobs.some((j) => j.type === 'asr' && j.status === 'failed') &&
+            <button disabled={busy} onClick={retryAsr}>重试失败转写</button>}
           <button type="button" onClick={refresh} disabled={busy}><RefreshCw size={15} />刷新任务</button>
         </div>
       </div>
@@ -306,6 +314,9 @@ function Tasks({
 }
 
 function App() {
+  const [assetRecording, setAssetRecording] = useState<number>()
+  const [publishAsset, setPublishAsset] = useState<number>()
+  function viewAssets(id?: number) { setAssetRecording(id); setPage('成片与片段') }
   const [publishDraft, setPublishDraft] = useState<number>()
   const [agentSelection, setAgentSelection] = useState<RecordingSelection[]>([])
   const [agentDraft, setAgentDraft] = useState<string>()
@@ -418,7 +429,7 @@ function App() {
                   key={name}
                   aria-label={name}
                   aria-current={name === page ? 'page' : undefined}
-                  onClick={() => { setPublishDraft(undefined); setPage(name) }}
+                  onClick={() => { setAssetRecording(undefined); setPublishDraft(undefined); setPublishAsset(undefined); setPage(name) }}
                 >
                   <Icon size={17} />
                   {name}
@@ -510,6 +521,10 @@ function App() {
               jobs={jobs}
               busy={busy}
               refresh={() => void action(async () => setJobs(await api.listJobs()))}
+              retryAsr={() => void action(async () => {
+                const ids = await api.media('retryFailedAsr', undefined)
+                notify(ids.length ? '已重新安排 ' + ids.length + ' 场转写' : '当前录像没有待重试的失败转写')
+              })}
               retry={(id) => void action(() => api.retryJob(id))}
               cancel={(id) => void action(() => api.media('cancel', id))}
             />
@@ -552,6 +567,7 @@ function App() {
                 endMs={clip.endMs}
                 jobs={jobs}
                 choose={() => setPage('录像库')}
+                viewAssets={() => viewAssets(clip.id)}
                 openRecording={viewClip}
               />
             </div>
@@ -665,12 +681,15 @@ function App() {
                 return job ? labels[job.status as keyof typeof labels] : ''
               }}
               jobReady={(id) => jobs.some((job) => job.id === id && job.status === 'succeeded')}
-              publish={(id) => { setPublishDraft(id); setPage('多平台发布') }}
+              publish={(id) => { setPublishAsset(undefined); setPublishDraft(id); setPage('多平台发布') }}
               tasks={() => setPage('任务中心')}
               clip={viewClip}
             />
           )}
-          {page === '多平台发布' && <PublishPage jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}
+          {page === 'AI 高光' && <HighlightsPage jobs={jobs} viewClip={viewClip} viewAssets={() => viewAssets()} />}
+          {page === '成片与片段' && <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording}
+            publish={(id) => { setPublishDraft(undefined); setPublishAsset(id); setPage('多平台发布') }} />}
+          {page === '多平台发布' && <PublishPage selectedAssetId={publishAsset} jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}
         </div>
       </main>
       <Toasts />

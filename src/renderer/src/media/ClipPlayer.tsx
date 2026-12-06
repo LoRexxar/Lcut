@@ -14,12 +14,13 @@ type Props = {
   clip: Interval
   highlights: Interval[]
   ranges: Interval[]
+  previewRange?: boolean
   spacePlayback?: boolean
   onFavorite?: () => void
   mark?: (edge: 'startMs' | 'endMs') => void
 }
 
-export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite }: Props) {
+export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, previewRange, spacePlayback, onFavorite }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
@@ -86,7 +87,10 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
     const video = ref.current
     if (!video) return
     if (!video.paused) video.pause()
-    else void video.play().catch((error) => setError(String(error)))
+    else if (previewRange && (now < clip.startMs || now >= clip.endMs)) {
+      video.currentTime = clip.startMs / 1000
+      void video.play().catch((error) => setError(String(error)))
+    } else void video.play().catch((error) => setError(String(error)))
   }
   useEffect(() => {
     if (!spacePlayback || !info.url) return
@@ -123,7 +127,11 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
             aria-label="录像预览"
             onPlay={() => setPlaying(true)}
             onPause={() => setPlaying(false)}
-            onTimeUpdate={(e) => setTime(Math.round(e.currentTarget.currentTime * 1000))}
+            onTimeUpdate={(e) => {
+              const ms = Math.round(e.currentTarget.currentTime * 1000)
+              if (previewRange && ms >= clip.endMs) e.currentTarget.pause()
+              setTime(ms)
+            }}
             onError={(e) => {
               if (e.currentTarget.error) setError('无法播放此视频：' + e.currentTarget.error.message)
             }}

@@ -1,3 +1,5 @@
+import { feedGroupFilter, feedGroupName } from '../library/groups'
+import type { HighlightFeedItem, HighlightFilter } from '../../../shared/ipc/agent'
 import { z } from 'zod'
 import type { Store } from '../../db'
 import { highlightSchema, type Highlight, type Insights } from '../../../shared/ipc/agent'
@@ -48,6 +50,27 @@ export class RecordingInsights {
       highlights: rows.map((row) => ({ ...row, tags: JSON.parse(row.tags || '[]') })),
     }
   }
+  allHighlights(filter: HighlightFilter = {}) {
+    const from = `FROM highlights h JOIN recordings r ON r.id=h.recording_id
+      WHERE h.source IN ('ai_auto','pi_agent') AND h.status<>'dismissed' AND ${feedGroupFilter}
+        AND (@source='all' OR h.source=@source) AND (@status='all' OR h.status=@status)
+        AND coalesce(h.score,0)>=@score AND (instr(lower(h.title),lower(@keyword))
+          OR instr(lower(r.title),lower(@keyword)) OR instr(lower(h.reason),lower(@keyword))
+          OR instr(lower(h.tags_json),lower(@keyword)))`
+    const params = { group: filter.groupId ?? null, source: filter.source ?? 'all', status: filter.status ?? 'all',
+      score: filter.minScore ?? 0, keyword: filter.keyword?.trim() ?? '' }
+    const counts = this.db.prepare(`SELECT count(*) total,count(*) FILTER(WHERE h.source='ai_auto') autoCount,
+      count(*) FILTER(WHERE h.status='accepted') acceptedCount ${from}`).get(params) as
+      { total: number; autoCount: number; acceptedCount: number }
+    const order = { newest: 'h.id DESC', score: 'h.score DESC,h.id DESC', recording: 'r.recorded_at DESC,h.id DESC' }
+    const rows = this.db.prepare(`SELECT h.id,h.recording_id recordingId,r.title recordingTitle,r.streamer_name streamerName,
+      r.recorded_at recordedAt,r.sync_status syncStatus,${feedGroupName} groupName,h.title,h.start_ms startMs,
+      h.end_ms endMs,h.reason,coalesce(h.score,0) score,h.tags_json tags,h.status,h.source ${from}
+      ORDER BY ${order[filter.sort ?? 'newest']} LIMIT @limit OFFSET @offset`)
+      .all({ ...params, limit: filter.limit ?? 50, offset: filter.offset ?? 0 }) as (Omit<HighlightFeedItem,'tags'> & { tags: string | null })[]
+    return { ...counts, items: rows.map((row) => ({ ...row, tags: JSON.parse(row.tags || '[]') as string[] })) }
+  }
+
   write(id: number, source: 'pi_agent' | 'ai_auto', items: Finding[]) {
     const r = this.recording(id)
     const end =

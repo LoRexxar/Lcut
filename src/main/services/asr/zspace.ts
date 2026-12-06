@@ -45,12 +45,12 @@ export class ZspaceSubtitles {
       LEFT JOIN (SELECT DISTINCT id,directoryId FROM copies) c ON c.directoryId=d.id
       LEFT JOIN state s ON s.id=c.id LEFT JOIN pausable p ON p.directoryId=d.id
       WHERE d.kind='zspace' AND (@group IS NULL OR d.group_id=@group) GROUP BY d.id ORDER BY id
-    `).all({ group: groupId ?? null }) as (ZspaceSubtitleState['directories'][number] & { failed: number })[]
+    `).all({ group: groupId ?? null }) as ZspaceSubtitleState['directories']
     const [total, ...dirs] = rows
     return {
       total: total.total, ready: total.ready, pending: total.pending,
       failed: total.failed, queued: total.queued, pausable: total.pausable,
-      directories: dirs.map(({ failed: _failed, enabled, ...dir }) => ({ ...dir, enabled: Boolean(enabled) })),
+      directories: dirs.map(({ enabled, ...dir }) => ({ ...dir, enabled: Boolean(enabled) })),
     }
   }
 

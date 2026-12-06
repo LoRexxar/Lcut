@@ -2,6 +2,12 @@ import type { Store } from '../../db'
 import type { LibraryFolder } from '../../../shared/ipc/management'
 
 type Db = Store['sqlite']
+const feedGroups = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+  JOIN library_groups g ON g.id=d.group_id WHERE l.recording_id=r.id AND l.state='present' AND NOT d.is_cache`
+export const feedGroupFilter = `(@group IS NULL OR EXISTS(SELECT 1 ${feedGroups} AND g.id=@group))`
+export const feedGroupName = `(SELECT group_concat(name,'、') FROM
+  (SELECT DISTINCT g.name ${feedGroups} AND (@group IS NULL OR g.id=@group) ORDER BY g.name))`
+
 export function directoryGroup(db: Db, requested?: number) {
   const group = requested === undefined
     ? db.prepare('SELECT id FROM library_groups ORDER BY sort_order,id LIMIT 1').pluck().get()

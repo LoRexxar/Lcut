@@ -42,6 +42,7 @@ export class MediaServer {
   constructor(
     private tools: SidecarManager,
     private source: (id: number) => Promise<Source | null>,
+    private asset?: (id: number) => Source | undefined,
   ) {}
   async start() {
     await new Promise<void>((resolve, reject) => {
@@ -52,11 +53,11 @@ export class MediaServer {
       })
     })
   }
-  url(id: number) {
+  url(id: number, kind: 'assets' | 'recordings' = 'recordings') {
     return (
       'http://127.0.0.1:' +
       (this.http.address() as AddressInfo).port +
-      '/recordings/' +
+      '/' + kind + '/' +
       id +
       '?token=' +
       this.token
@@ -74,8 +75,8 @@ export class MediaServer {
       res.writeHead(405, { Allow: 'GET, HEAD' }).end()
       return
     }
-    const match = /^\/recordings\/(\d+)$/.exec(url.pathname)
-    const src = match && (await this.source(Number(match[1])))
+    const match = /^\/(recordings|assets)\/(\d+)$/.exec(url.pathname)
+    const src = match && (match[1] === 'assets' ? this.asset?.(Number(match[2])) : await this.source(Number(match[2])))
     if (!src) {
       res.writeHead(404).end()
       return

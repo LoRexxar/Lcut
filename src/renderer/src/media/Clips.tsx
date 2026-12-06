@@ -1,11 +1,10 @@
 import { AudioWaveformPanel, useAudioPreview } from './AudioWaveformPanel'
 import { cueRange, Transcript } from './ClipTranscript'
 import { Segments, Pill } from '../ui'
-import { FolderOpen, Copy, Trash2, ExternalLink } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Asset, Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
+import type { Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { ClipPlayer, preciseTime } from './ClipPlayer'
@@ -52,6 +51,7 @@ export function Clips({
   endMs,
   jobs,
   choose,
+  viewAssets,
   openRecording,
   active,
 }: {
@@ -59,13 +59,13 @@ export function Clips({
   startMs: number
   endMs?: number
   jobs: Job[]
+  viewAssets: () => void
   choose: () => void
   openRecording: (id: number, time: number) => void
   active: boolean
 }) {
   const [info, setInfo] = useState<Playback>(),
-    [cues, setCues] = useState<Cue[]>([]),
-    [assets, setAssets] = useState<Asset[]>([])
+    [cues, setCues] = useState<Cue[]>([])
   const [now, setNow] = useState(startMs),
     [target, seek] = useState({ ms: startMs }),
     [draft, setDraft] = useState<Interval>({ title: '', startMs, endMs: startMs })
@@ -75,16 +75,21 @@ export function Clips({
     [mode, setMode] = useState<ExtractInput['mode']>('lossless'),
     [srt, setSrt] = useState(false)
   const [directory, setDirectory] = useState(''),
-    [version, bump] = useState(0),
     { act, setNotice, busy } = useActions()
-  const [side, setSide] = useState('字幕'),
-    [bottom, setBottom] = useState('区间')
+  const [side, setSide] = useState('字幕')
+
   const [favorites, setFavorites] = useState<Favorite[]>([])
   const [favoriteEdit, setFavoriteEdit] = useState<{ id: number; title: string }>()
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
   const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
-  const revision = changedJobs(jobs, ['extract'])
+  const columns = useRef<HTMLDivElement>(null)
+  const [ratio, setRatio] = useState(() => {
+    const saved = Number(localStorage.getItem('lcut.clipSplitRatio'))
+    return saved >= 28 && saved <= 76 ? saved : 58
+  })
+  const resize = (value: number) => setRatio(Math.min(76, Math.max(28, Math.round(value))))
+  const saveRatio = (value: number) => localStorage.setItem('lcut.clipSplitRatio', String(value))
   const queuedRanges = useMemo(() => jobs
     .filter((job) => job.type === 'extract' && (job.status === 'pending' || job.status === 'running'))
     .map((job) => JSON.parse(job.payloadJson) as Interval & { recordingId: number })
@@ -134,20 +139,6 @@ export function Clips({
     )
     return () => { live = false }
   }, [recordingId, active, subtitleRevision])
-  useEffect(() => {
-    let live = true
-    media('clips', recordingId).then(
-      (a) => {
-        if (live) setAssets(a)
-      },
-      (e) => {
-        if (live) setNotice(String(e))
-      },
-    )
-    return () => {
-      live = false
-    }
-  }, [recordingId, revision, version])
   const jump = (ms: number) => {
     setNow(ms)
     seek({ ms })
@@ -155,7 +146,6 @@ export function Clips({
   const audio = useAudioPreview(info, () => jump(now))
   const apply = (range: Interval) => {
     setDraft(range)
-    setBottom('区间')
     jump(range.startMs)
   }
   const refreshFavorites = async () => setFavorites(await media('favorites', undefined))
@@ -173,10 +163,6 @@ export function Clips({
     if (cue) favorite(cueRange([cue]))
     else setNotice('当前播放位置没有字幕，请定位到字幕后再收藏')
   }
-  const attach = (clipId?: number) =>
-    void act(async () => {
-      if (await media('attachClip', { recordingId, clipId })) bump((n) => n + 1)
-    })
   return (
     <div className="media-stack workbench">
       <div className="media-row clip-title">
@@ -199,11 +185,13 @@ export function Clips({
             </button>
           </div>
         )}
+        <button onClick={viewAssets}>查看成片与片段 →</button>
         <button onClick={choose}>选择其他录像</button>
       </div>
       {info && (
         <>
-          <div className="clip-columns">
+          <div className="clip-columns" ref={columns} style={{ gridTemplateColumns:
+            `minmax(min(225px, 28%), ${ratio}fr) 12px minmax(min(225px, 24%), ${100 - ratio}fr)` }}>
             {active && audio.playback && (
               <ClipPlayer
                 info={audio.playback}
@@ -218,6 +206,30 @@ export function Clips({
                 mark={(edge) => setDraft({ ...draft, [edge]: now })}
               />
             )}
+            <div className="clip-splitter" role="separator" aria-orientation="vertical"
+              aria-label="调整视频区与字幕区宽度" aria-valuemin={28} aria-valuemax={76} aria-valuenow={ratio}
+              aria-valuetext={ratio + '%'} tabIndex={0}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return
+                e.preventDefault()
+                e.currentTarget.focus()
+                e.currentTarget.setPointerCapture(e.pointerId)
+              }}
+              onPointerMove={(e) => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
+                const bounds = columns.current!.getBoundingClientRect()
+                resize(100 * (e.clientX - bounds.left - 6) / (bounds.width - 12))
+              }}
+              onPointerUp={(e) => e.currentTarget.releasePointerCapture(e.pointerId)}
+              onLostPointerCapture={() => saveRatio(ratio)}
+              onDoubleClick={() => { resize(58); saveRatio(58) }}
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+                e.preventDefault()
+                const next = Math.min(76, Math.max(28, ratio + (e.key === 'ArrowRight' ? 2 : -2)))
+                setRatio(next)
+                saveRatio(next)
+              }} />
             <div className="side-editor">
               <Segments
                 label="片段辅助"
@@ -293,8 +305,7 @@ export function Clips({
                   jump={jump}
                   add={(h) => {
                     setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
-                    setBottom('区间')
-                  }}
+                                  }}
                 />
               )}
             </div>
@@ -316,16 +327,6 @@ export function Clips({
               ...favorites.filter((range) => range.recordingId === recordingId)
                 .map((range) => ({ ...range, kind: 'favorite' as const })),
             ]} />}
-          <Segments
-            label="提取项目"
-            value={bottom}
-            change={setBottom}
-            choices={[
-              ['区间', '待提取区间 · ' + ranges.length],
-              ['成片', '已提取与精剪 · ' + assets.length],
-            ]}
-          />
-          {bottom === '区间' && (
             <section className="panel media-box clip-bottom">
               <div className="clip-fields media-form">
                 <label>
@@ -433,54 +434,7 @@ export function Clips({
                 </div>
               </div>
             </section>
-          )}
         </>
-      )}
-      {bottom === '成片' && (
-        <section className="panel media-box clip-bottom">
-          <div className="media-row">
-            <h2>片段与精剪成片</h2>
-            <button onClick={() => attach()}>回挂到原录像</button>
-          </div>
-          {!assets.length && <p>此录像暂无导出或回挂成片。</p>}
-          {assets.map((a) => (
-            <div className="media-row asset-row" key={a.id}>
-              <div>
-                <b>{a.title}</b>
-                <small>
-                  {a.source === 'external_refined'
-                    ? '外部精剪' + (a.clipId ? ' · 片段 #' + a.clipId : ' · 原录像')
-                    : a.mode === 'accurate'
-                      ? '精确提取'
-                      : '无损快剪'}{' '}
-                  · {preciseTime(a.durationMs)}
-                </small>
-                <code>{a.path}</code>
-              </div>
-              <div className="buttons">
-                {(['reveal', 'open', 'copy', 'remove'] as const).map((action, i) => (
-                  <button
-                    key={action}
-                    className={'sm icon ' + (action === 'remove' ? 'danger' : 'ghost')}
-                    title={['打开目录', '外部软件打开', '复制路径', '删除记录'][i]}
-                    onClick={() =>
-                      void act(async () => {
-                        if (action === 'remove' && !window.confirm('删除此资产记录？磁盘文件会保留。')) return
-                        await media('assetAction', { id: a.id, action })
-                        if (action === 'remove') bump((n) => n + 1)
-                      })
-                    }
-                  >
-                    {[<FolderOpen />, <ExternalLink />, <Copy />, <Trash2 />][i]}
-                  </button>
-                ))}
-                {a.source === 'extracted_clip' && (
-                  <button onClick={() => attach(a.clipId!)}>回挂精剪成片</button>
-                )}
-              </div>
-            </div>
-          ))}
-        </section>
       )}
     </div>
   )

@@ -29,7 +29,7 @@ export const mediaInputs = {
     engine: asrEngine.optional(),
   }),
   pauseZspaceSubtitles: z.union([id, libraryScope]).optional(),
-  retryFailedAsr: z.union([id, libraryScope.pick({ groupId: true })]).optional(),
+  retryFailedAsr: z.union([id, libraryScope.extend({ zspaceOnly: z.boolean().optional() })]).optional(),
   waveform: id,
   fillSubtitles: libraryScope.pick({ groupId: true }).optional(),
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
@@ -96,9 +96,8 @@ export type WaitingFile = {
   since: number
   changed: number
 }
-type SubtitleCounts = { total: number; ready: number; pending: number; queued: number }
+type SubtitleCounts = { total: number; ready: number; pending: number; queued: number; failed: number }
 export type ZspaceSubtitleState = SubtitleCounts & {
-  failed: number
   pausable: number
   directories: (SubtitleCounts & { id: number; name: string; enabled: boolean; pausable: number })[]
 }

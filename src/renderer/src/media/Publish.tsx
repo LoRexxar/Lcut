@@ -311,7 +311,7 @@ function AccountView({ accounts, refresh }: { accounts: Account[]; refresh: () =
     </section>
   )
 }
-export function PublishPage({ jobs, viewClip, openDraft }: { jobs: Job[]; viewClip: (id: number) => void; openDraft?: number }) {
+export function PublishPage({ jobs, viewClip, openDraft, selectedAssetId }: { selectedAssetId?: number; jobs: Job[]; viewClip: (id: number) => void; openDraft?: number }) {
   const [tab, setTab] = useState('创建发布'),
     [data, setData] = useState<PublishResults['pubOverview']>({
       assets: [],
@@ -372,14 +372,19 @@ export function PublishPage({ jobs, viewClip, openDraft }: { jobs: Job[]; viewCl
     setTab('创建发布')
   }
   useEffect(() => {
-    if (!openDraft) return
+    if (!openDraft && !selectedAssetId) return
     void media('pubOverview', undefined).then((next) => {
       setData(next)
+      if (selectedAssetId) {
+        const a = next.assets.find((item) => item.id === selectedAssetId)
+        if (a) select(a.id, a.title)
+        return
+      }
       const draft = next.tasks.find((task) => task.id === openDraft)
       if (draft?.status === 'draft') load(draft)
       else setTab('作品台账')
     }).catch((error) => setNotice(String(error)))
-  }, [openDraft])
+  }, [openDraft, selectedAssetId])
   function apply(ds: PlatformCopy[]) {
     setSpecific(Object.fromEntries(ds.map((d) => [d.platform, formText(d)])))
     setCopyTab(ds[0]?.platform ?? 'common')

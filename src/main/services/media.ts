@@ -232,7 +232,7 @@ export function createMedia(
   const server = new MediaServer(tools, async (id) => {
     const path = await source(id)
     return path ? { path, ...extractor.recording(id) } : null
-  })
+  }, (id) => extractor.playbackAsset(id))
   let serverReady: Promise<void> | undefined
   const startServer = () => (serverReady ??= server.start())
   let directoryScan: NodeJS.Timeout | undefined
@@ -602,6 +602,7 @@ export function createMedia(
       const reason = await shell.openPath(skills.directory)
       if (reason) throw new Error(reason)
     },
+    allHighlights: (input) => insights.allHighlights(input),
     insights: (id) => insights.get(id),
     markHighlight: (x) => insights.mark(x.id, x.status),
     aiCreate: () => sessions.create(),
@@ -669,6 +670,12 @@ export function createMedia(
         url: path ? server.url(id) : null,
         remux: !!path && !nativeContainer(path),
       }
+    },
+    allClips: (filter) => extractor.allClips(filter),
+    async assetPlayback(id) {
+      await access(extractor.asset(id).path)
+      await startServer()
+      return server.url(id, 'assets')
     },
     clips: (id) => extractor.list(id),
     favorites: () => extractor.favorites(),
@@ -772,11 +779,17 @@ export function createMedia(
     retryFailedAsr(input) {
       const id = typeof input === 'number' ? input : null
       const group = typeof input === 'object' ? input.groupId ?? null : null
+      const scope = typeof input === 'object' ? input : {}
       const candidates = db.prepare(`
         SELECT r.id,r.recorded_at revision FROM recordings r WHERE r.asr_status='failed'
           AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
+          AND ((@dir IS NULL AND NOT @nas) OR EXISTS(
+            SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+            WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND (@dir IS NULL OR d.id=@dir)
+            AND (@group IS NULL OR d.group_id=@group) AND (NOT @nas OR d.kind='zspace')))
+          AND (NOT @nas OR NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active))
         ORDER BY r.recorded_at DESC,r.id DESC
-      `).all({ id, group }) as AsrCandidate[]
+      `).all({ id, group, dir: scope.directoryId ?? null, nas: Number(!!scope.zspaceOnly) }) as AsrCandidate[]
       return queueAsrBatch(candidates, undefined, true)
     },
     readWaiting: (x) =>
@@ -921,7 +934,11 @@ export function createMedia(
   return {
     handlers,
     methods,
-    retryJob: (id: number) => publisher.retry(id),
+    retryJob: db.transaction((id: number) => {
+      publisher.retry(id)
+      db.prepare(`UPDATE recordings SET asr_status='queued' WHERE id=(
+        SELECT json_extract(payload_json,'$.id') FROM jobs WHERE id=? AND type='asr' AND status='pending')`).run(id)
+    }),
     recoverPublishing: () => publisher.recover(),
     start: async () => {
       if (aiSettings.read().autoAsr === 'off') cancelPendingAutomaticAsr()

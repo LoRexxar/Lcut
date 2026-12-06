@@ -204,6 +204,12 @@ export const agentInputs = {
   }),
   aiAbort: session,
   aiDecide: z.object({ session, card: z.uuid(), confirm: z.boolean() }),
+  allHighlights: z.object({
+    groupId: id.optional(), source: z.enum(['all', 'ai_auto', 'pi_agent']).optional(),
+    status: z.enum(['all', 'candidate', 'accepted']).optional(), minScore: z.number().min(0).max(100).optional(),
+    keyword: z.string().optional(), sort: z.enum(['newest', 'score', 'recording']).optional(),
+    limit: id.max(200).optional(), offset: ms.optional(),
+  }).optional(),
   insights: id,
   aiSummary: z.union([id, z.object({ id, skill: skillName.optional() })]),
   highlightSkills: z.undefined(),
@@ -219,6 +225,9 @@ export type AiSettings = {
   autoSummary: boolean
   executionMode: z.infer<typeof aiExecutionMode>
 }
+export type HighlightFilter = NonNullable<z.infer<typeof agentInputs.allHighlights>>
+export type HighlightFeedItem = Highlight & { recordingId: number; recordingTitle: string; streamerName: string | null;
+  recordedAt: number | null; groupName: string | null; syncStatus: string }
 export interface AgentResults {
   aiLogin: void
   aiLoginState: ProviderLogin | null
@@ -249,6 +258,7 @@ export interface AgentResults {
   aiSend: void
   aiAbort: void
   aiDecide: Card
+  allHighlights: { items: HighlightFeedItem[]; total: number; autoCount: number; acceptedCount: number }
   insights: Insights
   aiSummary: number
   highlightSkills: SkillCatalog

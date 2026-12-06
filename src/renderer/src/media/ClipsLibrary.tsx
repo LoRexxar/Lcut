@@ -1,0 +1,80 @@
+import { useEffect, useState } from 'react'
+import type { Job } from '../../../shared/ipc'
+import type { LibraryAsset, ClipFilter } from '../../../shared/ipc/clips'
+import { Pill, Segments, notify } from '../ui'
+import { changedJobs, media, time, useActions } from './common'
+import { GroupSelect, FeedProgress } from './FeedControls'
+
+type Props = { jobs: Job[]; initialRecording?: number; publish: (id: number) => void;
+  viewClip: (id: number, start: number, end?: number) => void }
+
+export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Props) {
+  const [filter, setFilter] = useState<ClipFilter>({ recordingId: initialRecording })
+  const [items, setItems] = useState<LibraryAsset[]>([])
+  const [preview, setPreview] = useState<{ id: number; url: string }>()
+  const [version, refresh] = useState(0)
+  const [picking, setPicking] = useState(false)
+  const [keyword, setKeyword] = useState('')
+  const [records, setRecords] = useState<{ id: number; title: string }[]>([])
+  const { busy, act } = useActions()
+  const revision = changedJobs(jobs, ['extract'])
+  useEffect(() => {
+    let live = true
+    void media('allClips', filter).then((rows) => { if (live) setItems(rows) }, (e) => notify(String(e), 'bad'))
+    return () => { live = false }
+  }, [filter, revision, version])
+  useEffect(() => {
+    if (!picking) return
+    let live = true
+    void media('recordings', { keyword: keyword.trim() || undefined, groupId: filter.groupId }).then(
+      (rows) => { if (live) setRecords(rows) }, (e) => notify(String(e), 'bad'))
+    return () => { live = false }
+  }, [keyword, picking, filter.groupId])
+  const attach = (recordingId: number, clipId?: number) => void act(async () => {
+    if (await media('attachClip', { recordingId, clipId })) {
+      refresh((n) => n + 1)
+      setPicking(false)
+    }
+  })
+  return <div className="media-stack">
+    <div className="panel media-box feed-toolbar">
+      <input aria-label="搜索成片" placeholder="搜索片段名或原录像名" value={filter.keyword ?? ''}
+        onChange={(e) => setFilter({ ...filter, keyword: e.target.value })} />
+      <Segments label="成片来源" value={filter.source ?? 'all'} change={(source) => setFilter({ ...filter, source })}
+        choices={[[ 'all','全部'],['extracted_clip','提取片段'],['external_refined','外部精剪']]} />
+      <GroupSelect value={filter.groupId} change={(groupId) => setFilter({ ...filter, groupId })} />
+      {filter.recordingId && <button onClick={() => setFilter({ ...filter, recordingId: undefined })}>仅看此录像 ×</button>}
+      <button disabled={busy} onClick={() => filter.recordingId ? attach(filter.recordingId) : setPicking(!picking)}>回挂外部精剪成片</button>
+    </div>
+    {picking && <section className="panel media-box feed-toolbar">
+      <input placeholder="查找要回挂的原录像" aria-label="查找原录像" value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+      <select aria-label="回挂原录像" value="" disabled={busy} onChange={(e) => attach(Number(e.target.value))}>
+        <option value="">选择原录像</option>{records.map((r) => <option key={r.id} value={r.id}>{r.title}</option>)}
+      </select>
+      <button onClick={() => setPicking(false)}>取消</button>
+    </section>}
+    <FeedProgress type="extract" jobs={jobs} />
+    {!items.length && <p>当前范围内没有成片。</p>}
+    {items.map((a) => <article key={a.id} className="panel media-box feed-card">
+      <div className="feed-actions"><h3>{a.title}</h3><Pill tone="info">{a.source === 'standalone' ? '独立成片' : a.source === 'external_refined' ? '外部精剪' : a.mode === 'accurate' ? '精确提取' : '无损快剪'}</Pill>
+        <Pill>{time(a.durationMs)}</Pill>{!a.exists && <Pill tone="bad">文件离线</Pill>}</div>
+      <small>{[a.groupName, a.recordingTitle ?? '未关联录像', a.startMs !== null && a.endMs !== null ? time(a.startMs) + ' – ' + time(a.endMs) : '整部成片'].filter(Boolean).join(' · ')}</small>
+      <code>{a.path}</code>
+      <div className="feed-actions">
+        <button className="sm" disabled={!a.exists || busy} onClick={() => void act(async () => setPreview(
+          preview?.id === a.id ? undefined : { id: a.id, url: await media('assetPlayback', a.id) }))}>{preview?.id === a.id ? '收起预览' : '播放预览'}</button>
+        <button className="sm" disabled={!a.exists} onClick={() => publish(a.id)}>去发布</button>
+        {a.recordingId && <><button className="sm" onClick={() => viewClip(a.recordingId!, a.startMs ?? 0, a.endMs ?? undefined)}>原录像</button>
+          <button className="sm" disabled={busy} onClick={() => attach(a.recordingId!, a.clipId ?? undefined)}>回挂精剪成片</button></>}
+        {(['reveal','open','copy','remove'] as const).map((action,i) => <button key={action} disabled={busy}
+          className={'sm ' + (action === 'remove' ? 'danger' : 'ghost')} onClick={() => void act(async () => {
+            if (action === 'remove' && !window.confirm('删除此资产记录？磁盘文件会保留。')) return
+            await media('assetAction', { id: a.id, action })
+            if (action === 'remove') refresh((n) => n + 1)
+          })}>{['打开目录','外部软件打开','复制路径','删除记录'][i]}</button>)}
+      </div>
+      {preview?.id === a.id && <video key={preview.url} controls autoPlay src={preview.url} aria-label="成片预览"
+        onError={() => notify('无法播放该成片，请检查文件或使用外部软件打开', 'bad')} />}
+    </article>)}
+  </div>
+}

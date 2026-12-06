@@ -34,11 +34,12 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     flv = join(root, '录像.flv')
   const tools = new SidecarManager(resolve('resources/bin')),
     db = openDatabase(':memory:', resolve('resources/migrations')).sqlite
+  const service = new Extractor(db, root, tools, async () => mp4)
   const server = new MediaServer(tools, async (id) => ({
     path: id === 1 ? mp4 : flv,
     audioCodec: 'aac',
     durationMs: 8000,
-  }))
+  }), (id) => service.playbackAsset(id))
   const signal = new AbortController().signal
   const ff = (args: string[]) => tools.run('ffmpeg', ['-v', 'error', ...args])
   try {
@@ -86,7 +87,6 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     await writeFile(fragment, Buffer.from(await streamed.arrayBuffer()))
     await ff(['-i', fragment, '-frames:v', '1', '-f', 'null', '-'])
     db.prepare("INSERT INTO recordings(id,title,duration_ms) VALUES(1,'测试',8000)").run()
-    const service = new Extractor(db, root, tools, async () => mp4)
     const saved = { recordingId: 1, range: { title: '收藏原声', startMs: 500, endMs: 4100 } }
     const favoriteId = service.favoriteSave(saved)
     assert.equal(service.favoriteSave(saved), favoriteId)
@@ -189,6 +189,20 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     const attached = service.list(1)[0]
     assert.equal(attached.source, 'external_refined')
     assert.equal(attached.clipId, accurate.clipId)
+    const feed = await service.allClips({ recordingId: 1, source: 'external_refined', keyword: '测试' })
+    assert.deepEqual(feed.map((a) => [a.id,a.exists,a.fileSize,a.recordingTitle]), [
+      [attached.id,true,(await stat(accurate.path)).size,'测试'],
+    ])
+    assert.deepEqual(await service.allClips({ groupId: 999 }), [])
+    const assetUrl = server.url(attached.id, 'assets')
+    assert.equal((await fetch(assetUrl.split('?')[0])).status, 403)
+    const assetBytes = await fetch(assetUrl, { headers: { Range: 'bytes=16-31' } })
+    assert.equal(assetBytes.status, 206)
+    assert.deepEqual(Buffer.from(await assetBytes.arrayBuffer()), (await readFile(accurate.path)).subarray(16,32))
+    await service.attach(1, null, flv)
+    const remux = await fetch(server.url(service.list(1)[0].id, 'assets') + '&start=1')
+    assert.equal(remux.status, 200)
+    assert.equal(Buffer.from(await remux.arrayBuffer()).subarray(4,8).toString(), 'ftyp')
     service.remove(accurate.id)
     assert.equal(service.list(1).find((a) => a.id === attached.id)!.clipId, null)
     assert.ok((await stat(accurate.path)).size > 0)

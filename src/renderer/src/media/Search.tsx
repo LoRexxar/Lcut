@@ -66,6 +66,18 @@ export function SearchPage({
       clearInterval(timer)
     }
   }, [groupId])
+  const [scanError, setScanError] = useState('')
+  const scan = () => void act(async () => {
+    setScanError('')
+    try {
+      await media('fillSubtitles', { groupId })
+    } catch (error) {
+      setScanError(String(error))
+      return
+    }
+    setNotice('已安排扫描与字幕补齐')
+    await refresh()
+  })
   const retry = (id?: number) => void act(async () => {
     const jobs = await media('retryFailedAsr', id ?? { groupId })
     setNotice(jobs.length ? '已重新安排 ' + jobs.length + ' 条转写任务' : '当前没有可重试的失败项')
@@ -106,6 +118,7 @@ export function SearchPage({
           show(undefined)
           setPreview(undefined)
           update(undefined)
+          setScanError('')
         }}>
           <option value="">全部录像库</option>
           {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
@@ -134,30 +147,26 @@ export function SearchPage({
               <button onClick={() => setRefreshHistory(true)}>刷新历史字幕</button>
               <button
                 disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    await media('fillSubtitles', { groupId })
-                    setNotice('已安排扫描与字幕补齐')
-                    await refresh()
-                  })
-                }
+                onClick={scan}
               >
                 扫描并补齐字幕
               </button>
             </div>
           </div>
+          {scanError && <div className="retry-banner" role="alert">{scanError}<button disabled={busy} onClick={scan}>重试</button></div>}
           {init.active && <progress max={100} value={init.active.progress} />}
           {!!init.zspace.directories.length && <ZspaceSubtitles key={groupId ?? 'all'} groupId={groupId}
             data={init.zspace} refresh={refresh} />}
           {!!init.failed && (
-            <details className="asr-failures">
-              <summary><Pill tone="bad">转写失败 {init.failed} 场</Pill></summary>
-              <button className="sm retry-asr" disabled={busy} onClick={() => retry()}>一键重试全部失败项</button>
+            <>
+            <div className="retry-banner"><Pill tone="bad">转写失败 {init.failed} 场</Pill>
+              <button className="primary" disabled={busy} onClick={() => retry()}>一键重试全部失败项</button></div>
+            <details className="asr-failures"><summary>查看失败原因</summary>
               {init.failedItems.map((item) => <div className="media-row" key={item.recordingId}>
                 <div><b>{item.title}</b><small>{item.error || '尚无失败详情'}</small></div>
                 <button className="sm" disabled={busy} onClick={() => retry(item.recordingId)}>重试</button>
               </div>)}
-            </details>
+            </details></>
           )}
           {!init.directories && (
             <div className="buttons">
