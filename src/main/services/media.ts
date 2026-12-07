@@ -4,7 +4,7 @@ import { LibraryManagement } from './library/management'
 import { reconcileMounts, relativeMount } from './library/mounts'
 import type { NasDir } from '../../shared/ipc/nas'
 import type { AsrEngine, AsrRefreshCandidate, Card } from '../../shared/ipc/agent'
-import { autoHighlightSkill } from './library/groups'
+import { autoHighlightSkills } from './library/groups'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
@@ -254,6 +254,7 @@ export function createMedia(
     dataDir,
     {
       asr: (id, engine) => queueAsr({ id, engine }),
+      summarySkills: () => skills.enabledNames(),
       summary: queueSummary,
       sync: schedule,
     },
@@ -274,13 +275,10 @@ export function createMedia(
   const sessions = new PiSessions(dataDir, aiSettings, agentTools, (e) =>
     window()?.webContents.send('agent-changed', e),
   )
-  function subtitlesReady(id: number, transcript: number) {
+  function subtitlesReady(id: number, transcript: number, names: string[]) {
     if (library.isPartial(id) || sync.isPartial(id)) deferredSync.add(id)
     else sync.trigger('after_asr', id)
-    const skill = autoHighlightSkill(db, id)
-    if (skill !== undefined && !db.prepare(`SELECT 1 FROM jobs WHERE type='ai_summary'
-      AND status IN ('pending','running') AND json_extract(payload_json,'$.transcript')=?`).get(transcript))
-      queueSummary(id, skill ?? undefined)
+    for (const skill of names) enqueue('ai_summary', { id, transcript, skill }, true)
   }
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
   const restoreStatus = (id: number, fallback: string) =>
@@ -380,10 +378,11 @@ export function createMedia(
                     return run(file, length)
                   },
                 )
+          const names = await autoHighlightSkills(db, id, () => skills.enabledNames())
           signal.throwIfAborted()
           db.transaction(() => {
             const transcript = subs.save(id, result.engine === 'offline' ? 'sensevoice' : result.engine, result.lines, job.id)
-            if (transcript !== undefined) subtitlesReady(id, transcript)
+            if (transcript !== undefined) subtitlesReady(id, transcript, names)
           })()
           recordingsChanged()
           return result.warning
@@ -591,10 +590,14 @@ export function createMedia(
     },
     aiSaveSettings: (input) => aiSettings.save(input),
     async aiSummary(input) {
-      if (typeof input === 'number') return queueSummary(input)
-      if (input.skill) await skills.read(input.skill)
-      return queueSummary(input.id, input.skill)
+      const { id, skill, skills: requested } = typeof input === 'number' ? { id: input } : input
+      const catalog = await skills.catalog()
+      const names = [...new Set(requested ?? (skill ? [skill] : catalog.enabled))]
+      if (names.some((name) => !catalog.skills.some((s) => s.name === name)))
+        throw new Error('高光技能不存在，请刷新技能列表')
+      return db.transaction(() => names.map((name) => queueSummary(id, name)))()
     },
+    setHighlightSkills: (names) => skills.setEnabled(names),
     highlightSkills: () => skills.catalog(),
     setHighlightSkill: (name) => skills.select(name),
     async openHighlightSkills() {
@@ -867,9 +870,10 @@ export function createMedia(
       })
       if (r.canceled) return false
       const cues = parseSubtitles(await readFile(r.filePaths[0], 'utf8'))
+      const names = await autoHighlightSkills(db, id, () => skills.enabledNames())
       db.transaction(() => {
         const transcript = subs.save(id, 'imported', cues)
-        if (transcript !== undefined) subtitlesReady(id, transcript)
+        if (transcript !== undefined) subtitlesReady(id, transcript, names)
       })()
       return true
     },

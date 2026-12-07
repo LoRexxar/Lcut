@@ -66,6 +66,7 @@ export const managementInputs = {
   libraryCount: z.undefined(),
   saveLibraryGroup: z.object({
     id: id.optional(), name: label.min(1).max(80).optional(),
+    highlightSkills: z.array(label.min(1).max(128)).min(1).nullable().optional(),
     autoHighlights: z.boolean().optional(), highlightSkill: label.min(1).max(128).nullable().optional(),
   }).refine((group) => group.id !== undefined || group.name !== undefined, '请填写分组名称'),
   deleteLibraryGroup: id,
@@ -101,7 +102,7 @@ export type DirectoryPriority = {
 }
 export type LibraryGroup = {
   id: number; name: string; directoryCount: number; recordingCount: number
-  autoHighlights: boolean; highlightSkill: string | null
+  autoHighlights: boolean; highlightSkill: string | null; highlightSkills: string[] | null
 }
 export type LibraryFolder = {
   directoryId: number

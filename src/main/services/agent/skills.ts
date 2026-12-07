@@ -40,29 +40,56 @@ export class HighlightSkills {
         skills.set(skill.name, { name: skill.name, description: skill.description, label, source, path, content, body, manual: skill.disableModelInvocation })
       }
     }
+    this.labels = new Map([...skills.values()].map((s) => [s.name, s.label]))
     return skills
   }
 
-  private selected(skills: Map<string, unknown>) {
-    const saved = this.db.prepare("SELECT value FROM media_settings WHERE key='highlight_skill'").pluck().get() as string | undefined
-    return saved && skills.has(saved) ? saved : defaultHighlightSkill
+  private labels?: Map<string, string>
+
+  private enabled(skills: Map<string, unknown>) {
+    const value = this.db.prepare('SELECT value FROM media_settings WHERE key=?').pluck()
+    const stored = value.get('highlight_skills') as string | undefined
+    const names: string[] = stored ? JSON.parse(stored) : [value.get('highlight_skill')]
+    const valid = [...new Set(names)].filter((name) => skills.has(name))
+    return valid.length ? valid : [defaultHighlightSkill]
+  }
+
+  async enabledNames() {
+    return this.enabled(await this.discover())
+  }
+
+  async resolveLabels() {
+    if (!this.labels) await this.discover()
+    return this.labels!
   }
 
   async catalog(): Promise<SkillCatalog> {
     const skills = await this.discover()
-    return { selected: this.selected(skills), skills: [...skills.values()].map(({ content, body, manual, ...info }) => info) }
+    const enabled = this.enabled(skills)
+    return { selected: enabled[0], enabled, skills: [...skills.values()].map(({ content, body, manual, ...info }) => info) }
   }
 
-  async select(name: string) {
+  async setEnabled(names: string[]) {
     const catalog = await this.catalog()
-    if (!catalog.skills.some((skill) => skill.name === name)) throw new Error('高光技能不存在，请刷新技能列表')
-    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('highlight_skill',?)").run(name)
-    return { ...catalog, selected: name }
+    const enabled = [...new Set(names)]
+    if (!enabled.length) throw new Error('至少启用一个高光策略')
+    if (enabled.some((name) => !catalog.skills.some((skill) => skill.name === name)))
+      throw new Error('高光技能不存在，请刷新技能列表')
+    this.db.transaction(() => {
+      const save = this.db.prepare('INSERT OR REPLACE INTO media_settings(key,value) VALUES(?,?)')
+      save.run('highlight_skills', JSON.stringify(enabled))
+      save.run('highlight_skill', enabled[0])
+    })()
+    return { ...catalog, enabled, selected: enabled[0] }
+  }
+
+  select(name: string) {
+    return this.setEnabled([name])
   }
 
   async read(name?: string) {
     const skills = await this.discover()
-    const skill = skills.get(name ?? this.selected(skills))
+    const skill = skills.get(name ?? this.enabled(skills)[0])
     if (!skill) throw new Error('高光技能不存在，请刷新技能列表')
     return skill
   }

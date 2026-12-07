@@ -56,12 +56,12 @@ export function Highlights({
         <h2>摘要与高光</h2>
         <div className="buttons highlight-controls">
           <select aria-label="高光策略（Skill）" value={skill} onChange={(e) => setOverride(e.target.value)}>
-            <option value="">默认{catalog ? ' · ' + catalog.skills.find((s) => s.name === catalog.selected)?.label : '高光策略'}</option>
+            <option value="">全部已启用策略（{catalog?.enabled.length ?? 0} 项）</option>
             {catalog?.skills.map((s) => <option key={s.name} value={s.name}>{s.label}</option>)}
           </select>
           <button
             disabled={busy}
-            onClick={() => void act(async () => setNotice('分析任务 #' + (await media('aiSummary', { id, skill: skill || undefined }))))}
+            onClick={() => void act(async () => setNotice('已按 ' + (await media('aiSummary', { id, skill: skill || undefined })).length + ' 个策略加入分析队列'))}
           >
             AI 生成摘要与高光
           </button>
@@ -74,6 +74,7 @@ export function Highlights({
         }}>
           <div className="highlight-heading">
             <b>{h.title}</b>
+            {h.skillLabel && <Pill tone="info">{h.skillLabel}</Pill>}
             <Pill tone="info">{Math.round(h.score)} 分</Pill>
           </div>
           <RangeSummary range={h} />

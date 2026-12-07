@@ -146,14 +146,14 @@ async function verify() {
     highlight.run(oldHigh,'ai_auto','其他分组','candidate',99)
     highlight.run(localFailed,'favorite','收藏','candidate',99)
     highlight.run(localFailed,'pi_agent','已删除','dismissed',99)
-    const feed = methods.allHighlights({ groupId: 1, sort: 'score' })
+    const feed = await methods.allHighlights({ groupId: 1, sort: 'score' })
     assert.deepEqual([feed.total,feed.autoCount,feed.acceptedCount], [2,1,1])
     assert.deepEqual(feed.items.map((h) => h.score), [92,80])
-    assert.deepEqual(methods.allHighlights({ groupId: 1, source: 'pi_agent', status: 'candidate',
-      minScore: 80, keyword: '反击' }).items.map((h) => h.title), ['精彩反击'])
-    assert.equal(methods.allHighlights({ groupId: 1, source: 'pi_agent', minScore: 90 }).total, 0)
-    assert.equal(methods.allHighlights({ groupId: 1, source: 'ai_auto', status: 'candidate' }).total, 0)
-    assert.equal(methods.allHighlights({ groupId: 1, sort: 'newest', limit: 1 }).items[0].score, 80)
+    assert.deepEqual((await methods.allHighlights({ groupId: 1, source: 'pi_agent', status: 'candidate',
+      minScore: 80, keyword: '反击' })).items.map((h) => h.title), ['精彩反击'])
+    assert.equal((await methods.allHighlights({ groupId: 1, source: 'pi_agent', minScore: 90 })).total, 0)
+    assert.equal((await methods.allHighlights({ groupId: 1, source: 'ai_auto', status: 'candidate' })).total, 0)
+    assert.equal((await methods.allHighlights({ groupId: 1, sort: 'newest', limit: 1 })).items[0].score, 80)
 
   } finally {
     await queue.stop()
@@ -186,6 +186,12 @@ async function verifyPriority() {
   try {
     const skill = 'semantic-chapter-clipper'
     methods.saveLibraryGroup({ id: 1, autoHighlights: true, highlightSkill: skill })
+    const group = () => methods.libraryGroups().find((g) => g.id === 1)
+    assert.deepEqual(group().highlightSkills, [skill])
+    const names = [skill, 'gaming-clutch-moments']
+    methods.saveLibraryGroup({ id: 1, highlightSkills: names })
+    assert.deepEqual(group().highlightSkills, names)
+    assert.equal(group().highlightSkill, skill)
     const disabledGroup = methods.saveLibraryGroup({ name: '剪辑素材' })
     const addDir = db.prepare("INSERT INTO storage_directories(name,kind,path,group_id) VALUES(?,'local',?,?)")
     const addRecording = db.prepare('INSERT INTO recordings(title,recorded_at) VALUES(?,?)')
@@ -217,7 +223,7 @@ async function verifyPriority() {
     }
     assert.deepEqual([engine(live.id), engine(clips.id)], ['sensevoice', 'sensevoice'])
     const summaries = queue.list().filter((job) => job.type === 'ai_summary').map((job) => JSON.parse(job.payloadJson))
-    assert.deepEqual(summaries.map(({ id, skill }) => [id, skill]), [[live.id, skill]])
+    assert.deepEqual(summaries.map(({ id, skill }) => [id, skill]).sort(), names.map((name) => [live.id, name]).sort())
     const list = methods.asrRefreshCandidates({ targetEngine: 'audio' })
     assert.deepEqual(list.map((row) => [row.id, row.engine]), [[live.id, 'sensevoice'], [clips.id, 'sensevoice']])
     assert.deepEqual(methods.asrRefreshCandidates({ groupId: 1, targetEngine: 'audio' }).map((row) => row.id), [live.id])

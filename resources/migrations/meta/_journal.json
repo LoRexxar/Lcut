@@ -85,6 +85,13 @@
       "when": 1796612556610,
       "tag": "0011_highlight_segments",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796622938936,
+      "tag": "0012_highlight_skill_tag",
+      "breakpoints": true
     }
   ]
 }

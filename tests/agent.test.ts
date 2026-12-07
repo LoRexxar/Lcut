@@ -67,7 +67,13 @@ test('原生 Skill 发现按自定义、pi、内置取舍并持久化默认策�
       assert.equal(found.label, label)
       assert.match(found.content, /保留因果/)
     }
-    await skills.select('semantic-chapter-clipper')
+    sqlite.prepare("INSERT INTO media_settings(key,value) VALUES('highlight_skill',?)").run('semantic-chapter-clipper')
+    assert.deepEqual(await skills.enabledNames(), ['semantic-chapter-clipper'])
+    const enabled = ['semantic-chapter-clipper', name]
+    assert.deepEqual((await skills.setEnabled([...enabled, name])).enabled, enabled)
+    await assert.rejects(skills.setEnabled([]))
+    await assert.rejects(skills.setEnabled(['不存在']))
+    assert.deepEqual(await new HighlightSkills(sqlite, data, resolve('resources/skills')).enabledNames(), enabled)
     assert.equal((await new HighlightSkills(sqlite, data, resolve('resources/skills')).read()).name, 'semantic-chapter-clipper')
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR
@@ -448,7 +454,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     }))
     const before = http.calls.length,
       traceStart = http.summaries.length,
-      job = await m.aiSummary({ id, skill: 'semantic-chapter-clipper' })
+      [job] = await m.aiSummary({ id, skill: 'semantic-chapter-clipper' })
     await wait(() => queue.list().some((j) => j.id === job && j.status === 'succeeded'))
     assert.deepEqual(
       http.calls.slice(before).map((c) => [c.model, c.step]),
@@ -475,6 +481,21 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.match(readOnly[1].result!, /"peakDb":-8/)
     assert.match(readOnly[2].result!, /跨窗逆转/)
     assert.deepEqual((await m.insights(id)).highlights, findings)
+    const secondSkill = 'gaming-clutch-moments'
+    await m.setHighlightSkills(['semantic-chapter-clipper', secondSkill])
+    const jobs = await m.aiSummary(id)
+    assert.equal(jobs.length, 2)
+    await wait(() => jobs.every((job) => queue.list().some((j) => j.id === job && j.status === 'succeeded')))
+    const all = (await m.insights(id)).highlights
+    assert.equal(all.length, findings.length * 2)
+    const game = all.filter((h) => h.skillName === secondSkill)
+    assert.equal(game.length, findings.length)
+    assert.ok(game.every((h) => h.skillLabel === '赛事与游戏高能操作'))
+    assert.ok(all.filter((h) => h.skillName !== secondSkill).every((h) => h.skillLabel === '语义章节与完整观点切片'))
+    const [rerun] = await m.aiSummary({ id, skills: ['semantic-chapter-clipper'] })
+    await wait(() => queue.list().some((j) => j.id === rerun && j.status === 'succeeded'))
+    assert.deepEqual((await m.insights(id)).highlights.filter((h) => h.skillName === secondSkill), game)
+    assert.deepEqual((await m.allHighlights({ skill: secondSkill })).items.map((h) => h.id).sort(), game.map((h) => h.id).sort())
     await other.aiDelete(s.id)
     assert.equal((await m.aiList(undefined)).length, 0)
     assert.equal((await m.aiDrafts(undefined)).length, 1)

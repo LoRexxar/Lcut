@@ -39,26 +39,34 @@ export class RecordingInsights {
     if (!r) throw new Error('录像不存在')
     return r
   }
-  get(id: number): Insights {
+  async get(id: number): Promise<Insights> {
     const { summary } = this.recording(id)
     const rows = this.db
       .prepare(
-        "SELECT id,title,start_ms startMs,end_ms endMs,segments_json segmentsJson,reason,score,tags_json tags,status,source FROM highlights WHERE recording_id=? AND source<>'favorite' AND status<>'dismissed' ORDER BY start_ms,id",
+        "SELECT id,title,start_ms startMs,end_ms endMs,segments_json segmentsJson,reason,score,tags_json tags,status,source,skill_name skillName FROM highlights WHERE recording_id=? AND source<>'favorite' AND status<>'dismissed' ORDER BY start_ms,id",
       )
       .all(id) as (Omit<Highlight, 'tags'> & { tags: string | null; segmentsJson: string | null })[]
     return {
       summary: summary || '',
-      highlights: rows.map((row) => ({ ...storedSegments(row), tags: JSON.parse(row.tags || '[]') })),
+      highlights: await this.withLabels(rows),
     }
   }
-  allHighlights(filter: HighlightFilter = {}) {
+  private async withLabels<T extends { skillName: string | null; tags: string | null; segmentsJson: string | null }>(rows: T[]) {
+    const labels = rows.some((row) => row.skillName) ? await this.skills.resolveLabels() : undefined
+    return rows.map((row) => ({
+      ...storedSegments(row), tags: JSON.parse(row.tags || '[]') as string[],
+      skillLabel: row.skillName && (labels?.get(row.skillName) ?? row.skillName),
+    }))
+  }
+
+  async allHighlights(filter: HighlightFilter = {}) {
     const from = `FROM highlights h JOIN recordings r ON r.id=h.recording_id
       WHERE h.source IN ('ai_auto','pi_agent') AND h.status<>'dismissed' AND ${feedGroupFilter}
-        AND (@source='all' OR h.source=@source) AND (@status='all' OR h.status=@status)
+        AND (@skill IS NULL OR h.skill_name=@skill) AND (@source='all' OR h.source=@source) AND (@status='all' OR h.status=@status)
         AND coalesce(h.score,0)>=@score AND (instr(lower(h.title),lower(@keyword))
           OR instr(lower(r.title),lower(@keyword)) OR instr(lower(h.reason),lower(@keyword))
           OR instr(lower(h.tags_json),lower(@keyword)))`
-    const params = { group: filter.groupId ?? null, source: filter.source ?? 'all', status: filter.status ?? 'all',
+    const params = { group: filter.groupId ?? null, skill: filter.skill ?? null, source: filter.source ?? 'all', status: filter.status ?? 'all',
       score: filter.minScore ?? 0, keyword: filter.keyword?.trim() ?? '' }
     const counts = this.db.prepare(`SELECT count(*) total,count(*) FILTER(WHERE h.source='ai_auto') autoCount,
       count(*) FILTER(WHERE h.status='accepted') acceptedCount ${from}`).get(params) as
@@ -66,13 +74,13 @@ export class RecordingInsights {
     const order = { newest: 'h.id DESC', score: 'h.score DESC,h.id DESC', recording: 'r.recorded_at DESC,h.id DESC' }
     const rows = this.db.prepare(`SELECT h.id,h.recording_id recordingId,r.title recordingTitle,r.streamer_name streamerName,
       r.recorded_at recordedAt,r.sync_status syncStatus,${feedGroupName} groupName,h.title,h.start_ms startMs,
-      h.end_ms endMs,h.segments_json segmentsJson,h.reason,coalesce(h.score,0) score,h.tags_json tags,h.status,h.source ${from}
+      h.end_ms endMs,h.segments_json segmentsJson,h.reason,coalesce(h.score,0) score,h.tags_json tags,h.status,h.source,h.skill_name skillName ${from}
       ORDER BY ${order[filter.sort ?? 'newest']} LIMIT @limit OFFSET @offset`)
       .all({ ...params, limit: filter.limit ?? 50, offset: filter.offset ?? 0 }) as (Omit<HighlightFeedItem,'tags'> & { tags: string | null; segmentsJson: string | null })[]
-    return { ...counts, items: rows.map((row) => ({ ...storedSegments(row), tags: JSON.parse(row.tags || '[]') as string[] })) }
+    return { ...counts, items: await this.withLabels(rows) }
   }
 
-  write(id: number, source: 'pi_agent' | 'ai_auto', items: Finding[]) {
+  write(id: number, source: 'pi_agent' | 'ai_auto', items: Finding[], skillName: string | null = null) {
     const r = this.recording(id)
     const end =
       r.durationMs ||
@@ -85,16 +93,16 @@ export class RecordingInsights {
         if (
           this.db
             .prepare(
-              'SELECT id FROM highlights WHERE recording_id=? AND source=? AND start_ms=? AND end_ms=? AND segments_json IS ?',
+              "SELECT id FROM highlights WHERE recording_id=? AND source=? AND start_ms=? AND end_ms=? AND segments_json IS ? AND coalesce(skill_name,'')=?",
             )
-            .get(id, source, h.startMs, h.endMs, segmentJson(h))
+            .get(id, source, h.startMs, h.endMs, segmentJson(h), skillName ?? '')
         )
           continue
         this.db
           .prepare(
-            'INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,reason,score,tags_json,segments_json) VALUES(?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,reason,score,tags_json,segments_json,skill_name) VALUES(?,?,?,?,?,?,?,?,?,?)',
           )
-          .run(id, source, h.title, h.startMs, h.endMs, h.reason, h.score, JSON.stringify(h.tags), segmentJson(h))
+          .run(id, source, h.title, h.startMs, h.endMs, h.reason, h.score, JSON.stringify(h.tags), segmentJson(h), skillName)
       }
     })()
   }
@@ -225,9 +233,9 @@ export class RecordingInsights {
       throw new Error('字幕已更新，请重新分析')
     db.transaction(() => {
       db.prepare(
-        "DELETE FROM highlights WHERE recording_id=? AND source='ai_auto' AND status='candidate'",
-      ).run(id)
-      this.write(id, 'ai_auto', highlights)
+        "DELETE FROM highlights WHERE recording_id=? AND source='ai_auto' AND skill_name=?",
+      ).run(id, skill.name)
+      this.write(id, 'ai_auto', highlights, skill.name)
       db.prepare('UPDATE recordings SET summary_md=? WHERE id=?').run(result.summary, id)
     })()
   }

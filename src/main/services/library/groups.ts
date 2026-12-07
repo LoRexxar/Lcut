@@ -16,13 +16,19 @@ export function directoryGroup(db: Db, requested?: number) {
   return Number(group)
 }
 
-export function autoHighlightSkill(db: Db, recordingId: number) {
-  return db.prepare(`
+export function parseGroupSkills(value: string | null) {
+  if (value === null) return null
+  return value.startsWith('[') ? JSON.parse(value) as string[] : [value]
+}
+
+export function autoHighlightSkills(db: Db, recordingId: number, fallbackEnabled: string[] | (() => Promise<string[]>)) {
+  const value = db.prepare(`
     SELECT g.highlight_skill FROM library_groups g WHERE g.auto_highlights AND EXISTS (
       SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.recording_id=? AND l.state='present' AND NOT d.is_cache AND d.group_id=g.id
     ) ORDER BY g.sort_order,g.id LIMIT 1
   `).pluck().get(recordingId) as string | null | undefined
+  return value === undefined ? [] : parseGroupSkills(value) ?? (typeof fallbackEnabled === 'function' ? fallbackEnabled() : fallbackEnabled)
 }
 
 export const slashPath = (value: string) => value.replaceAll('\\', '/')

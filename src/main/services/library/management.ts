@@ -21,7 +21,7 @@ import type {
 import type { Params } from '../../../shared/ipc/media'
 import type { Subtitles } from '../asr/subtitles'
 import { libraryPolicies } from './policies'
-import { directoryGroup, folders, slashPath } from './groups'
+import { directoryGroup, folders, parseGroupSkills, slashPath } from './groups'
 
 type Copy = DuplicateCopy & { hash: string | null; duration: number | null; enabled: number }
 type RecordRow = {
@@ -101,7 +101,8 @@ export class LibraryManagement {
     private dataDir: string,
     private tasks: {
       asr: (id: number, engine?: AsrEngine) => number
-      summary: (id: number) => number
+      summarySkills: () => Promise<string[]>
+      summary: (id: number, name: string) => number
       sync: (type: 'sync' | 'pull', task: SyncTask) => number
     },
     private trash: (path: string) => Promise<void>,
@@ -116,9 +117,13 @@ export class LibraryManagement {
       FROM library_groups g LEFT JOIN storage_directories d ON d.group_id=g.id AND NOT d.is_cache
       LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
       GROUP BY g.id ORDER BY g.sort_order,g.id
-    `).all() as LibraryGroup[]).map((group) => ({ ...group, autoHighlights: !!group.autoHighlights }))
+    `).all() as LibraryGroup[]).map((group) => {
+      const highlightSkills = parseGroupSkills(group.highlightSkill)
+      return { ...group, highlightSkills, highlightSkill: highlightSkills?.[0] ?? null, autoHighlights: !!group.autoHighlights }
+    })
   }
-  saveGroup({ id, name, autoHighlights, highlightSkill }: Params<'saveLibraryGroup'>) {
+  saveGroup({ id, name, autoHighlights, highlightSkill, highlightSkills }: Params<'saveLibraryGroup'>) {
+    const stored = highlightSkills === undefined ? highlightSkill : highlightSkills && JSON.stringify([...new Set(highlightSkills)])
     const title = name?.trim()
     if (title === '' || (id === undefined && !title)) throw new Error('请填写分组名称')
     return this.db.transaction(() => {
@@ -128,11 +133,11 @@ export class LibraryManagement {
       if (id === undefined) return Number(this.db.prepare(`
         INSERT INTO library_groups(name,sort_order,auto_highlights,highlight_skill)
         SELECT ?,coalesce(max(sort_order),-1)+1,?,? FROM library_groups
-      `).run(title, Number(autoHighlights ?? false), highlightSkill ?? null).lastInsertRowid)
+      `).run(title, Number(autoHighlights ?? false), stored ?? null).lastInsertRowid)
       if (!this.db.prepare(`UPDATE library_groups SET name=coalesce(?,name),auto_highlights=coalesce(?,auto_highlights),
         highlight_skill=CASE WHEN ? THEN ? ELSE highlight_skill END WHERE id=?`)
         .run(title ?? null, autoHighlights === undefined ? null : Number(autoHighlights),
-          Number(highlightSkill !== undefined), highlightSkill ?? null, id).changes)
+          Number(stored !== undefined), stored ?? null, id).changes)
         throw new Error('录像分组已移除')
       return id
     })()
@@ -355,6 +360,7 @@ export class LibraryManagement {
         this.changed()
       }
     }
+    const summarySkills = action.type === 'summary' ? await this.tasks.summarySkills() : []
     return this.db.transaction(() => {
       for (const id of ids) {
         signal.throwIfAborted()
@@ -364,12 +370,13 @@ export class LibraryManagement {
           continue
         }
         try {
-          const job = this.db.transaction(() => this.apply(row, action, groupId))()
+          const job = this.db.transaction(() => this.apply(row, action, summarySkills, groupId))()
           if (job === false) {
             result.skipped++
             continue
           }
-          if (typeof job === 'number') result.jobs.push(job)
+          if (Array.isArray(job)) result.jobs.push(...job)
+          else if (typeof job === 'number') result.jobs.push(job)
           result.succeeded++
         } catch (error) {
           fail(result, id, error)
@@ -379,7 +386,7 @@ export class LibraryManagement {
       return result
     })()
   }
-  private apply(row: RecordRow, action: Exclude<BatchPlan['action'], { type: 'delete' }>, groupId?: number) {
+  private apply(row: RecordRow, action: Exclude<BatchPlan['action'], { type: 'delete' }>, summarySkills: string[], groupId?: number) {
     const id = row.id
     if (action.type === 'metadata') {
       const stored = JSON.parse(row.tags ?? '[]') as string[]
@@ -403,7 +410,7 @@ export class LibraryManagement {
     const hasText = () =>
       !!this.db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id)
     if (action.type === 'asr') return !action.force && hasText() ? false : this.tasks.asr(id, action.engine)
-    if (action.type === 'summary') return hasText() ? this.tasks.summary(id) : false
+    if (action.type === 'summary') return hasText() ? summarySkills.map((name) => this.tasks.summary(id, name)) : false
     if (action.type === 'pull')
       return row.syncStatus === 'nas_only' ? this.tasks.sync('pull', { action: 'pull', id, groupId }) : false
     const copies = this.copies(id, groupId)

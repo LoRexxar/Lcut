@@ -22,6 +22,7 @@ const sourceName = { builtin: '内置', custom: '自定义', pi: '本机 pi' }
 export function HighlightSkillPreferences() {
   const { catalog, setCatalog } = useHighlightSkills()
   const { act, busy, setNotice } = useActions()
+  const save = (names: string[]) => void act(async () => setCatalog(await media('setHighlightSkills', names)))
   return (
     <section className="panel media-box media-stack highlight-skills" aria-labelledby="highlight-skill-title">
       <div className="media-row">
@@ -35,17 +36,22 @@ export function HighlightSkillPreferences() {
         </div>
       </div>
       {catalog && <>
-        <label className="skill-default">默认高光策略
-          <select disabled={busy} value={catalog.selected}
-            onChange={(e) => void act(async () => setCatalog(await media('setHighlightSkill', e.target.value)))}>
-            {catalog.skills.map((s) => <option key={s.name} value={s.name}>{s.label}</option>)}
-          </select>
-          <small>用于自动摘要及未指定策略的手动分析。</small>
-        </label>
+        <div className="feed-actions">
+          <Pill tone="info">已启用 {catalog.enabled.length} / {catalog.skills.length} 个策略</Pill>
+          <button className="sm" disabled={busy} onClick={() => save([...new Set([...catalog.enabled,
+            ...catalog.skills.filter((s) => s.source === 'builtin').map((s) => s.name)])])}>
+            全选内置策略
+          </button>
+        </div>
+        <p>新视频自动生成或手动默认分析时，每个已勾选策略依次生成一次。不同策略的结果分别保留，并在列表中显示策略标签。</p>
         <ul className="skill-list">
           {catalog.skills.map((s) => <li key={s.name}>
             <div><b>{s.label}</b><small>{s.description}</small></div>
             <Pill tone={s.source === 'custom' ? 'info' : 'neutral'}>{sourceName[s.source]}</Pill>
+            <label className="inline"><input type="checkbox" aria-label={'启用' + s.label}
+              checked={catalog.enabled.includes(s.name)}
+              disabled={busy || (catalog.enabled.length === 1 && catalog.enabled[0] === s.name)}
+              onChange={(e) => save(e.target.checked ? [...catalog.enabled, s.name] : catalog.enabled.filter((n) => n !== s.name))} />启用</label>
           </li>)}
         </ul>
       </>}

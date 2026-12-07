@@ -1,9 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { LibraryAsset, ClipFilter } from '../../../shared/ipc/clips'
 import { Pill, Segments, notify } from '../ui'
 import { changedJobs, media, time, useActions } from './common'
 import { GroupSelect, FeedProgress } from './FeedControls'
+
+import { useSpacePlayback } from './useSpacePlayback'
+
+function AssetPreview({ url }: { url: string }) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useSpacePlayback(true, () => {
+    const video = ref.current
+    if (!video) return
+    if (video.paused) void video.play().catch((e) => notify(String(e), 'bad'))
+    else video.pause()
+  })
+  return <video ref={ref} controls autoPlay src={url} aria-label="成片预览"
+    onError={() => notify('无法播放该成片，请检查文件或使用外部软件打开', 'bad')} />
+}
 
 type Props = { jobs: Job[]; initialRecording?: number; publish: (id: number) => void;
   viewClip: (id: number, start: number, end?: number) => void }
@@ -73,8 +87,7 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
             if (action === 'remove') refresh((n) => n + 1)
           })}>{['打开目录','外部软件打开','复制路径','删除记录'][i]}</button>)}
       </div>
-      {preview?.id === a.id && <video key={preview.url} controls autoPlay src={preview.url} aria-label="成片预览"
-        onError={() => notify('无法播放该成片，请检查文件或使用外部软件打开', 'bad')} />}
+      {preview?.id === a.id && <AssetPreview key={preview.url} url={preview.url} />}
     </article>)}
   </div>
 }

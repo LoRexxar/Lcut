@@ -237,7 +237,7 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     root,
     {
       asr: (id, engine) => queue.enqueue('asr', { id, engine }),
-      summary: () => {
+      summarySkills: async () => ['livestream-highlights'], summary: () => {
         throw new Error('没有摘要任务')
       },
       sync: (type, task) => queue.enqueue(type, task, 1),

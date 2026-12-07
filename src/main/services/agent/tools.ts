@@ -243,7 +243,7 @@ export class AgentTools {
         'get_library_status',
         '查询录像库或指定录像、高光、成片与存储位置',
         z.strictObject({ recordingId: id.optional() }),
-        ({ recordingId: r }) => {
+        async ({ recordingId: r }) => {
           const db = insights.db
           if (!r)
             return {
@@ -260,7 +260,7 @@ export class AgentTools {
             }
           return {
             recording: insights.recording(r),
-            ...insights.get(r),
+            ...(await insights.get(r)),
             locations: this.storage
               .locations(r)
               .map(({ directoryId, dirName, file, kind, state, verifiedAt }) => ({

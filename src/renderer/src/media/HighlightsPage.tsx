@@ -8,6 +8,8 @@ import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { GroupSelect, FeedProgress } from './FeedControls'
 import { media, changedJobs, useActions } from './common'
 
+import { useHighlightSkills } from './HighlightSkills'
+
 function Preview({ item, autoplay }: { item: HighlightFeedItem; autoplay: boolean }) {
   const [info, setInfo] = useState<Playback>()
   const [now, setNow] = useState(item.startMs)
@@ -17,12 +19,13 @@ function Preview({ item, autoplay }: { item: HighlightFeedItem; autoplay: boolea
     void media('playback', item.recordingId).then((p) => { if (live) setInfo(p) }, (e) => notify(String(e), 'bad'))
     return () => { live = false }
   }, [item.recordingId])
-  return info && <ClipPlayer info={info} target={target} now={now} setTime={setNow} seek={(ms) => seek({ ms })}
+  return info && <ClipPlayer spacePlayback info={info} target={target} now={now} setTime={setNow} seek={(ms) => seek({ ms })}
     clip={item} highlights={[]} ranges={[]} />
 }
 
 export function HighlightsPage({ jobs, autoplay, viewClip, viewAssets }: { jobs: Job[]; autoplay: boolean;
   viewClip: (id: number, range: Interval) => void; viewAssets: () => void }) {
+  const { catalog } = useHighlightSkills()
   const [filter, setFilter] = useState<HighlightFilter>({})
   const [data, setData] = useState<AgentResults['allHighlights']>({ items: [], total: 0, autoCount: 0, acceptedCount: 0 })
   const [version, refresh] = useState(0)
@@ -88,6 +91,10 @@ export function HighlightsPage({ jobs, autoplay, viewClip, viewAssets }: { jobs:
       <GroupSelect value={filter.groupId} change={(groupId) => change({ groupId })} />
       <Segments label="高光来源" value={filter.source ?? 'all'} change={(source) => change({ source })}
         choices={[[ 'all','全部'],['ai_auto','自动生成'],['pi_agent','AI 助手']]} />
+      <select aria-label="筛选高光策略" value={filter.skill ?? ''} onChange={(e) => change({ skill: e.target.value || undefined })}>
+        <option value="">全部策略</option>
+        {catalog?.skills.map((s) => <option key={s.name} value={s.name}>{s.label}</option>)}
+      </select>
       <select aria-label="最低评分" value={filter.minScore ?? 0} onChange={(e) => change({ minScore: Number(e.target.value) })}>
         <option value={0}>全部评分</option>{[70,80,90].map((n) => <option value={n} key={n}>≥ {n} 分</option>)}</select>
       <select aria-label="高光排序" value={filter.sort ?? 'newest'} onChange={(e) => change({ sort: e.target.value as HighlightFilter['sort'] })}>
@@ -104,6 +111,7 @@ export function HighlightsPage({ jobs, autoplay, viewClip, viewAssets }: { jobs:
       <div className="feed-actions"><input aria-label={'选择' + h.title} type="checkbox" checked={selected.includes(h.id)}
         onChange={(e) => setSelected(e.target.checked ? [...selected,h.id] : selected.filter((id) => id !== h.id))} />
         <h3>{h.title}</h3><Pill tone={h.score >= 90 ? 'good' : h.score >= 80 ? 'info' : 'neutral'}>{h.score} 分</Pill>
+        {h.skillLabel && <Pill tone="info">{h.skillLabel}</Pill>}
         <Pill>{h.source === 'ai_auto' ? '自动生成' : 'AI 助手'}</Pill>
       </div>
       <small>{[h.groupName,h.recordingTitle].filter(Boolean).join(' · ')}</small>

@@ -1,11 +1,12 @@
 import { activeDuration, segmentsOf, type Segment } from '../../../shared/ipc/clips'
-import type { Highlight } from '../../../shared/ipc/agent'
+import type { z } from 'zod'
+import type { highlightSchema } from '../../../shared/ipc/agent'
 import type { Waveform } from '../../../shared/ipc/media'
 import type { Line } from '../asr/subtitles'
 
 export type Span = Segment
 export type AudioPeak = Span & { peakDb: number; rmsDb: number; intensity: number }
-type Finding = Omit<Highlight, 'id' | 'source' | 'status'>
+type Finding = z.infer<typeof highlightSchema>
 const windowMs = 1_800_000
 const overlapMs = 150_000
 const charLimit = 14_000

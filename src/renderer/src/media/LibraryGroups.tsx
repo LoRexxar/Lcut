@@ -27,15 +27,26 @@ export function GroupHighlights({ group, catalog, busy, change }: {
         onChange={(e) => change({ id: group.id, autoHighlights: e.target.checked })} />
       新视频字幕完成后自动生成 AI 高光
     </label>
-    <label>高光策略（Skill）
-      <select value={group.highlightSkill ?? ''} disabled={busy || !catalog} onChange={(e) =>
-        change({ id: group.id, highlightSkill: e.target.value || null })}>
-        <option value="">跟随全局默认策略</option>
-        {group.highlightSkill && !catalog?.skills.some((s) => s.name === group.highlightSkill) &&
-          <option value={group.highlightSkill}>{group.highlightSkill}（不可用）</option>}
-        {catalog?.skills.map((skill) => <option value={skill.name} key={skill.name}>{skill.label}</option>)}
-      </select>
-    </label>
+    {group.autoHighlights && catalog && <>
+      <label>高光策略
+        <select value={group.highlightSkills ? 'custom' : 'global'} disabled={busy} onChange={(e) =>
+          change({ id: group.id, highlightSkills: e.target.value === 'global' ? null : catalog.enabled })}>
+          <option value="global">跟随全局已启用策略</option>
+          <option value="custom">自定义该分组策略（可多选）</option>
+        </select>
+      </label>
+      {group.highlightSkills && <div className="group-skill-options">
+        {[...new Set([...catalog.skills.map((s) => s.name), ...group.highlightSkills])].map((name) => {
+          const names = group.highlightSkills!
+          const checked = names.includes(name)
+          return <label className="inline" key={name}>
+            <input type="checkbox" checked={checked} disabled={busy || (checked && names.length === 1)}
+              onChange={() => change({ id: group.id, highlightSkills: checked ? names.filter((n) => n !== name) : [...names, name] })} />
+            {catalog.skills.find((s) => s.name === name)?.label ?? name + '（不可用）'}
+          </label>
+        })}
+      </div>}
+    </>}
   </div>
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Pause, Play, RotateCcw, RotateCw, Star } from 'lucide-react'
 import { segmentsOf, type Segment, type Interval, type Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
+import { useSpacePlayback } from './useSpacePlayback'
 import { streamPlayback } from './remux'
 
 export const preciseTime = (ms: number) => time(ms) + '.' + String(Math.floor(ms) % 1000).padStart(3, '0')
@@ -132,18 +133,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
       setStep({ owner: target, index: 0, ms: parts[0].startMs, autoplay: true })
     } else void video.play().catch((error) => setError(String(error)))
   }
-  useEffect(() => {
-    if (!spacePlayback || !info.url) return
-    const onKey = (event: KeyboardEvent) => {
-      const focused = document.activeElement as HTMLElement | null
-      if (event.code !== 'Space' || event.repeat || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-          focused?.isContentEditable || focused?.closest('input, textarea, select, [role="menu"]')) return
-      event.preventDefault()
-      toggle()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [spacePlayback, info.url, parts, target])
+  useSpacePlayback(!!spacePlayback && !!info.url, toggle)
   const jump = (n: number) => {
     const ms = Math.min(info.durationMs, Math.max(0, n))
     const at = parts?.findIndex((s) => s.startMs <= ms && ms < s.endMs) ?? -1

@@ -205,6 +205,7 @@ export function Clips({
             `minmax(min(225px, 28%), ${ratio}fr) 12px minmax(min(225px, 24%), ${100 - ratio}fr)` }}>
             {active && audio.playback && (
               <ClipPlayer
+                spacePlayback={active}
                 info={audio.playback}
                 target={target}
                 now={now}

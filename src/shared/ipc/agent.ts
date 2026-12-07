@@ -118,7 +118,7 @@ export type Card = {
   execution?: Execution
   snapshot?: string
 }
-export type Highlight = z.infer<typeof highlightSchema> & { id: number; source: string; status: string }
+export type Highlight = z.infer<typeof highlightSchema> & { id: number; source: string; status: string; skillName: string | null; skillLabel: string | null }
 export type Insights = { summary: string; highlights: Highlight[] }
 export type ChatItem = {
   kind: 'user' | 'assistant' | 'error' | 'tool'
@@ -158,7 +158,7 @@ export type SkillInfo = {
   source: 'builtin' | 'custom' | 'pi'
   path: string
 }
-export type SkillCatalog = { selected: string; skills: SkillInfo[] }
+export type SkillCatalog = { selected: string; enabled: string[]; skills: SkillInfo[] }
 export const agentInputs = {
   aiCatalog: z.undefined(),
   aiLogin: z.string().min(1).max(160),
@@ -207,14 +207,15 @@ export const agentInputs = {
   aiAbort: session,
   aiDecide: z.object({ session, card: z.uuid(), confirm: z.boolean() }),
   allHighlights: z.object({
-    groupId: id.optional(), source: z.enum(['all', 'ai_auto', 'pi_agent']).optional(),
+    groupId: id.optional(), skill: skillName.optional(), source: z.enum(['all', 'ai_auto', 'pi_agent']).optional(),
     status: z.enum(['all', 'candidate', 'accepted']).optional(), minScore: z.number().min(0).max(100).optional(),
     keyword: z.string().optional(), sort: z.enum(['newest', 'score', 'recording']).optional(),
     limit: id.max(200).optional(), offset: ms.optional(),
   }).optional(),
   insights: id,
-  aiSummary: z.union([id, z.object({ id, skill: skillName.optional() })]),
+  aiSummary: z.union([id, z.object({ id, skill: skillName.optional(), skills: z.array(skillName).min(1).optional() })]),
   highlightSkills: z.undefined(),
+  setHighlightSkills: z.array(skillName).min(1),
   setHighlightSkill: skillName,
   openHighlightSkills: z.undefined(),
   markHighlight: z.object({ id, status: z.literal('dismissed') }),
@@ -262,8 +263,9 @@ export interface AgentResults {
   aiDecide: Card
   allHighlights: { items: HighlightFeedItem[]; total: number; autoCount: number; acceptedCount: number }
   insights: Insights
-  aiSummary: number
+  aiSummary: number[]
   highlightSkills: SkillCatalog
+  setHighlightSkills: SkillCatalog
   setHighlightSkill: SkillCatalog
   openHighlightSkills: void
   markHighlight: void

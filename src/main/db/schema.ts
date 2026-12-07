@@ -200,6 +200,7 @@ export const highlights = sqliteTable('highlights', {
   score: real('score'),
   startMs: integer('start_ms').notNull(),
   endMs: integer('end_ms').notNull(),
+  skillName: text('skill_name'),
   tagsJson: text('tags_json'),
   segmentsJson: text('segments_json'),
   status: text('status').notNull().default('candidate'),
