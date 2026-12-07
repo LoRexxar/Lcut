@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ScanLine, Star } from 'lucide-react'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Interval } from '../../../shared/ipc/clips'
+import { activeDuration, segmentsOf, type Segment, type Interval } from '../../../shared/ipc/clips'
 import { preciseTime } from './ClipPlayer'
 import { waveRangeLabel } from './Waveform'
 import type { WaveRange } from './waveRange'
@@ -19,7 +19,7 @@ export function cueRange(cues: Cue[]): Interval {
 export function Transcript({
   cues,
   waveRange,
-  clearWaveRange,
+  clearWaveRange, preselect, play,
   now,
   seek,
   select,
@@ -30,6 +30,8 @@ export function Transcript({
 }: {
   cues: Cue[]
   waveRange: WaveRange | null
+  preselect?: Interval
+  play: (range: Interval) => void
   clearWaveRange: () => void
   now: number
   seek: (ms: number) => void
@@ -54,7 +56,39 @@ export function Transcript({
   const [menu, setMenu] = useState<{ x: number; y: number; range: Interval }>()
   const menuRef = useRef<HTMLDivElement>(null)
   const picked = useMemo(() => cues.filter((c) => selected.has(c.id)), [cues, selected])
-  const range = useMemo(() => picked.length ? cueRange(picked) : null, [picked])
+  const range = useMemo(() => {
+    if (!picked.length) return null
+    const segments: Segment[] = []
+    let contiguous = false
+    for (const cue of cues) {
+      if (!selected.has(cue.id)) { contiguous = false; continue }
+      const last = segments.at(-1)
+      if (last && (contiguous || cue.startMs < last.endMs)) last.endMs = Math.max(last.endMs, cue.endMs)
+      else segments.push({ startMs: cue.startMs, endMs: cue.endMs })
+      contiguous = true
+    }
+    return { ...cueRange(picked), segments }
+  }, [cues, selected, picked])
+  const applied = useRef<Interval>(undefined)
+  const scrollIndex = useRef<number>(null)
+  useEffect(() => {
+    if (!preselect || !cues.length || preselect === applied.current) return
+    applied.current = preselect
+    const parts = segmentsOf(preselect)
+    const matches = cues.filter((c) => parts.some((s) => c.endMs > s.startMs && c.startMs < s.endMs))
+    setSelected(new Set(matches.map((c) => c.id)))
+    if (matches.length) {
+      const index = cues.indexOf(matches[0])
+      scrollIndex.current = index
+      setPage(Math.floor(index / 60))
+    }
+  }, [preselect, cues])
+  useEffect(() => {
+    const index = scrollIndex.current
+    if (index === null || Math.floor(index / 60) !== page || !selected.size) return
+    list.current?.querySelectorAll('.clip-cue')[index % 60]?.scrollIntoView({ block: 'nearest' })
+    scrollIndex.current = null
+  }, [page, selected])
   const interval = useMemo(() => waveRange && {
     ...waveRange,
     title: cues.length ? cueRange(cues).title : '波形片段',
@@ -114,11 +148,12 @@ export function Transcript({
         <small>{cues.length} 句</small>
       </header>}
       {range && <div className="cue-selection">
-        <small title={range.title}>已选 {picked.length} 句 · {preciseTime(range.startMs)} — {preciseTime(range.endMs)}（{((range.endMs - range.startMs) / 1000).toFixed(1)} 秒）</small>
+        <small title={range.title}>已选 {picked.length} 句 · 共 {range.segments.length} 段 · 有效时长 {(activeDuration(range) / 1000).toFixed(1)} 秒{range.segments.length > 12 && "（单个片段最多支持 12 段）"}</small>
         <div className="buttons">
-          <button className="sm" disabled={busy} onClick={() => favorite(range)}>收藏所选片段</button>
-          <button className="sm" disabled={busy} onClick={() => exportOne(range)}>直接导出所选</button>
-          <button className="sm" onClick={() => apply(range)}>设为剪辑区间</button>
+          <button className="sm" onClick={() => play(range)}>播放所选</button>
+          <button className="sm" disabled={busy || range.segments.length > 12} onClick={() => favorite(range)}>收藏所选片段</button>
+          <button className="sm" disabled={busy || range.segments.length > 12} onClick={() => exportOne(range)}>直接导出所选</button>
+          <button className="sm" disabled={range.segments.length > 12} onClick={() => apply(range)}>设为剪辑区间</button>
           <button className="sm ghost" onClick={clear}>清空</button>
         </div>
       </div>}

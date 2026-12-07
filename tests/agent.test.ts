@@ -93,10 +93,18 @@ test('高光窗口交叠、能量尖峰合并、句边界留白和高分去重',
 
   const cues = [line(100, 3800), line(4200, 6800), line(8200, 9000)]
   assert.deepEqual(snapHighlight({ startMs: 500, endMs: 6100 }, cues, 6900), { startMs: 0, endMs: 6900 })
-  assert.equal(snapHighlight({ startMs: 8100, endMs: 8800 }, cues, 30_000), null)
+  assert.deepEqual(snapHighlight({ startMs: 8100, endMs: 8800 }, cues, 30_000), { startMs: 7950, endMs: 9350 })
   const draft = { title: '反转', startMs: 500, endMs: 6150, score: 71, tags: [], reason: '赛点前后反差' }
-  const ranked = refineHighlights([draft, { ...draft, startMs: 1200, score: 94 }], cues, 30_000)
+  const ranked = refineHighlights([draft, { ...draft, startMs: 1200, score: 94 }], cues, 25_000)
   assert.deepEqual(ranked.map((p) => [p.startMs, p.endMs, p.score]), [[0, 7150, 94]])
+  assert.equal(refineHighlights([draft], cues, 30_000).length, 0)
+  const timeline = [line(0, 10000), line(11000, 20000), line(30000, 60000), line(90000, 100000), line(110000, 365000), line(366000, 395000)]
+  const segments = [timeline[0], timeline[1], timeline[3]]
+  const refined = refineHighlights([{ ...draft, segments }, { ...draft, ...timeline[2] }], timeline, 400000)
+  assert.deepEqual(refined[0].segments, [{ startMs: 0, endMs: 20350 }, { startMs: 89750, endMs: 100350 }])
+  assert.equal(refined.length, 2)
+  const [long] = refineHighlights([{ ...draft, startMs: 0, endMs: 395000 }], timeline, 400000)
+  assert.equal(long.endMs, 100000)
 })
 
 test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台归并', { timeout: 100000 }, async () => {
@@ -205,11 +213,11 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
       '-f',
       'lavfi',
       '-i',
-      'testsrc2=s=160x90:d=2',
+      'testsrc2=s=160x90:d=6',
       '-f',
       'lavfi',
       '-i',
-      'sine=duration=2',
+      'sine=duration=6',
       '-c:v',
       'libx264',
       '-c:a',
@@ -428,7 +436,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     new Subtitles(db, () => {}).save(
       id,
       'imported',
-      [0, 1790000, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + 6900, text: t === 1790000 ? '跨窗逆转' : '逆转' })),
+      [0, 1750000, 1790000, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + (t === 1750000 ? 20000 : 6900), text: t === 1790000 ? '跨窗逆转' : '逆转' })),
     )
     const rms = Array(1200).fill(-64)
     const durationMs = 3610000
@@ -457,6 +465,9 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.equal(traces.filter((r) => r.cueStarts.includes(1790100) && r.peakStarts.length).length, 2)
     const findings = (await m.insights(id)).highlights
     assert.deepEqual(findings.filter((h) => h.startMs < 1790100 && h.endMs > 1796900).map((h) => [h.score, h.source]), [[97, 'ai_auto']])
+    const multi = findings.find((h) => h.segments?.length === 2)!
+    assert.deepEqual(JSON.parse(db.prepare('SELECT segments_json FROM highlights WHERE id=?').pluck().get(multi.id) as string), multi.segments)
+    assert.deepEqual((await m.allHighlights({})).items.find((h) => h.id === multi.id)?.segments, multi.segments)
     await m.aiSend({ id: s.id, text: '高光工具验收 录像' + id })
     const readOnly = (await m.aiLoad(s.id)).items.filter((i) => i.kind === 'tool').slice(-3)
     assert.deepEqual(readOnly.map((i) => i.name), ['lcut_read_skill', 'lcut_get_audio_peaks', 'lcut_read_transcript_window'])

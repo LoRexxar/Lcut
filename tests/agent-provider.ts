@@ -73,8 +73,12 @@ export async function modelEndpoint() {
         instruction: messages[0].content,
       })
       const cue = data.cues?.find((c: { text: string }) => c.text === '跨窗逆转') ?? data.cues?.[0]
+      const setup = data.cues?.find((c: { startMs: number }) => c.startMs === 1750100)
       const h = cue
-        ? { ...highlight, startMs: cue.startMs, endMs: cue.endMs }
+        ? setup && cue !== setup
+          ? { title: highlight.title, tags: highlight.tags, score: highlight.score, reason: highlight.reason,
+              segments: [setup, cue].map(({ startMs, endMs }) => ({ startMs, endMs })) }
+          : { ...highlight, startMs: cue.startMs, endMs: cue.endMs }
         : data.parts.flatMap((p: { highlights: unknown[] }) => p.highlights).find(Boolean)
       const adjusted = step === 'reduce' && h ? { ...h, startMs: h.startMs + 100, endMs: h.endMs - 100, score: 97 } : h
       answer = JSON.stringify({ summary: step === 'map' ? '分段关键事件' : '全场逆转摘要', highlights: adjusted ? [adjusted] : [] })

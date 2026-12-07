@@ -34,6 +34,7 @@ export type Settings = ProxyPreferences & {
   dataDir: string
   nextDataDir: string
   tray: boolean
+  autoPlayOnSelect: boolean
   autoCheck: boolean
 }
 export type UpdateState = {
@@ -69,7 +70,7 @@ export const inputs = {
   settings: z.undefined(),
   'set-proxy': proxySchema,
   'test-update-connection': z.undefined(),
-  'set-preferences': z.object({ tray: z.boolean(), autoCheck: z.boolean() }).strict(),
+  'set-preferences': z.object({ tray: z.boolean(), autoCheck: z.boolean(), autoPlayOnSelect: z.boolean().optional() }).strict(),
   'select-directory': z.undefined(),
   'check-update': z.undefined(),
   'update-state': z.undefined(),

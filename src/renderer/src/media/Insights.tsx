@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { Highlight, Insights } from '../../../shared/ipc/agent'
 import { media, useActions } from './common'
 
-import { preciseTime } from './ClipPlayer'
+import { RangeSummary } from './RangeSummary'
 import { Pill } from '../ui'
 import { useHighlightSkills } from './HighlightSkills'
 
@@ -31,13 +31,15 @@ export function Highlights({
   id,
   state,
   jump,
-  add,
+  edit, favorite, exportOne,
   active,
 }: {
   id: number
   state: ReturnType<typeof useInsights>
-  jump?: (ms: number) => void
-  add?: (h: Highlight) => void
+  jump?: (h: Highlight) => void
+  edit?: (h: Highlight) => void
+  favorite?: (h: Highlight) => void
+  exportOne?: (h: Highlight) => void
   active?: boolean
 }) {
   const {
@@ -67,35 +69,25 @@ export function Highlights({
       </div>
       <p className="ai-summary">{data.summary || '暂无录像摘要。'}</p>
       {data.highlights.map((h) => (
-        <article key={h.id}>
+        <article key={h.id} onClick={(e) => {
+          if (!(e.target as HTMLElement).closest('button')) jump?.(h)
+        }}>
           <div className="highlight-heading">
             <b>{h.title}</b>
             <Pill tone="info">{Math.round(h.score)} 分</Pill>
-            <Pill>{Number(((h.endMs - h.startMs) / 1000).toFixed(1))} 秒</Pill>
-            <small>{h.status === 'accepted' ? '已采纳' : '候选'}</small>
           </div>
-          <time>{preciseTime(h.startMs)} – {preciseTime(h.endMs)}</time>
+          <RangeSummary range={h} />
           <p>{h.reason}</p>
           {!!h.tags.length && <div className="tags">{h.tags.map((tag, i) => <Pill key={i}>{tag}</Pill>)}</div>}
           <div className="buttons">
-            {jump && <button className="sm" onClick={() => jump(h.startMs)}>跳转高光</button>}
-            {add && <button className="sm" onClick={() => add(h)}>加入待提取区间</button>}
-            {(['accepted', 'dismissed'] as const)
-              .filter((s) => s !== h.status)
-              .map((status) => (
-                <button
-                  key={status}
-                  className={status === 'dismissed' ? 'danger sm' : 'sm'}
-                  onClick={() =>
-                    void act(async () => {
-                      await media('markHighlight', { id: h.id, status })
-                      refresh()
-                    })
-                  }
-                >
-                  {status === 'accepted' ? '采纳' : '删除高光'}
-                </button>
-              ))}
+            {jump && <button className="sm" onClick={() => jump(h)}>播放区间</button>}
+            {edit && <button className="sm" onClick={() => edit(h)}>转到字幕编辑</button>}
+            {favorite && <button className="sm" onClick={() => favorite(h)}>收藏</button>}
+            {exportOne && <button className="sm" onClick={() => exportOne(h)}>直接导出</button>}
+            <button className="danger sm" disabled={busy} onClick={() => void act(async () => {
+              await media('markHighlight', { id: h.id, status: 'dismissed' })
+              refresh()
+            })}>删除高光</button>
           </div>
         </article>
       ))}

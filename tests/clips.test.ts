@@ -185,6 +185,29 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
       { startMs: 0, endMs: 480, text: '起点' },
       { startMs: 1080, endMs: 2000, text: '终点' },
     ])
+    const combined = { title: '拼剪', startMs: 0, endMs: 4900,
+      segments: [{ startMs: 0, endMs: 1000 }, { startMs: 4000, endMs: 4900 }] }
+    service.favoriteSave({ recordingId: 1, range: combined })
+    assert.deepEqual(service.favorites()[0].segments, combined.segments)
+    for (const mode of ['accurate', 'lossless'] as const) {
+      const [job] = await service.plan({ recordingId: 1, ranges: [combined], mode, subtitles: true })
+      await service.run(job, () => {}, signal)
+      assert.ok(Math.abs(await service.inspect(job.file) - 1900) < (mode === 'accurate' ? 60 : 350))
+      const subtitles = parseSubtitles(await readFile(job.file.replace(/\.mp4$/, '.srt'), 'utf8'))
+      const frames = JSON.parse(await tools.run('ffprobe', ['-v', 'error', '-select_streams', 'V:0',
+        '-skip_frame', 'nokey', '-show_frames', '-show_entries', 'frame=pts_time', '-of', 'json', job.file])).frames
+      const start = mode === 'accurate' ? 0 : Math.round(Number(frames[0].pts_time) * 1000)
+      const next = mode === 'accurate' ? 1000 : Math.round(Number(frames[1].pts_time) * 1000)
+      assert.deepEqual(subtitles, [{ startMs: start + 500, endMs: start + 1000, text: '起点' },
+        { startMs: next, endMs: next + 100, text: '终点' }])
+    }
+    const silent = join(root, '无音轨.mp4')
+    await ff(['-i', mp4, '-map', '0:V:0', '-c', 'copy', silent])
+    const silentService = new Extractor(db, root, tools, async () => silent)
+    const [silentJob] = await silentService.plan({ recordingId: 1, ranges: [combined], mode: 'accurate', subtitles: false })
+    await silentService.run(silentJob, () => {}, signal)
+    assert.deepEqual((await mediaInfo(silentJob.file)).streams.map((s: { codec_type: string }) => s.codec_type), ['video'])
+    assert.ok(Math.abs(await silentService.inspect(silentJob.file) - 1900) <= 40)
     await service.attach(1, accurate.clipId, accurate.path)
     const attached = service.list(1)[0]
     assert.equal(attached.source, 'external_refined')

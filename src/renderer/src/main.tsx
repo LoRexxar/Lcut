@@ -33,6 +33,7 @@ import type { Desktop, Job, Overview, Settings } from '../../shared/ipc'
 import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
+import type { Interval } from '../../shared/ipc/clips'
 import { Clips, ClipPreferences } from './media/Clips'
 import { notify, Pill, Segments, Toasts } from './ui'
 import { ClipsLibrary } from './media/ClipsLibrary'
@@ -325,9 +326,9 @@ function App() {
   useLayoutEffect(() => {
     content.current?.scrollTo(0, 0)
   }, [page])
-  const [clip, setClip] = useState<{ id: number; ms: number; endMs?: number; visit: number }>()
-  function viewClip(id: number, ms = 0, endMs?: number) {
-    setClip((previous) => ({ id, ms, endMs, visit: (previous?.visit ?? 0) + 1 }))
+  const [clip, setClip] = useState<{ id: number; ms: number; endMs?: number; range?: Interval; edit?: boolean; visit: number }>()
+  function viewClip(id: number, ms = 0, endMs?: number, range?: Interval, edit = false) {
+    setClip((previous) => ({ id, ms, endMs, range, edit, visit: (previous?.visit ?? 0) + 1 }))
     setPage('片段提取')
   }
   const [info, setInfo] = useState<Overview>()
@@ -399,11 +400,12 @@ function App() {
     ]).catch((error: Error) => notify(error.message, 'bad'))
     return off
   }, [])
-  function preference(key: 'autoCheck' | 'tray') {
+  function preference(key: 'autoCheck' | 'tray' | 'autoPlayOnSelect') {
     if (settings)
       void action(async () =>
         setSettings(
           await api.preferences({
+            autoPlayOnSelect: settings.autoPlayOnSelect,
             tray: settings.tray,
             autoCheck: settings.autoCheck,
             [key]: !settings[key],
@@ -549,7 +551,7 @@ function App() {
             />
           )}
           {page === '字幕搜索' && (
-            <SearchPage
+            <SearchPage autoplay={settings?.autoPlayOnSelect ?? true}
               viewClip={viewClip}
               openNas={() => {
                 setCategory('极空间与同步')
@@ -565,10 +567,11 @@ function App() {
                 recordingId={clip.id}
                 startMs={clip.ms}
                 endMs={clip.endMs}
+                initialRange={clip.range} edit={clip.edit} autoplay={settings?.autoPlayOnSelect ?? true}
                 jobs={jobs}
                 choose={() => setPage('录像库')}
                 viewAssets={() => viewAssets(clip.id)}
-                openRecording={viewClip}
+                openRecording={(id, range) => viewClip(id, range.startMs, range.endMs, range)}
               />
             </div>
           )}
@@ -622,6 +625,7 @@ function App() {
                     </div>
                     {(
                       [
+                        ['autoPlayOnSelect', '点击字幕 / 收藏 / 高光自动播放', '点击联动字幕、收藏片段或 AI 高光区间时自动开始播放；关闭后仅跳转定位不自动播放。'],
                         ['tray', '托盘常驻', '关闭窗口后继续处理任务，可从托盘菜单退出。'],
                         ['autoCheck', '自动检查更新', '安装版启动时检查新版本。'],
                       ] as const
@@ -686,7 +690,7 @@ function App() {
               clip={viewClip}
             />
           )}
-          {page === 'AI 高光' && <HighlightsPage jobs={jobs} viewClip={viewClip} viewAssets={() => viewAssets()} />}
+          {page === 'AI 高光' && <HighlightsPage jobs={jobs} autoplay={settings?.autoPlayOnSelect ?? true} viewClip={(id, range) => viewClip(id, range.startMs, range.endMs, range, true)} viewAssets={() => viewAssets()} />}
           {page === '成片与片段' && <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording}
             publish={(id) => { setPublishDraft(undefined); setPublishAsset(id); setPage('多平台发布') }} />}
           {page === '多平台发布' && <PublishPage selectedAssetId={publishAsset} jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}

@@ -15,6 +15,7 @@ const preferences = z
   .object({
     dataDir: z.string().refine(isAbsolute),
     tray: z.boolean(),
+    autoPlayOnSelect: z.boolean().default(true),
     autoCheck: z.boolean(),
   })
   .and(proxySchema)

@@ -201,6 +201,7 @@ export const highlights = sqliteTable('highlights', {
   startMs: integer('start_ms').notNull(),
   endMs: integer('end_ms').notNull(),
   tagsJson: text('tags_json'),
+  segmentsJson: text('segments_json'),
   status: text('status').notNull().default('candidate'),
 })
 

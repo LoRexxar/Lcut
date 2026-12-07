@@ -3,15 +3,15 @@ import { ArrowUpRight, ScanLine, X } from 'lucide-react'
 import { Pill } from '../ui'
 import type { Playback } from '../../../shared/ipc/clips'
 import type { Cue, SearchHit } from '../../../shared/ipc/media'
-import { ClipPlayer } from './ClipPlayer'
+import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { AudioWaveformPanel, useAudioPreview } from './AudioWaveformPanel'
 import { waveRangeLabel, waveTime } from './Waveform'
 import { cuesInWaveRange, type WaveRange } from './waveRange'
 import { media, time, useActions } from './common'
 
 export function SearchPreview({
-  hit, close, viewClip,
-}: { hit: SearchHit; close: () => void; viewClip: (id: number, ms: number, endMs?: number) => void }) {
+  hit, close, viewClip, autoplay,
+}: { hit: SearchHit; autoplay: boolean; close: () => void; viewClip: (id: number, ms: number, endMs?: number) => void }) {
   const [info, setInfo] = useState<Playback>()
   const [error, setError] = useState('')
   const [transcript, setTranscript] = useState<Cue[]>()
@@ -19,14 +19,14 @@ export function SearchPreview({
   const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
   const rangeCues = useMemo(() => waveRange && transcript ? cuesInWaveRange(transcript, waveRange) : [], [waveRange, transcript])
   const [now, setNow] = useState(hit.cue.startMs)
-  const [target, setTarget] = useState({ ms: hit.cue.startMs })
+  const [target, setTarget] = useState<PlayTarget>({ ms: hit.cue.startMs, autoplay })
   const { busy, act, setNotice } = useActions()
   const { recordingId, cue } = hit
   const root = useRef<HTMLElement>(null)
 
-  const seek = (ms: number) => {
+  const seek = (ms: number, play?: boolean) => {
     setNow(ms)
-    setTarget({ ms })
+    setTarget({ ms, autoplay: play })
   }
   const audio = useAudioPreview(info, () => seek(now))
   const { playback } = audio
@@ -44,16 +44,16 @@ export function SearchPreview({
     return () => { live = false }
   }, [recordingId])
   useEffect(() => {
-    seek(cue.startMs)
+    seek(cue.startMs, autoplay)
     setWaveRange(null)
     root.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  }, [cue.id])
+  }, [hit])
   return (
     <section className="panel media-box media-stack search-preview" ref={root}>
       <div className="media-row">
         <div><small>搜索命中预览</small><h2>{hit.title}</h2></div>
         <div className="buttons">
-          <button onClick={() => seek(cue.startMs)}>回到命中 · {time(cue.startMs)}</button>
+          <button onClick={() => seek(cue.startMs, autoplay)}>回到命中 · {time(cue.startMs)}</button>
           <button className="primary" onClick={() => viewClip(recordingId, now)}>打开片段提取工作台 <ArrowUpRight size={14} /></button>
           <button className="icon ghost" aria-label="关闭预览" onClick={close}><X size={16} /></button>
         </div>
@@ -72,7 +72,7 @@ export function SearchPreview({
               {transcript && <small>共 {rangeCues.length} 句</small>}
             </div>
             <div className="preview-range-list" key={waveRangeLabel(waveRange)} role="region" aria-label="框选区间内的台词" tabIndex={0}>
-              {rangeCues.map((row) => <button key={row.id} className="cue-jump" onClick={() => seek(row.startMs)}>
+              {rangeCues.map((row) => <button key={row.id} className="cue-jump" onClick={() => seek(row.startMs, autoplay)}>
                 <time>{waveTime(row.startMs)}</time><span>{row.text}</span>
               </button>)}
               {!rangeCues.length && <p role={transcriptError ? 'alert' : 'status'}>

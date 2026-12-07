@@ -9,6 +9,7 @@ import { GroupField, GroupManager } from './LibraryGroups'
 import type { Connection, NasDir, SyncStatus } from '../../../shared/ipc/nas'
 import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
 import { asrEngine, type AsrEngine } from '../../../shared/ipc/agent'
+import type { Interval } from '../../../shared/ipc/clips'
 import type { Job } from '../../../shared/ipc'
 import { media, time, statusName, useActions, changedJobs } from './common'
 
@@ -182,13 +183,15 @@ function Cover({ r }: { r: Recording }) {
   )
 }
 import { Highlights, useInsights } from './Insights'
+type OpenClip = (id: number, ms?: number, endMs?: number, range?: Interval, edit?: boolean) => void
 function Detail({
-  record,
+  record, viewClip,
   close,
   refresh,
   revision,
 }: {
   record: Recording
+  viewClip: OpenClip
   close: () => void
   refresh: () => void
   revision: string
@@ -380,7 +383,17 @@ function Detail({
           </div>
         </>
       )}
-      {tab === 'ai' && <Highlights id={record.id} state={insights} />}
+      {tab === 'ai' && <Highlights id={record.id} state={insights}
+        jump={(h) => viewClip(record.id, h.startMs, h.endMs, h)}
+        edit={(h) => viewClip(record.id, h.startMs, h.endMs, h, true)}
+        favorite={(range) => void act(async () => {
+          await media('favoriteSave', { recordingId: record.id, range })
+          setNotice('已收藏高光片段')
+        })}
+        exportOne={(h) => void act(async () => {
+          await media('extract', { recordingId: record.id, ranges: [h], mode: 'lossless', subtitles: false })
+          setNotice('已安排无损提取')
+        })} />}
     </Drawer>
   )
 }
@@ -392,7 +405,7 @@ export function LibraryPage({
   openDedupeAgent,
 }: {
   jobs: Job[]
-  viewClip: (id: number) => void
+  viewClip: OpenClip
   openNas: () => void
   openAgent: (rows: RecordingSelection[]) => void
   openDedupeAgent: (draft: string) => void
@@ -731,7 +744,7 @@ export function LibraryPage({
       {selected && (
         <Detail
           key={selected.id}
-          record={selected}
+          record={selected} viewClip={viewClip}
           close={() => select(undefined)}
           revision={revision}
           refresh={() => bump((n) => n + 1)}

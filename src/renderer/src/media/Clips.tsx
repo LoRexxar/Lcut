@@ -7,7 +7,9 @@ import type { Cue } from '../../../shared/ipc/media'
 import type { Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
-import { ClipPlayer, preciseTime } from './ClipPlayer'
+import { segmentsOf } from '../../../shared/ipc/clips'
+import { RangeSummary } from './RangeSummary'
+import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { cuesInWaveRange, type WaveRange } from './waveRange'
 
 export function ClipPreferences() {
@@ -46,7 +48,7 @@ export function ClipPreferences() {
 }
 
 export function Clips({
-  recordingId,
+  recordingId, initialRange, edit, autoplay,
   startMs,
   endMs,
   jobs,
@@ -61,13 +63,16 @@ export function Clips({
   jobs: Job[]
   viewAssets: () => void
   choose: () => void
-  openRecording: (id: number, time: number) => void
+  autoplay: boolean
+  initialRange?: Interval
+  edit?: boolean
+  openRecording: (id: number, range: Interval) => void
   active: boolean
 }) {
   const [info, setInfo] = useState<Playback>(),
     [cues, setCues] = useState<Cue[]>([])
   const [now, setNow] = useState(startMs),
-    [target, seek] = useState({ ms: startMs }),
+    [target, seek] = useState<PlayTarget>(() => initialRange ? { ms: startMs, segments: segmentsOf(initialRange), autoplay } : { ms: startMs }),
     [draft, setDraft] = useState<Interval>({ title: '', startMs, endMs: startMs })
   const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
   const visibleCues = useMemo(() => waveRange ? cuesInWaveRange(cues, waveRange) : cues, [cues, waveRange])
@@ -76,6 +81,7 @@ export function Clips({
     [srt, setSrt] = useState(false)
   const [directory, setDirectory] = useState(''),
     { act, setNotice, busy } = useActions()
+  const [preselect, setPreselect] = useState(edit ? initialRange : undefined)
   const [side, setSide] = useState('字幕')
 
   const [favorites, setFavorites] = useState<Favorite[]>([])
@@ -112,7 +118,7 @@ export function Clips({
           setFavorites(saved)
           setDefault(s.directory)
           if (!initialized.current) {
-            setDraft({
+            setDraft(initialRange ?? {
               startMs,
               endMs: Math.min(endMs ?? startMs + 10000, p.durationMs),
               title: p.title.slice(0, 140) + ' 片段',
@@ -139,10 +145,15 @@ export function Clips({
     )
     return () => { live = false }
   }, [recordingId, active, subtitleRevision])
-  const jump = (ms: number) => {
+  const jump = (ms: number, play?: boolean) => {
     setNow(ms)
-    seek({ ms })
+    seek({ ms, autoplay: play })
   }
+  const playRange = (range: Interval, play = autoplay) => {
+    setNow(range.startMs)
+    seek({ ms: range.startMs, segments: segmentsOf(range), autoplay: play })
+  }
+  const playFavorite = (f: Favorite) => f.recordingId === recordingId ? playRange(f) : openRecording(f.recordingId, f)
   const audio = useAudioPreview(info, () => jump(now))
   const apply = (range: Interval) => {
     setDraft(range)
@@ -203,7 +214,7 @@ export function Clips({
                 ranges={ranges}
                 highlights={insights.data.highlights}
                 onFavorite={favoriteCurrent}
-                mark={(edge) => setDraft({ ...draft, [edge]: now })}
+                mark={(edge) => setDraft({ ...draft, segments: undefined, [edge]: now })}
               />
             )}
             <div className="clip-splitter" role="separator" aria-orientation="vertical"
@@ -244,7 +255,7 @@ export function Clips({
               {side === '字幕' ? (
                 <Transcript
                   key={waveRange ? `${waveRange.startMs}:${waveRange.endMs}` : 'all'}
-                  cues={visibleCues}
+                  cues={visibleCues} preselect={preselect} play={(range) => playRange(range, true)}
                   waveRange={waveRange}
                   clearWaveRange={() => setWaveRange(null)}
                   favorite={favorite}
@@ -252,11 +263,11 @@ export function Clips({
                   apply={apply}
                   busy={busy}
                   now={now}
-                  seek={jump}
+                  seek={(ms) => jump(ms, autoplay)}
                   select={(c, edge) => {
                     jump(edge === 'startMs' ? c.startMs : c.endMs)
                     setDraft({
-                      ...draft,
+                      ...draft, segments: undefined,
                       [edge]: c[edge],
                       ...(edge === 'startMs' ? { title: c.text.slice(0, 160) } : {}),
                     })
@@ -267,7 +278,9 @@ export function Clips({
                   <header><b>收藏片段</b><small>{favorites.length} 段</small></header>
                   <div className="clip-cue-scroll">
                     {!favorites.length && <p>在联动字幕中收藏单句或选中的字幕区间。</p>}
-                    {favorites.map((f) => <div className="favorite-row" key={f.id}>
+                    {favorites.map((f) => <div className="favorite-row" key={f.id} onClick={(e) => {
+                      if (!(e.target as HTMLElement).closest('button,form,input')) playFavorite(f)
+                    }}>
                       {favoriteEdit?.id === f.id ? (
                         <form className="buttons" onSubmit={(e) => {
                           e.preventDefault()
@@ -283,10 +296,10 @@ export function Clips({
                           <button type="button" onClick={() => setFavoriteEdit(undefined)}>取消</button>
                         </form>
                       ) : <b title={f.title}>{f.title}</b>}
-                      <small>{f.recordingTitle} · {preciseTime(f.startMs)} — {preciseTime(f.endMs)}</small>
+                      <small>{f.recordingTitle}</small><RangeSummary range={f} />
                       <div className="buttons">
-                        <button className="sm ghost" onClick={() => f.recordingId === recordingId ? jump(f.startMs) : openRecording(f.recordingId, f.startMs)}>跳转</button>
-                        <button className="sm ghost" onClick={() => f.recordingId === recordingId ? apply(f) : openRecording(f.recordingId, f.startMs)}> {f.recordingId === recordingId ? '填入区间' : '打开原录像'}</button>
+                        <button className="sm ghost" onClick={() => playFavorite(f)}>播放区间</button>
+                        <button className="sm ghost" onClick={() => f.recordingId === recordingId ? apply(f) : openRecording(f.recordingId, f)}> {f.recordingId === recordingId ? '填入区间' : '打开原录像'}</button>
                         <button className="sm" disabled={busy} onClick={() => exportOne(f, f.recordingId)}>直接导出</button>
                         <button className="sm ghost" onClick={() => setFavoriteEdit(f)}>编辑标题</button>
                         <button className="sm danger" disabled={busy} onClick={() => void act(async () => {
@@ -302,10 +315,13 @@ export function Clips({
                   id={recordingId}
                   state={insights}
                   active={active}
-                  jump={jump}
-                  add={(h) => {
-                    setRanges((prev) => [...prev, { title: h.title, startMs: h.startMs, endMs: h.endMs }])
-                                  }}
+                  jump={playRange} favorite={favorite} exportOne={exportOne}
+                  edit={(h) => {
+                    setWaveRange(null)
+                    setPreselect(h)
+                    setSide('字幕')
+                    playRange(h)
+                  }}
                 />
               )}
             </div>
@@ -313,21 +329,23 @@ export function Clips({
           {active && <AudioWaveformPanel compact recordingId={recordingId} now={now} seek={jump} audio={audio}
             range={waveRange}
             onRangeChange={(range) => {
+              setPreselect(undefined)
               setWaveRange(range)
               if (range) setSide('字幕')
             }}
             onSelectVoice={(startMs, endMs) => {
               setWaveRange(null)
-              apply({ ...draft, startMs, endMs })
+              apply({ ...draft, segments: undefined, startMs, endMs })
             }}
             marks={[
-              { ...draft, kind: 'selection' },
+              { ...draft, kind: 'selection' as const },
               ...[...ranges, ...queuedRanges].map((range) => ({ ...range, kind: 'queued' as const })),
               ...insights.data.highlights.map((range) => ({ ...range, kind: 'highlight' as const })),
               ...favorites.filter((range) => range.recordingId === recordingId)
                 .map((range) => ({ ...range, kind: 'favorite' as const })),
-            ]} />}
+            ].flatMap((range) => segmentsOf(range).map((part) => ({ ...part, kind: range.kind })))} />}
             <section className="panel media-box clip-bottom">
+              {draft.segments && draft.segments.length > 1 && <RangeSummary range={draft} />}
               <div className="clip-fields media-form">
                 <label>
                   片段标题
@@ -347,7 +365,7 @@ export function Clips({
                       max={info.durationMs / 1000}
                       value={draft[edge] / 1000}
                       onChange={(e) =>
-                        setDraft({ ...draft, [edge]: Math.round(Number(e.target.value) * 1000) })
+                        setDraft({ ...draft, segments: undefined, [edge]: Math.round(Number(e.target.value) * 1000) })
                       }
                     />
                   </label>
@@ -367,9 +385,7 @@ export function Clips({
               {ranges.map((r, i) => (
                 <div className="media-row" key={i}>
                   <b>{r.title}</b>
-                  <time>
-                    {preciseTime(r.startMs)} — {preciseTime(r.endMs)}
-                  </time>
+                  <RangeSummary range={r} />
                   <button className="danger" onClick={() => setRanges(ranges.filter((_, j) => j !== i))}>
                     移除
                   </button>

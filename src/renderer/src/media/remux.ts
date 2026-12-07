@@ -28,6 +28,7 @@ export async function streamPlayback(
   media: Playback,
   start: number,
   signal: AbortSignal,
+  ready: () => void,
 ) {
   const codecs: Record<string, string> = {
     h264: 'avc1.42E01E',
@@ -50,7 +51,7 @@ export async function streamPlayback(
     const attempt = new AbortController()
     try {
       if (
-        await readStream(video, media, start, offset, mime, copy, AbortSignal.any([signal, attempt.signal]))
+        await readStream(video, media, start, offset, mime, copy, AbortSignal.any([signal, attempt.signal]), ready)
       )
         return
     } finally {
@@ -67,6 +68,7 @@ async function readStream(
   mime: string,
   copy: boolean,
   signal: AbortSignal,
+  ready: () => void,
 ) {
   const source = new MediaSource(),
     url = URL.createObjectURL(source)
@@ -102,6 +104,7 @@ async function readStream(
         if (offset && buffer.buffered.start(0) > start + 0.08) return false
         video.currentTime = Math.max(start, buffer.buffered.start(0))
         placed = true
+        ready()
       }
     }
     if (!placed && offset) return false

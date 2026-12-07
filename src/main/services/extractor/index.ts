@@ -1,4 +1,5 @@
 import { feedGroupFilter, feedGroupName } from '../library/groups'
+import { activeDuration, segmentJson, segmentsOf, storedSegments } from '../../../shared/ipc/clips'
 import type { ClipFilter, LibraryAsset, Favorite } from '../../../shared/ipc/clips'
 import { sourceExtension, sourceInput, type Source } from '../source'
 import { randomUUID } from 'node:crypto'
@@ -45,22 +46,23 @@ export class Extractor {
     return this.settings()
   }
   favorites() {
-    return this.db.prepare(`
-      SELECT h.id,h.recording_id recordingId,r.title recordingTitle,h.title,h.start_ms startMs,h.end_ms endMs
+    const rows = this.db.prepare(`
+      SELECT h.id,h.recording_id recordingId,r.title recordingTitle,h.title,h.start_ms startMs,h.end_ms endMs,h.segments_json segmentsJson
       FROM highlights h JOIN recordings r ON r.id=h.recording_id
       WHERE h.source='favorite' ORDER BY h.id DESC
-    `).all() as Favorite[]
+    `).all() as (Favorite & { segmentsJson: string | null })[]
+    return rows.map(storedSegments)
   }
 
-  favoriteSave({ recordingId, range }: { recordingId: number; range: Pick<Favorite, 'title' | 'startMs' | 'endMs'> }) {
+  favoriteSave({ recordingId, range }: { recordingId: number; range: Interval }) {
     const { durationMs } = this.recording(recordingId)
     if (durationMs && range.endMs > durationMs) throw new Error('收藏区间超出录像时长')
-    const existing = this.db.prepare("SELECT id FROM highlights WHERE recording_id=? AND source='favorite' AND start_ms=? AND end_ms=?")
-      .pluck().get(recordingId, range.startMs, range.endMs)
+    const existing = this.db.prepare("SELECT id FROM highlights WHERE recording_id=? AND source='favorite' AND start_ms=? AND end_ms=? AND segments_json IS ?")
+      .pluck().get(recordingId, range.startMs, range.endMs, segmentJson(range))
     if (existing !== undefined) return Number(existing)
     return Number(this.db.prepare(`
-      INSERT INTO highlights(recording_id,source,title,start_ms,end_ms) VALUES(?,'favorite',?,?,?)
-    `).run(recordingId, range.title, range.startMs, range.endMs).lastInsertRowid)
+      INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,segments_json) VALUES(?,'favorite',?,?,?,?)
+    `).run(recordingId, range.title, range.startMs, range.endMs, segmentJson(range)).lastInsertRowid)
   }
 
   favoriteRename(id: number, title: string) {
@@ -160,7 +162,8 @@ export class Extractor {
     const ext = extname(job.file),
       stem = job.file.slice(0, -ext.length),
       temp = stem + '.partial' + ext
-    const seconds = (job.endMs - job.startMs) / 1000
+    const parts = segmentsOf(job)
+    const seconds = activeDuration(job) / 1000
     const codec =
       job.mode === 'lossless'
         ? ['-c', 'copy', '-avoid_negative_ts', 'make_zero']
@@ -177,54 +180,95 @@ export class Extractor {
     let videoMoved = false,
       subtitleMoved = false,
       saved = false
-    try {
-      const task = this.tools.streamFFmpeg(
-        [
-          '-y',
-          ...(job.startMs ? ['-ss', String(job.startMs / 1000)] : []),
-          ...sourceInput(src).slice(0, -1),
-          '-i',
-          sourceInput(src).at(-1)!,
-          '-t',
-          String(seconds),
-          '-map',
-          '0:V:0',
-          '-map',
-          '0:a?',
-          ...codec,
-          '-progress',
-          'pipe:1',
-          '-nostats',
-          temp,
-        ],
-        signal,
-      )
-      const lines = createInterface({ input: task.stdout })
-      lines.on('line', (line) => {
+    const input = sourceInput(src)
+    const sourceArgs = [...input.slice(0, -1), '-i', input.at(-1)!]
+    const temporary: string[] = []
+    const subtitleOffsets: number[] = []
+    // concat 使用分片容器时长，流复制还会把入点向前移动到关键帧。
+    const timing = async (file: string) => {
+      const result = JSON.parse(await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'V:0',
+        '-show_entries', 'stream=start_time:format=start_time,duration', '-of', 'json', file], 30000, signal))
+      return { video: Number(result.streams[0].start_time ?? 0), start: Number(result.format.start_time ?? 0),
+        duration: Number(result.format.duration) }
+    }
+    const encode = async (args: string[], output: string, offset = 0) => {
+      const task = this.tools.streamFFmpeg(['-y', ...args, '-progress', 'pipe:1', '-nostats', output], signal)
+      createInterface({ input: task.stdout }).on('line', (line) => {
         if (line.startsWith('out_time_us=')) {
-          const us = Number(line.slice(12))
-          if (Number.isFinite(us)) progress(Math.max(0, Math.min(99, Math.floor(us / (seconds * 10000)))))
+          const elapsed = Number(line.slice(12)) / 1e6
+          if (Number.isFinite(elapsed)) progress(Math.max(0, Math.min(99, Math.floor(100 * (offset + elapsed) / seconds))))
         }
       })
       await task.done
+    }
+    try {
+      if (parts.length > 1 && job.mode === 'accurate') {
+        const audio = (await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
+          '-show_entries', 'stream=index', '-of', 'csv=p=0', ...input], 30000, signal)).trim() !== ''
+        const filters: string[] = [], labels: string[] = []
+        for (const [i, part] of parts.entries()) {
+          const trim = 'start=' + part.startMs / 1000 + ':end=' + part.endMs / 1000
+          filters.push('[0:V:0]trim=' + trim + ',setpts=PTS-STARTPTS[v' + i + ']')
+          labels.push('[v' + i + ']')
+          if (audio) {
+            filters.push('[0:a:0]atrim=' + trim + ',asetpts=PTS-STARTPTS[a' + i + ']')
+            labels.push('[a' + i + ']')
+          }
+        }
+        filters.push(labels.join('') + 'concat=n=' + parts.length + ':v=1:a=' + Number(audio) + '[v]' + (audio ? '[a]' : ''))
+        await encode([...sourceArgs, '-filter_complex', filters.join(';'), '-map', '[v]', ...(audio ? ['-map', '[a]'] : []), ...codec], temp)
+      } else {
+        let offset = 0, concatSeconds = 0, firstVideoTime = 0
+        for (const [i, part] of parts.entries()) {
+          const length = (part.endMs - part.startMs) / 1000
+          const output = parts.length === 1 ? temp : stem + '.part' + i + ext
+          if (parts.length > 1) temporary.push(output)
+          await encode([...(part.startMs ? ['-ss', String(part.startMs / 1000)] : []), ...sourceArgs,
+            '-t', String(length), '-map', '0:V:0', '-map', '0:a?', ...codec], output, offset)
+          if (parts.length > 1 && job.subtitles) {
+            const packet = await this.tools.run('ffmpeg', ['-v', 'error', '-ss', String(part.startMs / 1000),
+              ...sourceArgs, '-frames:v', '1', '-map', '0:V:0', '-c', 'copy', '-avoid_negative_ts', 'disabled',
+              '-f', 'framecrc', 'pipe:1'], 30000, signal)
+            const base = packet.match(/#tb 0: (\d+)\/(\d+)/)
+            const pts = packet.match(/^0,\s*-?\d+,\s*(-?\d+),/m)
+            if (!base || !pts) throw new Error('无法读取无损分片的首帧时间')
+            const t = await timing(output)
+            const relativeVideoTime = t.video - t.start
+            if (!i) firstVideoTime = relativeVideoTime
+            subtitleOffsets.push(1000 * (concatSeconds + relativeVideoTime - Number(pts[1]) * Number(base[1]) / Number(base[2])))
+            concatSeconds += t.duration
+          }
+          offset += length
+        }
+        if (parts.length > 1) {
+          const list = stem + '.ffconcat'
+          const entries = temporary.map((file) => "file '" + basename(file).replaceAll("'", "'\\''") + "'")
+          temporary.push(list)
+          await writeFile(list, entries.join('\n'), 'utf8')
+          await encode(['-f', 'concat', '-safe', '0', '-i', list, '-map', '0', '-c', 'copy'], temp)
+          if (job.subtitles) {
+            const muxShift = (await timing(temp)).video - firstVideoTime
+            for (let i = 0; i < subtitleOffsets.length; i++) subtitleOffsets[i] = Math.round(subtitleOffsets[i] + 1000 * muxShift)
+          }
+        }
+      }
       const duration = await this.inspect(temp, signal),
         size = (await stat(temp)).size
       if (job.subtitles) {
-        const cues = this.db
+        const query = this.db
           .prepare(
             `SELECT max(s.start_ms,?) - ? startMs,min(s.end_ms,?) - ? endMs,
         coalesce(s.edited_text,s.text) text FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
         WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`,
           )
-          .all(
-            job.startMs,
-            job.startMs,
-            job.endMs,
-            job.startMs,
-            job.recordingId,
-            job.startMs,
-            job.endMs,
-          ) as Line[]
+        let offset = 0
+        const cues = parts.flatMap(({ startMs, endMs }, i) => {
+          offset = subtitleOffsets[i] ?? offset
+          const rows = query.all(startMs, startMs - offset, endMs, startMs - offset,
+            job.recordingId, startMs, endMs) as Line[]
+          offset += endMs - startMs
+          return rows
+        })
         srt = stem + '.srt'
         await writeFile(stem + '.partial.srt', cues.length ? formatSubtitles(cues, 'srt') : '', 'utf8')
       }
@@ -259,6 +303,7 @@ export class Extractor {
       })()
       saved = true
     } finally {
+      await Promise.all(temporary.map((file) => rm(file, { force: true })))
       if (!saved)
         await Promise.all(
           [

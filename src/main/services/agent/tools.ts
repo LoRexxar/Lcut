@@ -279,9 +279,9 @@ export class AgentTools {
       ),
       tool(
         'save_highlights',
-        '生成高光草案，用户确认后保存，评分 0 至 100',
+        '按字幕推荐高光，每条有效时长 20 秒至 5 分钟。可用 1–8 个有序 segments 跳过冷场，保留同一事件的铺垫与结果。评分 0 至 100',
         z.strictObject({ recordingId: id, highlights: candidates.min(1) }),
-        (input) => finish(propose({ kind: 'highlights', input })),
+        (input) => finish(propose({ kind: 'highlights', input: { ...input, highlights: insights.prepareRecommendations(input.recordingId, input.highlights) } })),
       ),
       tool('propose_extract_clips', '生成需用户确认的片段提取草案，默认无损', extractProposal, extract,
       ),

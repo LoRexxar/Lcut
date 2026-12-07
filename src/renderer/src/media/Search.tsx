@@ -24,9 +24,11 @@ function highlight(text: string, terms: string[]) {
     .map((part, i) => (words.has(part.toLocaleLowerCase()) ? <mark key={i}>{part}</mark> : part))
 }
 export function SearchPage({
+  autoplay,
   viewClip,
   openNas,
 }: {
+  autoplay: boolean
   viewClip: (id: number, ms: number, endMs?: number) => void
   openNas: () => void
 }) {
@@ -285,7 +287,7 @@ export function SearchPage({
         </Empty>
       )}
       {hits && <h2>命中 {hits.length} 个片段</h2>}
-      {preview && <SearchPreview key={preview.recordingId} hit={preview} close={() => setPreview(undefined)} viewClip={viewClip} />}
+      {preview && <SearchPreview autoplay={autoplay} key={preview.recordingId} hit={preview} close={() => setPreview(undefined)} viewClip={viewClip} />}
       {hits?.map((h) => (
         <article className="panel media-box search-hit" key={h.cue.id}>
           <header className="media-row search-hit-header">
@@ -308,7 +310,7 @@ export function SearchPage({
             </button>
           </header>
           <p>
-            <button className="sm ghost hit-play" title="在此处内联预览" onClick={() => setPreview(h)}><time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}</button>
+            <button className="sm ghost hit-play" title="在此处内联预览" onClick={() => setPreview({ ...h })}><time>{time(h.cue.startMs)}</time> {highlight(h.cue.text, h.terms)}</button>
           </p>
           <details>
             <summary>前后字幕</summary>
@@ -318,7 +320,7 @@ export function SearchPage({
               </div>
             ))}
           </details>
-          <button className="sm" onClick={() => setPreview(h)}>预览与波形</button>
+          <button className="sm" onClick={() => setPreview({ ...h })}>预览与波形</button>
           {h.syncStatus === 'nas_only' && (
             <button
               onClick={() =>

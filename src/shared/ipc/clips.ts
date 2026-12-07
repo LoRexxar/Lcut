@@ -1,12 +1,34 @@
 import { z } from 'zod'
 
 const id = z.number().int().positive()
+export type Segment = { startMs: number; endMs: number }
+type Segmented = Segment & { segments?: Segment[] }
+export const segmentsOf = (range: Segmented): Segment[] =>
+  range.segments?.length ? range.segments : [{ startMs: range.startMs, endMs: range.endMs }]
+export const activeDuration = (range: Segmented) =>
+  segmentsOf(range).reduce((sum, part) => sum + part.endMs - part.startMs, 0)
+export const segmentList = z.array(z.object({
+  startMs: z.number().int().nonnegative(), endMs: z.number().int().positive(),
+})).max(12).refine((parts) => parts.every((s, i) => s.endMs > s.startMs && (!i || s.startMs >= parts[i - 1].endMs)),
+  '子段必须按时间升序排列且互不重叠')
+export function withBounds<T extends { segments?: Segment[] }>(range: T, startMs: number, endMs: number) {
+  const parts = range.segments
+  return { ...range, startMs: parts?.[0]?.startMs ?? startMs, endMs: parts?.at(-1)?.endMs ?? endMs }
+}
+export function storedSegments<T extends { segmentsJson: string | null }>(row: T) {
+  const { segmentsJson, ...rest } = row
+  return segmentsJson ? { ...rest, segments: JSON.parse(segmentsJson) as Segment[] } : rest
+}
+export const segmentJson = (range: Segmented) => range.segments && range.segments.length > 1
+  ? JSON.stringify(range.segments.map(({ startMs, endMs }) => ({ startMs, endMs }))) : null
 const interval = z
   .object({
+    segments: segmentList.optional(),
     title: z.string().trim().min(1).max(160),
     startMs: z.number().int().nonnegative(),
     endMs: z.number().int().positive(),
   })
+  .transform((r) => withBounds(r, r.startMs, r.endMs))
   .refine((x) => x.endMs > x.startMs, '出点必须晚于入点')
 export const clipInputs = {
   playback: id,

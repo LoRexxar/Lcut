@@ -1,8 +1,9 @@
+import { activeDuration, segmentsOf, type Segment } from '../../../shared/ipc/clips'
 import type { Highlight } from '../../../shared/ipc/agent'
 import type { Waveform } from '../../../shared/ipc/media'
 import type { Line } from '../asr/subtitles'
 
-export type Span = { startMs: number; endMs: number }
+export type Span = Segment
 export type AudioPeak = Span & { peakDb: number; rmsDb: number; intensity: number }
 type Finding = Omit<Highlight, 'id' | 'source' | 'status'>
 const windowMs = 1_800_000
@@ -84,13 +85,33 @@ export function snapHighlight(span: Span, lines: Line[], recordingEndMs: number)
   const endCeiling = lines.find((c) => c.startMs >= snapped.endMs)?.startMs ?? recordingEndMs
   const startMs = Math.min(recordingEndMs, Math.max(startFloor, snapped.startMs - 250))
   const endMs = Math.min(recordingEndMs, endCeiling, snapped.endMs + 350)
-  return endMs > startMs && (recordingEndMs < 15_000 || endMs - startMs >= 5000) ? { startMs, endMs } : null
+  return endMs > startMs ? { startMs, endMs } : null
 }
 
 export function refineHighlights(items: Finding[], lines: Line[], endMs: number) {
   let remaining = items.flatMap((item) => {
-    const bounds = snapHighlight(item, lines, endMs)
-    return bounds ? [{ ...item, ...bounds }] : []
+    const segments: Span[] = []
+    for (const proposed of segmentsOf(item)) {
+      const span = snapHighlight(proposed, lines, endMs)
+      if (!span) continue
+      const last = segments.at(-1)
+      if (last && span.startMs - last.endMs < 2500) last.endMs = Math.max(last.endMs, span.endMs)
+      else segments.push(span)
+    }
+    let budget = 300_000
+    const parts: Span[] = []
+    for (const span of segments) {
+      if (duration(span) > budget) {
+        const limit = span.startMs + budget
+        const cue = lines.findLast((c) => c.endMs > span.startMs && c.endMs <= limit)
+        if (budget > 0) parts.push({ startMs: span.startMs, endMs: cue?.endMs ?? limit })
+        break
+      }
+      parts.push(span)
+      budget -= duration(span)
+    }
+    if (parts.reduce((sum, s) => sum + duration(s), 0) < (endMs < 30_000 ? 5000 : 20_000)) return []
+    return [{ ...item, segments: parts, startMs: parts[0].startMs, endMs: parts.at(-1)!.endMs }]
   }).sort((a, b) => b.score - a.score || a.startMs - b.startMs)
   const kept: Finding[] = []
   while (remaining.length && kept.length < 8) {
@@ -98,7 +119,9 @@ export function refineHighlights(items: Finding[], lines: Line[], endMs: number)
     const best = remaining.reduce((a, b) => a.score === b.score && separation(b) > separation(a) ? b : a)
     kept.push(best)
     remaining = remaining.filter((item) => {
-      const shared = overlap(best, item), a = duration(best), b = duration(item)
+      const shared = best.segments.reduce((sum, s) =>
+        sum + item.segments.reduce((n, other) => n + overlap(s, other), 0), 0)
+      const a = activeDuration(best), b = activeDuration(item)
       return shared / (a + b - shared) < .45 && shared / Math.min(a, b) < .75
     })
   }

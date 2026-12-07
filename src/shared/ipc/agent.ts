@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { clipInputs } from './clips'
+import { clipInputs, segmentList, withBounds } from './clips'
 import type { PublicEndpoint } from './media'
 import { batchPlan, dedupePlan, type BatchPreview, type BatchResult } from './management'
 import { endpoint } from './endpoint'
@@ -12,12 +12,14 @@ const tags = z.array(z.string().trim().min(1).max(80)).max(20)
 export const highlightSchema = z
   .strictObject({
     title,
-    startMs: ms,
-    endMs: ms,
+    startMs: ms.optional(),
+    endMs: ms.optional(),
+    segments: segmentList.optional(),
     reason: z.string().trim().min(1).max(1500),
     score: z.number().min(0).max(100),
     tags,
   })
+  .transform((r) => withBounds(r, r.startMs ?? NaN, r.endMs ?? NaN))
   .refine((h) => h.endMs > h.startMs, '高光出点必须晚于入点')
 import { platforms } from '../platforms'
 export const extractProposal = clipInputs.extract
@@ -215,7 +217,7 @@ export const agentInputs = {
   highlightSkills: z.undefined(),
   setHighlightSkill: skillName,
   openHighlightSkills: z.undefined(),
-  markHighlight: z.object({ id, status: z.enum(['accepted', 'dismissed']) }),
+  markHighlight: z.object({ id, status: z.literal('dismissed') }),
 }
 export type AiSettings = {
   chat: PublicEndpoint

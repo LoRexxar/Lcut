@@ -11,6 +11,18 @@ import { reconcileMounts } from '../src/main/services/library/mounts'
 import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
 
+import { SettingsStore } from '../src/main/services/settings'
+
+test('旧工作台偏好默认自动播放，关闭后重新打开仍生效', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lcut-prefs-'))
+  assert.equal(new SettingsStore(dir).read().autoPlayOnSelect, true)
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ dataDir: dir, tray: false, autoCheck: false }))
+  const old = new SettingsStore(dir)
+  assert.equal(old.read().autoPlayOnSelect, true)
+  old.save({ autoPlayOnSelect: false })
+  assert.equal(new SettingsStore(dir).read().autoPlayOnSelect, false)
+})
+
 const migrations = resolve('resources/migrations')
 const filename = () => join(mkdtempSync(join(tmpdir(), 'lcut-core-')), 'lcut.db')
 

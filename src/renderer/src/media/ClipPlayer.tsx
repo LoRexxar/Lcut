@@ -1,32 +1,38 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Pause, Play, RotateCcw, RotateCw, Star } from 'lucide-react'
-import type { Interval, Playback } from '../../../shared/ipc/clips'
+import { segmentsOf, type Segment, type Interval, type Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
 import { streamPlayback } from './remux'
 
 export const preciseTime = (ms: number) => time(ms) + '.' + String(Math.floor(ms) % 1000).padStart(3, '0')
+export type PlayTarget = { ms: number; autoplay?: boolean; segments?: Segment[] }
 type Props = {
   info: Playback
-  target: { ms: number }
+  target: PlayTarget
   now: number
   setTime: (ms: number) => void
   seek: (ms: number) => void
   clip: Interval
   highlights: Interval[]
   ranges: Interval[]
-  previewRange?: boolean
   spacePlayback?: boolean
   onFavorite?: () => void
   mark?: (edge: 'startMs' | 'endMs') => void
 }
 
-export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, previewRange, spacePlayback, onFavorite }: Props) {
+export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
     [rate, setRate] = useState(1),
     [drag, setDrag] = useState<number>(),
     [error, setError] = useState('')
+  const [step, setStep] = useState<{ owner: PlayTarget; index: number; ms: number; autoplay: boolean }>()
+  const current = step?.owner === target ? step : undefined
+  const index = current?.index ?? 0
+  const parts = target.segments
+  const positionMs = current?.ms ?? parts?.[0]?.startMs ?? target.ms
+  const finished = useRef(false)
   const lastRate = useRef(rate)
   useEffect(() => {
     const video = ref.current
@@ -45,19 +51,21 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
   useEffect(() => {
     const v = ref.current
     if (!v || !info.url) return
-    const start = Math.min(target.ms / 1000, Math.max(0, (info.durationMs - 1) / 1000))
+    const start = Math.min(positionMs / 1000, Math.max(0, (info.durationMs - 1) / 1000))
     const controller = new AbortController()
     setError('')
-    function ready() {
-      v!.playbackRate = lastRate.current
-      if (resume.current)
-        void v!.play().catch((e) => {
-          if (!controller.signal.aborted) setError(String(e))
-        })
+    finished.current = false
+    const autoplay = current?.autoplay ?? target.autoplay ?? resume.current
+    v.pause()
+    const ready = () => {
+      if (controller.signal.aborted) return
+      v.playbackRate = lastRate.current
+      if (autoplay) void v.play().catch((e) => {
+        if (!controller.signal.aborted && e.name !== 'AbortError') setError(String(e))
+      })
     }
-    v.addEventListener('canplay', ready, { once: true })
     if (info.remux) {
-      void streamPlayback(v, info, start, controller.signal).catch((e) => {
+      void streamPlayback(v, info, start, controller.signal, ready).catch((e) => {
         if (!controller.signal.aborted) {
           setError(String(e))
           controller.abort()
@@ -65,7 +73,11 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
       })
     } else {
       const position = () => {
-        v.currentTime = start
+        if (v.currentTime === start && !v.seeking) ready()
+        else {
+          v.addEventListener('seeked', ready, { once: true, signal: controller.signal })
+          v.currentTime = start
+        }
       }
       if (v.src !== info.url) {
         v.addEventListener('loadedmetadata', position, { once: true, signal: controller.signal })
@@ -76,20 +88,48 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
     return () => {
       resume.current = !v.paused
       controller.abort()
-      v.removeEventListener('canplay', ready)
       if (info.remux) {
         v.removeAttribute('src')
         v.load()
       }
     }
-  }, [info, target])
+  }, [info, target, current])
+  useEffect(() => {
+    const video = ref.current
+    const part = parts?.[index]
+    if (!video || !part) return
+    let timer: ReturnType<typeof setTimeout>
+    let advanced = false
+    const check = () => {
+      clearTimeout(timer)
+      if (advanced || video.seeking || (video.paused && !video.ended)) return
+      const left = part.endMs - video.currentTime * 1000
+      if (left > 8 && !video.ended) {
+        timer = setTimeout(check, Math.max(16, left / video.playbackRate))
+      } else {
+        advanced = true
+        video.pause()
+        const next = parts?.[index + 1]
+        if (next) setStep({ owner: target, index: index + 1, ms: next.startMs, autoplay: true })
+        else {
+          finished.current = true
+          video.currentTime = part.endMs / 1000
+        }
+      }
+    }
+    const events = ['playing', 'timeupdate', 'ratechange', 'ended']
+    events.forEach((e) => video.addEventListener(e, check))
+    return () => {
+      clearTimeout(timer)
+      events.forEach((e) => video.removeEventListener(e, check))
+    }
+  }, [info, target, current, parts, index])
   const toggle = () => {
     const video = ref.current
     if (!video) return
     if (!video.paused) video.pause()
-    else if (previewRange && (now < clip.startMs || now >= clip.endMs)) {
-      video.currentTime = clip.startMs / 1000
-      void video.play().catch((error) => setError(String(error)))
+    else if (finished.current && parts?.length) {
+      setStep({ owner: target, index: 0, ms: parts[0].startMs, autoplay: true })
     } else void video.play().catch((error) => setError(String(error)))
   }
   useEffect(() => {
@@ -103,19 +143,24 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [spacePlayback, info.url])
-  const jump = (n: number) => seek(Math.min(info.durationMs, Math.max(0, n)))
-  const marker = (r: Interval, i: number, kind: 'range' | 'highlight' | 'selection') => (
+  }, [spacePlayback, info.url, parts, target])
+  const jump = (n: number) => {
+    const ms = Math.min(info.durationMs, Math.max(0, n))
+    const at = parts?.findIndex((s) => s.startMs <= ms && ms < s.endMs) ?? -1
+    if (at >= 0) setStep({ owner: target, index: at, ms, autoplay: !ref.current?.paused })
+    else seek(ms)
+  }
+  const marker = (r: Interval, i: number, kind: 'range' | 'highlight' | 'selection') => segmentsOf(r).map((part, j) => (
     <i
-      key={kind + i}
+      key={kind + i + '-' + j}
       className={kind}
       title={(kind === 'highlight' ? '高光 · ' : '') + r.title}
       style={{
-        left: (r.startMs / info.durationMs) * 100 + '%',
-        width: (Math.max(0, r.endMs - r.startMs) / info.durationMs) * 100 + '%',
+        left: (part.startMs / info.durationMs) * 100 + '%',
+        width: (Math.max(0, part.endMs - part.startMs) / info.durationMs) * 100 + '%',
       }}
     />
-  )
+  ))
   return (
     <section className="panel clip-player">
       <div className="screen">
@@ -129,7 +174,6 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
             onPause={() => setPlaying(false)}
             onTimeUpdate={(e) => {
               const ms = Math.round(e.currentTarget.currentTime * 1000)
-              if (previewRange && ms >= clip.endMs) e.currentTarget.pause()
               setTime(ms)
             }}
             onError={(e) => {

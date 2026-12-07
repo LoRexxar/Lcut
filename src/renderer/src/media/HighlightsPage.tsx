@@ -1,32 +1,33 @@
 import { useState, useEffect } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { AgentResults, HighlightFeedItem, HighlightFilter } from '../../../shared/ipc/agent'
-import type { Playback } from '../../../shared/ipc/clips'
+import { RangeSummary } from './RangeSummary'
+import { segmentsOf, type Interval, type Playback } from '../../../shared/ipc/clips'
 import { Pill, Segments, notify } from '../ui'
-import { ClipPlayer } from './ClipPlayer'
+import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { GroupSelect, FeedProgress } from './FeedControls'
-import { media, changedJobs, time, useActions } from './common'
+import { media, changedJobs, useActions } from './common'
 
-function Preview({ item }: { item: HighlightFeedItem }) {
+function Preview({ item, autoplay }: { item: HighlightFeedItem; autoplay: boolean }) {
   const [info, setInfo] = useState<Playback>()
   const [now, setNow] = useState(item.startMs)
-  const [target, seek] = useState({ ms: item.startMs })
+  const [target, seek] = useState<PlayTarget>(() => ({ ms: item.startMs, segments: segmentsOf(item), autoplay }))
   useEffect(() => {
     let live = true
     void media('playback', item.recordingId).then((p) => { if (live) setInfo(p) }, (e) => notify(String(e), 'bad'))
     return () => { live = false }
   }, [item.recordingId])
   return info && <ClipPlayer info={info} target={target} now={now} setTime={setNow} seek={(ms) => seek({ ms })}
-    clip={item} highlights={[]} ranges={[]} previewRange />
+    clip={item} highlights={[]} ranges={[]} />
 }
 
-export function HighlightsPage({ jobs, viewClip, viewAssets }: { jobs: Job[];
-  viewClip: (id: number, ms: number, end: number) => void; viewAssets: () => void }) {
+export function HighlightsPage({ jobs, autoplay, viewClip, viewAssets }: { jobs: Job[]; autoplay: boolean;
+  viewClip: (id: number, range: Interval) => void; viewAssets: () => void }) {
   const [filter, setFilter] = useState<HighlightFilter>({})
   const [data, setData] = useState<AgentResults['allHighlights']>({ items: [], total: 0, autoCount: 0, acceptedCount: 0 })
   const [version, refresh] = useState(0)
   const [selected, setSelected] = useState<number[]>([])
-  const [preview, setPreview] = useState<number>()
+  const [preview, setPreview] = useState<{ id: number; visit: number }>()
   const { busy, act, setNotice } = useActions()
   const revision = changedJobs(jobs, ['ai_summary'])
   const offset = filter.offset ?? 0
@@ -49,7 +50,7 @@ export function HighlightsPage({ jobs, viewClip, viewAssets }: { jobs: Job[];
     setPreview(undefined)
     setFilter({ ...filter, offset: 0, ...next })
   }
-  function apply(items: HighlightFeedItem[], action: 'extract' | 'accepted' | 'dismissed') {
+  function apply(items: HighlightFeedItem[], action: 'extract' | 'dismissed') {
     void act(async () => {
       if (action === 'dismissed' && !window.confirm('删除所选 ' + items.length + ' 条高光？')) return
       try {
@@ -79,7 +80,7 @@ export function HighlightsPage({ jobs, viewClip, viewAssets }: { jobs: Job[];
   const picked = data.items.filter((h) => selected.includes(h.id))
   return <div className="media-stack">
     <div className="media-row"><div className="tags"><Pill>总高光数 {data.total}</Pill>
-      <Pill tone="info">自动生成 {data.autoCount}</Pill><Pill tone="good">已采纳 {data.acceptedCount}</Pill></div>
+      <Pill tone="info">自动生成 {data.autoCount}</Pill></div>
       <button onClick={viewAssets}>查看成片与片段 →</button></div>
     <FeedProgress jobs={jobs} type="ai_summary" />
     <div className="panel media-box feed-toolbar">
@@ -87,8 +88,6 @@ export function HighlightsPage({ jobs, viewClip, viewAssets }: { jobs: Job[];
       <GroupSelect value={filter.groupId} change={(groupId) => change({ groupId })} />
       <Segments label="高光来源" value={filter.source ?? 'all'} change={(source) => change({ source })}
         choices={[[ 'all','全部'],['ai_auto','自动生成'],['pi_agent','AI 助手']]} />
-      <Segments label="高光状态" value={filter.status ?? 'all'} change={(status) => change({ status })}
-        choices={[[ 'all','全部'],['candidate','候选'],['accepted','已采纳']]} />
       <select aria-label="最低评分" value={filter.minScore ?? 0} onChange={(e) => change({ minScore: Number(e.target.value) })}>
         <option value={0}>全部评分</option>{[70,80,90].map((n) => <option value={n} key={n}>≥ {n} 分</option>)}</select>
       <select aria-label="高光排序" value={filter.sort ?? 'newest'} onChange={(e) => change({ sort: e.target.value as HighlightFilter['sort'] })}>
@@ -96,24 +95,30 @@ export function HighlightsPage({ jobs, viewClip, viewAssets }: { jobs: Job[];
     </div>
     {!!picked.length && <div className="feed-actions">
       <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量无损提取所选高光（{picked.length}）</button>
-      <button disabled={busy} onClick={() => apply(picked,'accepted')}>批量采纳</button>
       <button className="danger" disabled={busy} onClick={() => apply(picked,'dismissed')}>批量删除</button></div>}
     {!data.items.length && <p>当前范围内没有高光。</p>}
-    {data.items.map((h) => <article key={h.id} className="panel media-box feed-card">
+    {data.items.map((h) => <article key={h.id} className="panel media-box feed-card" onClick={(e) => {
+      if (!(e.target as HTMLElement).closest('button,input,select,.clip-player'))
+        setPreview((prev) => ({ id: h.id, visit: (prev?.visit ?? 0) + 1 }))
+    }}>
       <div className="feed-actions"><input aria-label={'选择' + h.title} type="checkbox" checked={selected.includes(h.id)}
         onChange={(e) => setSelected(e.target.checked ? [...selected,h.id] : selected.filter((id) => id !== h.id))} />
         <h3>{h.title}</h3><Pill tone={h.score >= 90 ? 'good' : h.score >= 80 ? 'info' : 'neutral'}>{h.score} 分</Pill>
-        <Pill>{time(h.endMs-h.startMs)}</Pill><Pill>{h.source === 'ai_auto' ? '自动生成' : 'AI 助手'}</Pill>
-        <Pill tone={h.status === 'accepted' ? 'good' : 'neutral'}>{h.status === 'accepted' ? '已采纳' : '候选'}</Pill></div>
-      <small>{[h.groupName,h.recordingTitle,time(h.startMs) + ' – ' + time(h.endMs)].filter(Boolean).join(' · ')}</small>
+        <Pill>{h.source === 'ai_auto' ? '自动生成' : 'AI 助手'}</Pill>
+      </div>
+      <small>{[h.groupName,h.recordingTitle].filter(Boolean).join(' · ')}</small>
+      <RangeSummary range={h} />
       {h.reason && <p>{h.reason}</p>}{!!h.tags.length && <div className="tags">{h.tags.map((t,i) => <Pill key={i}>{t}</Pill>)}</div>}
       <div className="feed-actions">
-        <button className="sm" onClick={() => setPreview(preview === h.id ? undefined : h.id)}>{preview === h.id ? '收起预览' : '内联预览'}</button>
-        <button className="sm" disabled={busy} onClick={() => apply([h],'extract')}>一键无损提取</button>
-        <button className="sm" onClick={() => viewClip(h.recordingId,h.startMs,h.endMs)}>微调提取</button>
-        {h.status !== 'accepted' && <button className="sm" disabled={busy} onClick={() => apply([h],'accepted')}>采纳</button>}
+        <button className="sm" onClick={() => setPreview((prev) => ({ id: h.id, visit: (prev?.visit ?? 0) + 1 }))}>播放区间</button>
+        <button className="sm" onClick={() => viewClip(h.recordingId, h)}>转到字幕编辑</button>
+        <button className="sm" disabled={busy} onClick={() => void act(async () => {
+          await media('favoriteSave', { recordingId: h.recordingId, range: h })
+          setNotice('已收藏高光片段')
+        })}>收藏</button>
+        <button className="sm" disabled={busy} onClick={() => apply([h],'extract')}>直接导出</button>
         <button className="sm danger" disabled={busy} onClick={() => apply([h],'dismissed')}>删除高光</button></div>
-      {preview === h.id && <Preview item={h} />}
+      {preview?.id === h.id && <Preview key={preview.visit} item={h} autoplay={autoplay} />}
     </article>)}
     {(offset > 0 || data.total > size) && <div className="feed-actions">
       <button disabled={!offset} onClick={() => change({ offset: offset - size })}>上一页</button>

@@ -78,6 +78,13 @@
       "when": 1796342815787,
       "tag": "0010_directory_auto_asr",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796612556610,
+      "tag": "0011_highlight_segments",
+      "breakpoints": true
     }
   ]
 }
