@@ -74,6 +74,7 @@ export const managementInputs = {
   assignDirectoryGroup: z.object({ directoryId: id, groupId: id }),
   directoryPriorities: z.undefined(),
   setDirectoryPriority: z.object({ id, priority: z.number().int().min(-1000000).max(1000000) }),
+  setDirectoryAutoHighlights: z.object({ id, autoHighlights: z.boolean() }),
   setDirectoryAutoAsr: z.object({ id, autoAsr: z.boolean() }),
   libraryPolicies: z.undefined(),
   setLibraryPolicies: policySchema,
@@ -95,6 +96,7 @@ export type DirectoryPriority = {
   kind: 'local' | 'zspace'
   priority: number
   enabled: boolean
+  autoHighlights: boolean
   autoAsr: boolean
   groupId: number | null
   groupName: string | null
@@ -102,7 +104,7 @@ export type DirectoryPriority = {
 }
 export type LibraryGroup = {
   id: number; name: string; directoryCount: number; recordingCount: number
-  autoHighlights: boolean; highlightSkill: string | null; highlightSkills: string[] | null
+  highlightDirCount: number; autoHighlights: boolean; highlightSkill: string | null; highlightSkills: string[] | null
 }
 export type LibraryFolder = {
   directoryId: number
@@ -172,6 +174,7 @@ export interface ManagementResults {
   libraryFolders: LibraryFolder[]
   directoryPriorities: DirectoryPriority[]
   setDirectoryPriority: void
+  setDirectoryAutoHighlights: void
   setDirectoryAutoAsr: void
   libraryPolicies: LibraryPolicies
   setLibraryPolicies: void

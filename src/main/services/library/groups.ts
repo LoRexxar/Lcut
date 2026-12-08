@@ -21,14 +21,16 @@ export function parseGroupSkills(value: string | null) {
   return value.startsWith('[') ? JSON.parse(value) as string[] : [value]
 }
 
-export function autoHighlightSkills(db: Db, recordingId: number, fallbackEnabled: string[] | (() => Promise<string[]>)) {
+export const highlightLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+  LEFT JOIN library_groups g ON g.id=d.group_id
+  WHERE l.state='present' AND d.enabled AND NOT d.is_cache AND d.auto_highlights`
+
+export function autoHighlightSkills<T extends string[] | null>(db: Db, recordingId: number, fallbackEnabled: T): string[] | T {
   const value = db.prepare(`
-    SELECT g.highlight_skill FROM library_groups g WHERE g.auto_highlights AND EXISTS (
-      SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.recording_id=? AND l.state='present' AND NOT d.is_cache AND d.group_id=g.id
-    ) ORDER BY g.sort_order,g.id LIMIT 1
+    SELECT g.highlight_skill ${highlightLocations} AND l.recording_id=?
+    ORDER BY d.priority DESC,g.sort_order,d.id LIMIT 1
   `).pluck().get(recordingId) as string | null | undefined
-  return value === undefined ? [] : parseGroupSkills(value) ?? (typeof fallbackEnabled === 'function' ? fallbackEnabled() : fallbackEnabled)
+  return value === undefined ? [] : parseGroupSkills(value) ?? fallbackEnabled
 }
 
 export const slashPath = (value: string) => value.replaceAll('\\', '/')

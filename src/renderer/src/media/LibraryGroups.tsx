@@ -23,11 +23,13 @@ export function GroupHighlights({ group, catalog, busy, change }: {
 }) {
   return <div className="media-form group-highlights">
     <label className="inline">
-      <input type="checkbox" checked={group.autoHighlights} disabled={busy}
+      <input type="checkbox" checked={group.directoryCount > 0 && group.highlightDirCount === group.directoryCount} disabled={busy || !group.directoryCount}
+        ref={(el) => { if (el) el.indeterminate = group.highlightDirCount > 0 && group.highlightDirCount < group.directoryCount }}
         onChange={(e) => change({ id: group.id, autoHighlights: e.target.checked })} />
       新视频字幕完成后自动生成 AI 高光
     </label>
-    {group.autoHighlights && catalog && <>
+    <small>已开启 {group.highlightDirCount} / {group.directoryCount} 个目录，可在「设置 → AI 与自动化」逐目录调整。</small>
+    {catalog && <>
       <label>高光策略
         <select value={group.highlightSkills ? 'custom' : 'global'} disabled={busy} onChange={(e) =>
           change({ id: group.id, highlightSkills: e.target.value === 'global' ? null : catalog.enabled })}>
@@ -112,7 +114,7 @@ export function GroupManager({ groups, create, refresh, close }: {
         {directories?.length === 0 && <p>暂无本地或极空间录像目录。</p>}
         {directories?.map((dir) => <div className="media-row group-directory" key={dir.id}>
           <div>
-            <b><Pill tone={dir.kind === 'zspace' ? 'info' : 'neutral'}>{dir.kind === 'zspace' ? '极空间' : '本地'}</Pill> {dir.name}</b>
+            <div className="dir-title"><b>{dir.name}</b><Pill tone={dir.kind === 'zspace' ? 'info' : 'neutral'}>{dir.kind === 'zspace' ? '极空间' : '本地'}</Pill></div>
             <small title={dir.path}>{dir.path || '根目录'} · {dir.recordingCount} 条录像</small>
           </div>
           <select aria-label={dir.name + ' 所属分组'} value={dir.groupId ?? ''} disabled={busy} onChange={(e) => {

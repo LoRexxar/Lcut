@@ -504,9 +504,9 @@ function App() {
         </div>
         <div
           ref={content}
-          className={'content ' + (page === 'AI 助手' || page === '片段提取' ? 'studio' : '')}
+          className={'content ' + (page === '片段提取' && clip ? 'clip-page' : page === 'AI 助手' || page === '片段提取' ? 'studio' : '')}
         >
-          <div className="heading">
+          {!(page === '片段提取' && clip) && <div className="heading">
             <div>
               <h1>{page === '设置' ? '基础设置' : page}</h1>
               {page === '系统状态概览' && (
@@ -514,7 +514,7 @@ function App() {
               )}
               {page === '任务中心' && <p>查看后台任务的进度、重试次数与执行结果。</p>}
             </div>
-          </div>
+          </div>}
 
           {page === '系统状态概览' &&
             (info ? <Status info={info} /> : (busy || loadingOverview) && <LoaderCircle className="spin" />)}
@@ -690,7 +690,7 @@ function App() {
               clip={viewClip}
             />
           )}
-          {page === 'AI 高光' && <HighlightsPage jobs={jobs} autoplay={settings?.autoPlayOnSelect ?? true} viewClip={(id, range) => viewClip(id, range.startMs, range.endMs, range, true)} viewAssets={() => viewAssets()} />}
+          {page === 'AI 高光' && <HighlightsPage jobs={jobs} playClip={(id, range) => viewClip(id, range.startMs, range.endMs, range)} editClip={(id, range) => viewClip(id, range.startMs, range.endMs, range, true)} viewAssets={() => viewAssets()} />}
           {page === '成片与片段' && <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording}
             publish={(id) => { setPublishDraft(undefined); setPublishAsset(id); setPage('多平台发布') }} />}
           {page === '多平台发布' && <PublishPage selectedAssetId={publishAsset} jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}

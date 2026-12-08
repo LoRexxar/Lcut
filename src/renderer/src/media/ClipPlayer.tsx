@@ -153,7 +153,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
   ))
   return (
     <section className="panel clip-player">
-      <div className="screen">
+      <div className={info.url ? 'screen is-playable' : 'screen'} onClick={info.url ? toggle : undefined}>
         {info.url ? (
           <video
             ref={ref}
@@ -173,6 +173,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
         ) : (
           <p>原片离线 · 恢复本地副本后即可播放与提取</p>
         )}
+        {info.url && !playing && <span className="screen-play" aria-hidden="true"><Play size={24} fill="currentColor" /></span>}
       </div>
       {error && <p role="alert">{error}</p>}
       <div className="transport">

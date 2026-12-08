@@ -114,7 +114,7 @@ export function SearchPage({
   return (
     <div className="media-stack">
       {refreshHistory && <AsrRefresh close={() => setRefreshHistory(false)} initialGroup={groupId} />}
-      <label className="inline library-search-scope">录像分组
+      <label className="panel media-box inline library-search-scope">录像分组
         <select aria-label="录像分组" value={groupId ?? ''} disabled={busy} onChange={(event) => {
           set({ ...q, groupId: Number(event.target.value) || undefined, directoryId: undefined })
           show(undefined)
@@ -320,16 +320,16 @@ export function SearchPage({
               </div>
             ))}
           </details>
-          <button className="sm" onClick={() => setPreview({ ...h })}>预览与波形</button>
+          <div className="buttons"><button className="sm" onClick={() => setPreview({ ...h })}>预览与波形</button>
           {h.syncStatus === 'nas_only' && (
-            <button
+            <button className="sm"
               onClick={() =>
                 void act(async () => setNotice('拉取任务 #' + (await media('pull', h.recordingId))))
               }
             >
               拉取到本地缓存
             </button>
-          )}
+          )}</div>
         </article>
       ))}
     </div>

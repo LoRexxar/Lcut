@@ -112,14 +112,14 @@ export class LibraryManagement {
 
   groups(): LibraryGroup[] {
     return (this.db.prepare(`
-      SELECT g.id,g.name,g.auto_highlights autoHighlights,g.highlight_skill highlightSkill,
+      SELECT g.id,g.name,count(DISTINCT CASE WHEN d.auto_highlights THEN d.id END) highlightDirCount,g.highlight_skill highlightSkill,
         count(DISTINCT d.id) directoryCount,count(DISTINCT l.recording_id) recordingCount
       FROM library_groups g LEFT JOIN storage_directories d ON d.group_id=g.id AND NOT d.is_cache
       LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
       GROUP BY g.id ORDER BY g.sort_order,g.id
     `).all() as LibraryGroup[]).map((group) => {
       const highlightSkills = parseGroupSkills(group.highlightSkill)
-      return { ...group, highlightSkills, highlightSkill: highlightSkills?.[0] ?? null, autoHighlights: !!group.autoHighlights }
+      return { ...group, highlightSkills, highlightSkill: highlightSkills?.[0] ?? null, autoHighlights: group.highlightDirCount > 0 }
     })
   }
   saveGroup({ id, name, autoHighlights, highlightSkill, highlightSkills }: Params<'saveLibraryGroup'>) {
@@ -139,6 +139,7 @@ export class LibraryManagement {
         .run(title ?? null, autoHighlights === undefined ? null : Number(autoHighlights),
           Number(stored !== undefined), stored ?? null, id).changes)
         throw new Error('录像分组已移除')
+      if (autoHighlights !== undefined) this.db.prepare('UPDATE storage_directories SET auto_highlights=? WHERE group_id=? AND NOT is_cache').run(+autoHighlights, id)
       return id
     })()
   }
@@ -164,13 +165,13 @@ export class LibraryManagement {
     return (
       this.db
         .prepare(
-          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.group_id groupId,g.name groupName,
+          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.auto_highlights autoHighlights,d.group_id groupId,g.name groupName,
           (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND l.state='present') recordingCount
           FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
           WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
         .all() as DirectoryPriority[]
-    ).map((row) => ({ ...row, enabled: !!row.enabled, autoAsr: !!row.autoAsr }))
+    ).map((row) => ({ ...row, enabled: !!row.enabled, autoHighlights: !!row.autoHighlights, autoAsr: !!row.autoAsr }))
   }
   priority(id: number, priority: number) {
     if (

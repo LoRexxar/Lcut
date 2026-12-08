@@ -1,5 +1,6 @@
+import { DirectoryScope } from './DirectoryScope'
 import { ResultSummary, actionLabels, sizeLabel } from './Management'
-import type { LibraryGroup, RecordingSelection } from '../../../shared/ipc/management'
+import type { RecordingSelection } from '../../../shared/ipc/management'
 import {
   Sparkles,
   Square,
@@ -25,12 +26,7 @@ import { ProviderAccess } from './ProviderAccess'
 import { HighlightSkillPreferences } from './HighlightSkills'
 
 export function AgentPreferences() {
-  const [groups, setGroups] = useState<LibraryGroup[]>()
   const modelCatalog = useModelCatalog()
-  const { act, busy } = useActions()
-  useEffect(() => {
-    void act(async () => setGroups(await media('libraryGroups', undefined)))
-  }, [])
   return (
     <div className="media-stack">
       <section className="panel media-box media-stack">
@@ -42,23 +38,7 @@ export function AgentPreferences() {
       </section>
       <ProviderAccess {...modelCatalog} />
       <HighlightSkillPreferences />
-      {groups && (
-        <section className="panel media-box media-stack">
-          <h2>自动化</h2>
-          <small>按录像分组控制新视频字幕完成后是否自动生成 AI 高光。</small>
-          {groups.map((group) => <label className="media-row" key={group.id}>
-            <b>{group.name}</b>
-            <span className="inline"><input type="checkbox" aria-label={group.name + ' 自动生成 AI 高光'}
-              checked={group.autoHighlights} disabled={busy} onChange={(e) => {
-                const autoHighlights = e.target.checked
-                void act(async () => {
-                  await media('saveLibraryGroup', { id: group.id, autoHighlights })
-                  setGroups((rows) => rows?.map((row) => row.id === group.id ? { ...row, autoHighlights } : row))
-                })
-              }} />自动生成 AI 高光</span>
-          </label>)}
-        </section>
-      )}
+      <DirectoryScope field="autoHighlights" />
     </div>
   )
 }

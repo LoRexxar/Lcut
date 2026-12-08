@@ -58,6 +58,7 @@ export const storageDirectories = sqliteTable('storage_directories', {
   priority: integer('priority').notNull().default(0),
   isCache: integer('is_cache', { mode: 'boolean' }).notNull().default(false),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  autoHighlights: integer('auto_highlights', { mode: 'boolean' }).notNull().default(false),
   autoAsr: integer('auto_asr', { mode: 'boolean' }).notNull().default(true),
 })
 

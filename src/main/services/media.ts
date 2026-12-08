@@ -4,7 +4,7 @@ import { LibraryManagement } from './library/management'
 import { reconcileMounts, relativeMount } from './library/mounts'
 import type { NasDir } from '../../shared/ipc/nas'
 import type { AsrEngine, AsrRefreshCandidate, Card } from '../../shared/ipc/agent'
-import { autoHighlightSkills } from './library/groups'
+import { autoHighlightSkills, highlightLocations } from './library/groups'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
@@ -278,7 +278,7 @@ export function createMedia(
   function subtitlesReady(id: number, transcript: number, names: string[]) {
     if (library.isPartial(id) || sync.isPartial(id)) deferredSync.add(id)
     else sync.trigger('after_asr', id)
-    for (const skill of names) enqueue('ai_summary', { id, transcript, skill }, true)
+    for (const skill of names) enqueue('ai_summary', { id, transcript, skill, automatic: true }, true)
   }
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
   const restoreStatus = (id: number, fallback: string) =>
@@ -378,7 +378,8 @@ export function createMedia(
                     return run(file, length)
                   },
                 )
-          const names = await autoHighlightSkills(db, id, () => skills.enabledNames())
+          const configured = autoHighlightSkills(db, id, null)
+          const names = configured ?? autoHighlightSkills(db, id, await skills.enabledNames())
           signal.throwIfAborted()
           db.transaction(() => {
             const transcript = subs.save(id, result.engine === 'offline' ? 'sensevoice' : result.engine, result.lines, job.id)
@@ -427,6 +428,12 @@ export function createMedia(
     `).run(JSON.stringify(pending.map((job) => job.recordingId)))
     recordingsChanged()
   })
+  function cancelOutOfScopeHighlights() {
+    const ids = db.prepare(`SELECT id FROM jobs WHERE type='ai_summary' AND status='pending'
+      AND json_extract(payload_json,'$.automatic')=1 AND NOT EXISTS(
+        SELECT 1 ${highlightLocations} AND l.recording_id=json_extract(jobs.payload_json,'$.id'))`).pluck().all() as number[]
+    queue().cancelPending(ids)
+  }
   const cancelOutOfScopeAsr = () => cancelPendingAutomaticAsr(true)
   const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
     LEFT JOIN library_groups g ON g.id=d.group_id
@@ -632,12 +639,12 @@ export function createMedia(
     nasDirSave: (d) =>
       sync.exclusive(() => {
         const previous = storage.dirs().find((dir) => dir.id === d.id)
-        const id = storage.saveDir(d, cancelOutOfScopeAsr)
+        const id = storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)
         refreshNasMounts([{ ...d, id }, ...(previous ? [previous] : [])])
       }),
     nasDirsMount: (dirs) =>
       sync.exclusive(() => {
-        const ids = db.transaction(() => dirs.map((d) => storage.saveDir(d)))()
+        const ids = db.transaction(() => dirs.map((d) => storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)))()
         refreshNasMounts(ids.map((id, i) => ({ ...dirs[i], id })))
       }),
     nasDirDelete: (id) =>
@@ -811,7 +818,7 @@ export function createMedia(
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
       return r.canceled ? null : r.filePaths[0]
     },
-    saveDirectory: (d) => sync.exclusive(() => library.save(d, cancelOutOfScopeAsr)),
+    saveDirectory: (d) => sync.exclusive(() => library.save(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)),
     removeDirectory: (id) => sync.exclusive(() => library.remove(id)),
     scan: (id) => {
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
@@ -834,10 +841,21 @@ export function createMedia(
     libraryGroups: () => management.groups(),
     libraryCount: () => Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
     libraryFolders: (q) => management.folders(q),
-    saveLibraryGroup: (input) => management.saveGroup(input),
+    saveLibraryGroup: db.transaction((input: Params<'saveLibraryGroup'>) => {
+      const id = management.saveGroup(input)
+      if (input.autoHighlights === false) cancelOutOfScopeHighlights()
+      recordingsChanged()
+      return id
+    }),
     assignDirectoryGroup: (input) => sync.exclusive(() => management.assignDirectory(input)),
     deleteLibraryGroup: (id) => sync.exclusive(() => management.deleteGroup(id)),
     setDirectoryPriority: ({ id, priority }) => management.priority(id, priority),
+    setDirectoryAutoHighlights: db.transaction(({ id, autoHighlights }: Params<'setDirectoryAutoHighlights'>) => {
+      if (!db.prepare('UPDATE storage_directories SET auto_highlights=? WHERE id=? AND NOT is_cache').run(+autoHighlights, id).changes)
+        throw new Error('录像目录不存在')
+      if (!autoHighlights) cancelOutOfScopeHighlights()
+      recordingsChanged()
+    }),
     setDirectoryAutoAsr: db.transaction(({ id, autoAsr }: Params<'setDirectoryAutoAsr'>) => {
       if (!db.prepare('UPDATE storage_directories SET auto_asr=? WHERE id=? AND NOT is_cache').run(+autoAsr, id).changes)
         throw new Error('录像目录不存在')
@@ -870,7 +888,8 @@ export function createMedia(
       })
       if (r.canceled) return false
       const cues = parseSubtitles(await readFile(r.filePaths[0], 'utf8'))
-      const names = await autoHighlightSkills(db, id, () => skills.enabledNames())
+      const configured = autoHighlightSkills(db, id, null)
+      const names = configured ?? autoHighlightSkills(db, id, await skills.enabledNames())
       db.transaction(() => {
         const transcript = subs.save(id, 'imported', cues)
         if (transcript !== undefined) subtitlesReady(id, transcript, names)

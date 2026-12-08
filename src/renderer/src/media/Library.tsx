@@ -41,7 +41,7 @@ function Directories({ rows, groups, groupId, refresh }: {
             <b>{d.name}</b>
             <small>
               {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
-              {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'} · {d.autoAsr ? '自动转写' : '手动转写'}
+              {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'} · {d.autoAsr ? '自动转写' : '手动转写'} · {d.autoHighlights ? '自动高光' : '手动高光'}
             </small>
           </div>
           <div className="buttons">
@@ -145,6 +145,10 @@ function Directories({ rows, groups, groupId, refresh }: {
             <input type="checkbox" checked={!!draft.autoAsr}
               onChange={(e) => set({ ...draft, autoAsr: e.target.checked })} />
             新增录像自动转写字幕
+          </label>
+          <label><input type="checkbox" checked={!!draft.autoHighlights}
+            onChange={(e) => set({ ...draft, autoHighlights: e.target.checked })} />
+            新增录像字幕完成后自动生成 AI 高光
           </label>
           <div className="buttons">
             <button disabled={busy}>保存目录</button>

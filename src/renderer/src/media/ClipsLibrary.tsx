@@ -1,7 +1,8 @@
+import { Search, FolderOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { LibraryAsset, ClipFilter } from '../../../shared/ipc/clips'
-import { Pill, Segments, notify } from '../ui'
+import { Empty, Pill, Segments, notify } from '../ui'
 import { changedJobs, media, time, useActions } from './common'
 import { GroupSelect, FeedProgress } from './FeedControls'
 
@@ -52,8 +53,8 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
   })
   return <div className="media-stack">
     <div className="panel media-box feed-toolbar">
-      <input aria-label="搜索成片" placeholder="搜索片段名或原录像名" value={filter.keyword ?? ''}
-        onChange={(e) => setFilter({ ...filter, keyword: e.target.value })} />
+      <label className="search-input"><Search size={15} /><input aria-label="搜索成片" placeholder="搜索片段名或原录像名" value={filter.keyword ?? ''}
+        onChange={(e) => setFilter({ ...filter, keyword: e.target.value })} /></label>
       <Segments label="成片来源" value={filter.source ?? 'all'} change={(source) => setFilter({ ...filter, source })}
         choices={[[ 'all','全部'],['extracted_clip','提取片段'],['external_refined','外部精剪']]} />
       <GroupSelect value={filter.groupId} change={(groupId) => setFilter({ ...filter, groupId })} />
@@ -61,20 +62,21 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
       <button disabled={busy} onClick={() => filter.recordingId ? attach(filter.recordingId) : setPicking(!picking)}>回挂外部精剪成片</button>
     </div>
     {picking && <section className="panel media-box feed-toolbar">
-      <input placeholder="查找要回挂的原录像" aria-label="查找原录像" value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+      <label className="search-input"><Search size={15} /><input placeholder="查找要回挂的原录像" aria-label="查找原录像" value={keyword} onChange={(e) => setKeyword(e.target.value)} /></label>
       <select aria-label="回挂原录像" value="" disabled={busy} onChange={(e) => attach(Number(e.target.value))}>
         <option value="">选择原录像</option>{records.map((r) => <option key={r.id} value={r.id}>{r.title}</option>)}
       </select>
       <button onClick={() => setPicking(false)}>取消</button>
     </section>}
     <FeedProgress type="extract" jobs={jobs} />
-    {!items.length && <p>当前范围内没有成片。</p>}
+    {!items.length && <div className="panel"><Empty icon={<FolderOpen />} title="暂无成片与片段" /></div>}
     {items.map((a) => <article key={a.id} className="panel media-box feed-card">
-      <div className="feed-actions"><h3>{a.title}</h3><Pill tone="info">{a.source === 'standalone' ? '独立成片' : a.source === 'external_refined' ? '外部精剪' : a.mode === 'accurate' ? '精确提取' : '无损快剪'}</Pill>
+      <div className="feed-card-head"><h3>{a.title}</h3><Pill tone="info">{a.source === 'standalone' ? '独立成片' : a.source === 'external_refined' ? '外部精剪' : a.mode === 'accurate' ? '精确提取' : '无损快剪'}</Pill>
         <Pill>{time(a.durationMs)}</Pill>{!a.exists && <Pill tone="bad">文件离线</Pill>}</div>
-      <small>{[a.groupName, a.recordingTitle ?? '未关联录像', a.startMs !== null && a.endMs !== null ? time(a.startMs) + ' – ' + time(a.endMs) : '整部成片'].filter(Boolean).join(' · ')}</small>
-      <code>{a.path}</code>
-      <div className="feed-actions">
+      <small className="feed-card-meta">{[a.groupName, a.recordingTitle ?? '未关联录像', a.startMs !== null && a.endMs !== null ? time(a.startMs) + ' – ' + time(a.endMs) : '整部成片'].filter(Boolean).join(' · ')}</small>
+      <code className="path-line">{a.path}</code>
+      {preview?.id === a.id && <div className="asset-preview"><AssetPreview key={preview.url} url={preview.url} /></div>}
+      <div className="feed-card-actions">
         <button className="sm" disabled={!a.exists || busy} onClick={() => void act(async () => setPreview(
           preview?.id === a.id ? undefined : { id: a.id, url: await media('assetPlayback', a.id) }))}>{preview?.id === a.id ? '收起预览' : '播放预览'}</button>
         <button className="sm" disabled={!a.exists} onClick={() => publish(a.id)}>去发布</button>
@@ -87,7 +89,6 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
             if (action === 'remove') refresh((n) => n + 1)
           })}>{['打开目录','外部软件打开','复制路径','删除记录'][i]}</button>)}
       </div>
-      {preview?.id === a.id && <AssetPreview key={preview.url} url={preview.url} />}
     </article>)}
   </div>
 }

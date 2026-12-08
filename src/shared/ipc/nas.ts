@@ -39,11 +39,11 @@ export const nasInputs = {
     defaultCategory: str,
     indexOnly: z.boolean(),
     enabled: z.boolean(),
-    autoAsr: z.boolean().optional(),
+    autoAsr: z.boolean().optional(), autoHighlights: z.boolean().optional(),
   }),
   nasDirsMount: z.array(z.object({
     connectionId: id, name, path: str, defaultStreamer: str, defaultCategory: str, groupId: id.optional(),
-    indexOnly: z.boolean(), enabled: z.boolean(), autoAsr: z.boolean().optional(),
+    indexOnly: z.boolean(), enabled: z.boolean(), autoAsr: z.boolean().optional(), autoHighlights: z.boolean().optional(),
   })).min(1).max(500),
   nasDirDelete: id,
   nasScan: id,

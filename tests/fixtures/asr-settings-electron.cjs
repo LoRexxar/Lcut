@@ -206,6 +206,7 @@ async function verifyPriority() {
       return { id, directory }
     }
     const live = await add('直播赛事', 1, 200)
+    methods.setDirectoryAutoHighlights({ id: live.directory, autoHighlights: true })
     const clips = await add('剪辑素材', disabledGroup, 100)
     await methods.saveConfig({ hotwords: '星河 => 星禾', cloud: { baseUrl: endpoint.url + '/限流', model: 'asr' },
       audio: { mode: 'custom', endpoint: { baseUrl: endpoint.url, model: 'test-audio' } } })

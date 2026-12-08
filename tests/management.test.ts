@@ -47,6 +47,7 @@ test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及�
   ])
   const v15Db = openDatabase(path, previous).sqlite
   v15Db.exec(`INSERT INTO library_groups(name) VALUES('剪辑素材');
+    INSERT INTO storage_directories(name,kind,path,group_id) VALUES('素材','local','D:/素材',2);
     INSERT INTO media_settings(key,value) VALUES('agent','{"autoAsr":"off","defaultAsr":"cloud","autoSummary":true}');`)
   v15Db.close()
   const db = openDatabase(path, current).sqlite
@@ -57,8 +58,9 @@ test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及�
     assert.deepEqual(ai.asrPriority(), [{ engine: 'cloud', enabled: true }, { engine: 'offline', enabled: true }, { engine: 'audio', enabled: false }])
     assert.equal(ai.read().autoAsr, 'off')
     assert.equal(db.prepare("SELECT 1 FROM media_settings WHERE key='asr.priority'").pluck().get(), 1)
-    assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null])
-    assert.deepEqual(db.prepare('SELECT auto_asr FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 1])
+    assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null, 2])
+    assert.deepEqual(db.prepare('SELECT auto_asr FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 1, 1])
+    assert.deepEqual(db.prepare('SELECT auto_highlights FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 0, 0])
     assert.equal(db.prepare('SELECT relative_path FROM recording_locations').pluck().get(), '旧录像.mp4')
     assert.equal(new Subtitles(db, () => {}).list(1)[0].text, '升级保留字幕')
     assert.equal((db.pragma('foreign_key_check') as unknown[]).length, 0)

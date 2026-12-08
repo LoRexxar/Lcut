@@ -409,9 +409,27 @@ legend {
 .clip-host {
   display: flex;
 }
-.workbench {
-  gap: 9px;
+.content.clip-page {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px clamp(16px, 2vw, 28px);
+  container-type: size;
 }
+.workbench { min-width: 0; }
+.clip-stage {
+  height: 100cqh;
+  min-height: 500px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.clip-stage > .clip-title {
+  flex: none;
+  flex-wrap: nowrap;
+  padding: 0;
+}
+.clip-title > :not(h2) { flex: none; }
+.clip-title h2 { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .clip-title {
   padding: 0;
   justify-content: flex-start;
@@ -425,7 +443,7 @@ legend {
 .clip-columns {
   display: grid;
   gap: 0;
-  min-height: 235px;
+  min-height: 0;
   flex: 1;
 }
 .clip-player,
@@ -435,7 +453,11 @@ legend {
   flex-direction: column;
   overflow: hidden;
 }
+.clip-player { height: 100%; }
 .screen {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
   min-height: 0;
   flex: 1;
   background: #090a0c;
@@ -447,7 +469,9 @@ legend {
   width: 100%;
   height: 100%;
   min-height: 0;
-  aspect-ratio: 16/9;
+  position: absolute;
+  inset: 0;
+  display: block;
   object-fit: contain;
 }
 .transport {
@@ -578,8 +602,7 @@ legend {
   min-height: var(--compact-height);
 }
 .clip-bottom {
-  max-height: 32%;
-  overflow: auto;
+  margin-top: 16px;
   flex-shrink: 0;
 }
 .clip-fields {
@@ -770,9 +793,6 @@ legend {
   .media-filters .segments {
     margin-left: 0;
   }
-  .clip-bottom {
-    max-height: 34%;
-  }
   .ledger-row > .buttons {
     max-width: 100%;
   }
@@ -786,9 +806,6 @@ legend {
   }
   .workbench {
     min-height: 570px;
-  }
-  .clip-bottom {
-    max-height: 215px;
   }
 }
 
@@ -896,9 +913,9 @@ legend {
 
 .dedupe-directories, .asr-failures { border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
 .dedupe-directories > .buttons, .dedupe-directories > button, .asr-failures > button { margin-top: 8px; }
-.auto-asr-directories .media-row > div { min-width: 0; overflow-wrap: anywhere; }
-.auto-asr-directories .media-row > div small { display: block; }
-.auto-asr-directories .media-row .inline { flex: none; }
+.directory-scope-panel .media-row > div { min-width: 0; overflow-wrap: anywhere; }
+.directory-scope-panel .media-row > div small { display: block; }
+.directory-scope-panel .media-row .inline { flex: none; }
 .asr-failures .media-row { margin-top: 8px; }
 .asr-failures .media-row small { display: block; overflow-wrap: anywhere; }
 .clip-cue input[type="checkbox"] { flex: none; margin: 0 3px 0 2px; }
@@ -922,7 +939,7 @@ legend {
 .search-preview { scroll-margin-top: 10px; }
 .preview-columns { display: grid; grid-template-columns: minmax(270px, 520px) minmax(160px, 1fr); gap: 14px; }
 .preview-columns .clip-player { min-height: 0; }
-.preview-columns .screen { max-height: 280px; }
+.preview-columns .screen { flex: none; aspect-ratio: 16/9; max-height: 280px; }
 .preview-context { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--soft); }
 .preview-context blockquote { margin: 9px 0 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .preview-context kbd { border: 1px solid var(--line); padding: 2px 4px; border-radius: 4px; }
@@ -1082,16 +1099,49 @@ legend {
 .clip-columns:has(.clip-splitter:active) { user-select: none; }
 .clip-columns > * { min-width: 0; }
 .clip-columns .transport .media-row, .clip-columns .side-editor .segments { flex-wrap: wrap; }
-.feed-toolbar, .feed-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.feed-toolbar, .feed-actions, .feed-card-head, .feed-card-actions, .feed-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .feed-toolbar :is(input,select,button) { max-width: 100%; }
-.feed-toolbar > input { flex: 1 1 175px; min-width: 140px; }
+.feed-toolbar > .search-input { flex: 1 1 175px; min-width: 140px; }
 .feed-toolbar .segments { height: var(--control-height,34px); }
 .feed-card { display: grid; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
 .feed-card h3, .feed-card p { margin: 0; }
 .feed-card code { white-space: normal; overflow-wrap: anywhere; }
 .feed-card video { display: block; width: 100%; max-height: 340px; background: #090a0c; }
-.feed-card .clip-player { width: min(100%,650px); }
-.feed-card .screen { flex: auto; }
+
 .feed-progress { display: flex; gap: 12px; align-items: center; }
 .feed-progress progress { flex: 1; min-width: 40px; }
 .retry-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+
+.screen.is-playable { cursor: pointer; }
+.screen-play {
+  z-index: 1;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  color: white;
+  background: rgb(20 22 28 / 60%);
+}
+.screen:hover .screen-play { background: rgb(45 48 56 / 75%); }
+.media-box.media-stack > h2, .media-box.media-stack > .media-row h2 { margin: 0; }
+.media-box.media-stack > .media-row:first-child { padding-top: 0; }
+.dir-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.directory-scope-panel .media-row { flex-wrap: nowrap; }
+.feed-card-actions, .cue-pagination { border-top: 1px solid var(--line); padding-top: 10px; }
+.feed-card-meta { color: var(--muted); }
+.feed-pagination, .cue-pagination { justify-content: center; font-size: 12px; }
+.asset-preview { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; }
+.feed-card .path-line { padding: 7px 10px; background: var(--soft); border-radius: 6px; }
+.highlight-card, .side-editor .ai-highlights article { cursor: pointer; }
+.highlight-card:hover { border-color: var(--edge); box-shadow: var(--shadow); }
+.library-search-scope { justify-self: stretch; justify-content: flex-start; }
+.retry-banner { background: var(--bad-bg); border-color: color-mix(in srgb, var(--bad) 28%, var(--line)); }
+.side-editor .clip-cues > header, .side-editor .ai-highlights { padding: 8px 10px; }
+.side-editor .ai-highlights > .media-row { padding-top: 0; }
+.side-editor .highlight-controls { flex-wrap: wrap; min-width: 0; }
+.side-editor .highlight-controls select { max-width: 100%; }
+.side-editor .ai-highlights article { padding: 10px 6px; border-top: 1px solid var(--line); }
+.side-editor .ai-highlights article:hover { background: var(--soft); }
+.clip-cues .cue-pagination { padding: 8px 10px; }

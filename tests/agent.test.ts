@@ -13,6 +13,7 @@ import { modelEndpoint } from './agent-provider'
 import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
 import type { Catalog } from '../src/shared/ipc/agent'
 import type { DirectoryPriority, DuplicateGroup, LibraryGroup } from '../src/shared/ipc/management'
+import { autoHighlightSkills } from '../src/main/services/library/groups'
 import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
@@ -113,6 +114,42 @@ test('高光窗口交叠、能量尖峰合并、句边界留白和高分去重',
   assert.equal(long.endMs, 100000)
 })
 
+test('多目录高光按可用副本优先级选策略，关闭最后一个目录仅取消自动任务', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-highlight-scope-'))
+  const store = openDatabase(':memory:', resolve('resources/migrations'))
+  const db = store.sqlite
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const media = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  const queue = new JobQueue(store.orm, media.handlers, () => {})
+  const api = media.methods
+  try {
+    db.exec(`INSERT INTO library_groups(id,name,highlight_skill) VALUES(2,'解说','semantic-chapter-clipper');
+      INSERT INTO storage_directories(id,name,kind,path,group_id,priority,auto_highlights) VALUES
+        (1,'原片','local','D:/原片',1,10,1),(2,'归档','local','D:/归档',2,20,1);
+      INSERT INTO recordings(id,title) VALUES(1,'决赛');
+      INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(1,1,'决赛.mp4'),(1,2,'决赛.mp4');`)
+    const fallback = ['livestream-highlights']
+    const selected = () => autoHighlightSkills(db, 1, fallback)
+    assert.deepEqual(selected(), ['semantic-chapter-clipper'])
+    const transcript = new Subtitles(db, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 1000, text: '开场' }])
+    const automatic = queue.enqueue('ai_summary', { id: 1, transcript, skill: fallback[0], automatic: true }, 2)
+    const [manual] = await api.aiSummary({ id: 1, skill: fallback[0] })
+    const status = (id: number) => queue.list().find((job) => job.id === id)?.status
+    await api.saveLibraryGroup({ id: 2, autoHighlights: false })
+    assert.deepEqual(selected(), fallback)
+    assert.equal(status(automatic), 'pending')
+    await api.setDirectoryAutoHighlights({ id: 1, autoHighlights: false })
+    assert.deepEqual(selected(), [])
+    assert.equal(status(automatic), 'cancelled')
+    assert.equal(status(manual), 'pending')
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    db.close()
+  }
+})
+
 test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台归并', { timeout: 100000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-pi-')),
     videos = join(root, '录像')
@@ -206,7 +243,6 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     ] as const)
       await m.aiChoose({ role, model: { provider: 'fixture', id } })
     await m.automation({ autoAsr: 'audio' })
-    await m.saveLibraryGroup({ id: 1, autoHighlights: true })
     await m.saveConfig({
       cloud: { baseUrl: http.url, model: 'asr' },
       embedding: { baseUrl: '', model: '' },
@@ -268,9 +304,12 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
       bwlimitMbps: null,
       enabled: true,
     })
+    assert.equal((await m.directories(undefined))[0].autoHighlights, false)
+    await m.setDirectoryAutoHighlights({ id: local, autoHighlights: true })
     queue.start()
     await m.scan(local)
     await wait(() => queue.list().some((j) => j.type === 'ai_summary' && j.status === 'succeeded'))
+    assert.ok(queue.list().some((j) => j.type === 'ai_summary' && JSON.parse(j.payloadJson).automatic === true))
     assert.equal((await m.insights(1)).summary, '全场逆转摘要')
     assert.equal(http.summaries[0].strategy, 'livestream-highlights')
     await wait(() =>

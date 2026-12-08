@@ -190,7 +190,7 @@ export function Transcript({
         {!cues.length && <p>{waveRange ? '该框选区间内暂无字幕' : '此录像暂无字幕，可在录像库导入或转写。'}</p>}
       </div>
       {cues.length > 60 && (
-        <div className="buttons">
+        <div className="buttons cue-pagination">
           <button disabled={!page} onClick={() => setPage(page - 1)}>
             上一页
           </button>
