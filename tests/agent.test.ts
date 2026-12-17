@@ -12,6 +12,7 @@ import { formatSubtitles, Subtitles } from '../src/main/services/asr/subtitles'
 import { RecordingInsights } from '../src/main/services/agent/insights'
 import { findSpokenQuote, storyGrounded } from '../src/main/services/agent/highlight-editor'
 import { selectHighlights } from '../src/main/services/agent/highlight-selection'
+import { reviewAudience, type ReviewedCut } from '../src/main/services/agent/highlight-audience'
 import { localLines } from '../src/main/services/asr/transcribe'
 import { modelEndpoint } from './agent-provider'
 import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
@@ -22,6 +23,37 @@ import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, extractProsodySignals, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 import { contactSheetTimes, makeContactSheet } from '../src/main/services/agent/contact-sheet'
+
+test('观众盲审仅使用本片局部证据，删句留在原审过的段内', async () => {
+  const cue = (text: string, startMs: number, endMs: number) =>
+    ({ text, startMs, endMs, partial: false, words: [{ text, startMs, endMs: endMs - 100 }] })
+  const clip: ReviewedCut = {
+    highlight: { title: '原题', reason: '初选假设', score: 90, tags: ['偏好'], startMs: 1000, endMs: 24_000 },
+    parts: [
+      { startMs: 1000, endMs: 10_000, cues: [cue('原先以为会输', 1000, 4500), cue('原先以为会输', 4600, 9800)] },
+      { startMs: 15_000, endMs: 24_000, cues: [cue('最后抽中免单', 15_200, 21_000), cue('讲完了就这样', 21_100, 24_000)] },
+    ],
+    sheet: { image: { type: 'image', data: 'AA==', mimeType: 'image/jpeg' }, times: [9000, 19_000] },
+  }
+  const signal = new AbortController().signal
+  const ranges = [{ part: 1, from: 1, to: 1 }, { part: 2, from: 1, to: 1 }]
+  const decision = { clip: 1, action: 'keep', title: '抽中免单', reason: '结果意外反转。',
+    proof: [{ part: 2, cue: 1, quote: '抽中免单' }, { frame: 2 }], ranges }
+  const output = await reviewAudience([clip], async (_, input, images) => {
+    assert.equal(images.length, 1)
+    assert.doesNotMatch(JSON.stringify(input), /原题|初选假设|偏好|startMs|score/)
+    return { clips: [decision] }
+  }, signal)
+  assert.deepEqual(output.highlights[0].segments, [{ startMs: 1000, endMs: 4400 }, { startMs: 15_000, endMs: 20_900 }])
+  assert.equal(output.highlights[0].title, '抽中免单')
+  clip.parts[0].cues[1].id = 20
+  clip.turn = 20
+  const protectedTurn = await reviewAudience([clip], async () => ({ clips: [decision] }), signal)
+  assert.equal(protectedTurn.highlights[0].segments?.[0].endMs, 10_000)
+  clip.turn = undefined
+  await assert.rejects(reviewAudience([clip], async () => ({ clips: [{ ...decision, proof: [{ frame: 1 }] }] }), signal), /保留原有/)
+  await assert.rejects(reviewAudience([clip], async () => ({ clips: [{ ...decision, clip: 2 }] }), signal), /保留原有/)
+})
 
 test('成片证据必须有按顺序出现的新回收', () => {
   const lines = ['本事未定', '消息突然变化', '本事未定', '意料之外的结果'].map((text, i) => ({ id: i + 1, startMs: i * 1000, endMs: (i + 1) * 1000, text }))
@@ -596,6 +628,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
         ['cheap', 'outline'],
         ['cheap', 'editor'],
         ['cheap', 'critic'],
+        ['cheap', 'audience'],
       ],
     )
     const traces = http.summaries.slice(traceStart)
@@ -671,7 +704,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'))
     assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]).sort(),
       [['cheap', 'recall'], ['cheap', 'selection'], ['cheap', 'outline'], ['cheap', 'editor'], ['cheap', 'editor'], ['test-vision', 'critic'],
-        ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic']].sort())
+        ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic'], ['test-vision', 'audience']].sort())
     const [recall, revise, reject, keep] = http.summaries.slice(firstVisualTrace).filter((trace, i) => i === 0 || trace.image)
     assert.ok(revise.image)
     assert.ok(recall.events.includes('SURPRISED'))

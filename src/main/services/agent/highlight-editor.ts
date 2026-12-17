@@ -7,6 +7,7 @@ import type { AudioPeak } from './highlight-analysis'
 import { inside } from './highlight-analysis'
 import type { makeContactSheet } from './contact-sheet'
 import type { SelectionAnchor } from './highlight-selection'
+import type { ReviewedCut } from './highlight-audience'
 
 type Finding = z.infer<typeof highlightSchema>
 export type Evidence = Line & { id: number; edited?: boolean }
@@ -36,7 +37,10 @@ export function findSpokenQuote(text: string, quote: string, last = false) {
       const edits = row[quote.length]
       if (size < quote.length - limit || edits > best || edits > limit ||
         (text.slice(start, start + size).match(/\d+/g)?.join(',') ?? '') !== numbers) continue
-      if (edits === best) { tied = true; continue }
+      if (edits === best) {
+        tied ||= last ? closest?.end !== start + size : closest?.start !== start
+        continue
+      }
       best = edits
       tied = false
       closest = { start, end: start + size }
@@ -95,7 +99,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
   ask: Ask; trace?: HighlightTrace; visual?: 'background' | 'chat'
   sheet?: ((segments: Segment[], signal: AbortSignal) => ReturnType<typeof makeContactSheet>) | null
   readLocal?: ReadLocal; signal: AbortSignal
-}): Promise<Finding[]> {
+}): Promise<ReviewedCut[]> {
   const evidence = new Map<number, Evidence>()
   const calibrated = new Map<number, Evidence[]>()
   const triedEdges = new Set<number>()
@@ -352,16 +356,17 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       }
       continue
     }
-    const kept = segments.map((part) => ({
+    const reviewedParts = segments.map((part) => ({
       ...part,
       cues: transcript.filter((line) => overlaps(line, part)).flatMap((line) => {
         if (inside(line, part)) return [{ ...line, partial: false }]
         if (!line.words?.length) return [{ ...line, partial: true }]
         const words = line.words.filter((word) => word.startMs >= part.startMs && word.endMs <= part.endMs)
         return words.length ? [{ ...line, partial: false, startMs: words[0].startMs,
-          endMs: words.at(-1)!.endMs, text: words.map((word) => word.text).join('').trim() }] : []
-      }).map(({ words: _words, ...line }) => line),
+          endMs: words.at(-1)!.endMs, text: words.map((word) => word.text).join('').trim(), words }] : []
+      }),
     }))
+    const kept = reviewedParts.map(({ cues, ...part }) => ({ ...part, cues: cues.map(({ words: _words, ...line }) => line) }))
     if (JSON.stringify(kept).length > 18_000) {
       feedback = '成片字幕密集，请压缩到能逐句复核的长度。'
       trace?.('返工', { title: proposal.title, reason: feedback })
@@ -403,9 +408,10 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
     trace?.('审稿', { title: proposal.title, attempt: attempt + 1, review: review.success ? review.data : '输出结构无效',
       approved, segments, kept, visual: !!image })
     if (approved && review.success)
-      return [{ title: proposal.title, reason: review.data.reason.match(/[^。！？]+[。！？]?/g)?.slice(0, 2).join('').trim() ?? review.data.reason,
+      return [{ parts: reviewedParts, sheet: image, turn: proof ? proof.turn.id : undefined, highlight: { title: proposal.title,
+        reason: review.data.reason.match(/[^。！？]+[。！？]?/g)?.slice(0, 2).join('').trim() ?? review.data.reason,
         tags: proposal.tags, score: review.data.score,
-        startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs, segments }]
+        startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs, segments } }]
     if (!review.success) {
       previous = { title: proposal.title, segments: proposal.segments }
       feedback = '独立审稿输出无法核验。若切点已满足开头、回收和标题检查，请提交同一版以重审。'

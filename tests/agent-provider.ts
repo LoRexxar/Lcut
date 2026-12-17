@@ -52,6 +52,15 @@ export async function modelEndpoint() {
       }
       step = 'audio'
       answer = '星河逆转'
+    } else if (!names.length && Array.isArray(JSON.parse(prompt.startsWith('{') ? prompt : '{}').clips)) {
+      step = 'audience'
+      const request = JSON.parse(prompt) as { clips: { clip: number; grid?: number;
+        parts: { part: number; lines: { cue: number; text: string }[] }[] }[] }
+      answer = JSON.stringify({ clips: request.clips.map(({ clip, parts, grid }) => {
+        const last = parts.at(-1)!
+        return { clip, action: 'keep', title: '逆转', reason: grid ? '计分条变色。' : '片内出现实际逆转。',
+          proof: grid ? [{ frame: 9 }] : [{ part: last.part, cue: last.lines.at(-1)!.cue, quote: last.lines.at(-1)!.text }] }
+      }) })
     } else if (!names.length && JSON.parse(prompt.startsWith('{') ? prompt : '{}').platforms) {
       const request = JSON.parse(prompt)
       step = 'publish'
