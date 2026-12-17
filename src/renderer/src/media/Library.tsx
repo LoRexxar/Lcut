@@ -395,8 +395,8 @@ function Detail({
           setNotice('已收藏高光片段')
         })}
         exportOne={(h) => void act(async () => {
-          await media('extract', { recordingId: record.id, ranges: [h], mode: 'lossless', subtitles: false })
-          setNotice('已安排无损提取')
+          await media('extract', { recordingId: record.id, ranges: [h], mode: 'accurate', subtitles: false })
+          setNotice('已安排精确提取')
         })} />}
     </Drawer>
   )

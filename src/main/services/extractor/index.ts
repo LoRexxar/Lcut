@@ -265,7 +265,7 @@ export class Extractor {
           outputVideo = '[outv]'
         }
         if (job.music) {
-          inputs.push('-stream_loop', '-1', '-i', job.music.path)
+          inputs.push('-stream_loop', '-1', '-t', String(seconds), '-i', job.music.path)
           filters.push(...musicFilters(parts.length, seconds, job.music, audio))
         }
         await encode([...inputs, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
@@ -362,12 +362,12 @@ export class Extractor {
       WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`)
     const groups = parts.map(({ startMs, endMs }) =>
       (query.all(job.recordingId, startMs, endMs) as (Line & { edited: boolean })[]).filter((line) => line.text.trim()))
-    const needsTiming = (line: Line & { edited: boolean }, part: Segment) => !line.edited && line.endMs - line.startMs >= 6000 &&
-      (part.startMs - line.startMs > 650 || line.endMs - part.endMs > 650)
-    const edges = job.burn && this.calibrate ? parts.flatMap((part, i) => groups[i].filter((line) => needsTiming(line, part))
-      .map((line) => ({ line, startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) }))) : []
-    const timed = edges.length ? await this.calibrate!(src, edges, signal).catch(() => { signal.throwIfAborted(); return [] }) : []
-    const replacement = new Map(edges.flatMap(({ line }, i) => timed[i]?.length ? [[line, timed[i]] as const] : []))
+    const needsTiming = (line: Line & { edited: boolean }, part: Segment) => job.mode === 'accurate' && !line.edited &&
+      line.endMs - line.startMs >= 4500 && (part.startMs - line.startMs > 350 || line.endMs - part.endMs > 350)
+    const edges = parts.flatMap((part, i) => groups[i].filter((line) => needsTiming(line, part))
+      .map((line) => ({ line, startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) })))
+    const timed = edges.length && this.calibrate ? await this.calibrate(src, edges, signal).catch(() => { signal.throwIfAborted(); return [] }) : []
+    const replacement = new Map(edges.map(({ line }, i) => [line, timed[i] ?? []] as const))
     let offset = 0
     return parts.flatMap(({ startMs, endMs }, i) => {
       offset = offsets[i] ?? offset

@@ -9,6 +9,9 @@ import { JobQueue } from '../src/main/services/queue'
 import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { formatSubtitles, Subtitles } from '../src/main/services/asr/subtitles'
+import { RecordingInsights } from '../src/main/services/agent/insights'
+import { findSpokenQuote, storyGrounded } from '../src/main/services/agent/highlight-editor'
+import { selectHighlights } from '../src/main/services/agent/highlight-selection'
 import { localLines } from '../src/main/services/asr/transcribe'
 import { modelEndpoint } from './agent-provider'
 import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
@@ -19,6 +22,57 @@ import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, extractProsodySignals, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 import { contactSheetTimes, makeContactSheet } from '../src/main/services/agent/contact-sheet'
+
+test('成片证据必须有按顺序出现的新回收', () => {
+  const lines = ['本事未定', '消息突然变化', '本事未定', '意料之外的结果'].map((text, i) => ({ id: i + 1, startMs: i * 1000, endMs: (i + 1) * 1000, text }))
+  const ref = ({ id, text }: typeof lines[number]) => ({ id, quote: text })
+  const proof = { setup: ref(lines[0]), turn: ref(lines[1]), payoff: ref(lines[3]) }
+  assert.ok(storyGrounded(proof, lines))
+  assert.ok(!storyGrounded({ ...proof, payoff: ref(lines[2]) }, lines))
+  assert.ok(!storyGrounded(proof, lines.slice(0, 3)))
+  assert.deepEqual(findSpokenQuote('无关的前句核对了3个位置再接下文', '核对的3个位置'), { start: 5, end: 12 })
+  assert.equal(findSpokenQuote('核对了8个位置', '核对的3个位置'), undefined)
+})
+
+test('选题复核把可核验的弱后续接到已选事件', async () => {
+  const start = { title: '站务员暂停发车', reason: '反常决定', startMs: 1000, endMs: 5000, score: 90, tags: [] }
+  const tail = { title: '有人找到失物', reason: '车下有异物', startMs: 90_000, endMs: 94_000, score: 45, tags: [] }
+  const unrelated = { ...tail, title: '下一班延误', startMs: 130_000, endMs: 134_000 }
+  const lines = [
+    { id: 1, startMs: 1000, endMs: 5000, text: '不要发车，站台下面有东西。' },
+    { id: 2, startMs: 90_000, endMs: 94_000, text: '站台下面是小朋友刚才掉的书包。' },
+    { id: 3, startMs: 130_000, endMs: 134_000, text: '下一班因为检修晚点。' },
+  ]
+  const selected = await selectHighlights([{ summary: '发车现场', window: { startMs: 0, endMs: 150_000 },
+    highlights: [start, tail, unrelated] }], lines, async (instruction) => instruction.startsWith('选题会')
+    ? { summary: '发车决定', events: [{ ids: [1], title: start.title, reason: start.reason }] }
+    : { links: [
+      { group: 4, leadCue: 1, leadQuote: '站台下面有东西', hint: 3, cue: 3, quote: '站台下面是书包' },
+      { group: 4, leadCue: 1, leadQuote: '站台下面有东西', hint: 2, cue: 2, quote: '小朋友刚才掉的书包' },
+    ] })
+  assert.equal(selected.shortlist.length, 1)
+  assert.deepEqual(selected.shortlist[0].seeds, [start, tail])
+  assert.deepEqual(selected.shortlist[0].links, [{ cue: 2, quote: '小朋友刚才掉的书包' }])
+})
+
+test('全窗侦察响应无效时保留已有高光', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-scout-'))
+  const { sqlite: db } = openDatabase(':memory:', resolve('resources/migrations'))
+  try {
+    db.prepare("INSERT INTO recordings(id,title,duration_ms) VALUES(1,'原录像',8000)").run()
+    new Subtitles(db, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 8000, text: '真实字幕' }])
+    const insights = new RecordingInsights(db, new HighlightSkills(db, root, resolve('resources/skills')),
+      async () => ({ durationMs: 8000, peak: [], rms: [] }))
+    insights.write(1, 'ai_auto', [{ title: '旧高光', reason: '已审稿', startMs: 0, endMs: 6000, score: 88, tags: [] }], 'livestream-highlights')
+    const settings = { agent: async () => ({
+      prompt: async () => {}, abort: () => {}, state: { messages: [{ role: 'assistant', content: [{ type: 'text', text: '{"summary":"字段缺失"}' }] }] },
+    }) } as unknown as AgentSettings
+    await assert.rejects(insights.summarize(1, settings, () => {}, new AbortController().signal), /保留原有高光/)
+    assert.equal((await insights.get(1)).highlights[0].title, '旧高光')
+  } finally {
+    db.close()
+  }
+})
 
 test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
   const models = [
@@ -538,7 +592,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
         ['cheap', 'recall'],
         ['cheap', 'recall'],
         ['cheap', 'recall'],
-        ['cheap', 'summary'],
+        ['cheap', 'selection'],
+        ['cheap', 'outline'],
         ['cheap', 'editor'],
         ['cheap', 'critic'],
       ],
@@ -615,7 +670,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const [visualJob] = await m.aiSummary({ id: visualId, skill: secondSkill })
     await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'))
     assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]).sort(),
-      [['cheap', 'recall'], ['cheap', 'editor'], ['cheap', 'editor'], ['test-vision', 'critic'],
+      [['cheap', 'recall'], ['cheap', 'selection'], ['cheap', 'outline'], ['cheap', 'editor'], ['cheap', 'editor'], ['test-vision', 'critic'],
         ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic']].sort())
     const [recall, revise, reject, keep] = http.summaries.slice(firstVisualTrace).filter((trace, i) => i === 0 || trace.image)
     assert.ok(revise.image)

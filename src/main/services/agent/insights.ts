@@ -12,10 +12,11 @@ import type { HighlightSkills } from './skills'
 import { analysisWindows, deduplicateHighlights, energyPeaks, extractProsodySignals, inside, refineHighlights, windowSpan, type Span } from './highlight-analysis'
 import type { makeContactSheet } from './contact-sheet'
 import { editHighlight, type Evidence, type HighlightTrace } from './highlight-editor'
+import { selectHighlights } from './highlight-selection'
 
 export const candidates = z.array(highlightSchema).max(32)
 const summarySchema = z.object({ summary: z.string().trim().min(1).max(12000) })
-const recallSchema = summarySchema.extend({ highlights: z.array(z.unknown()).max(32).default([]) })
+const recallSchema = summarySchema.extend({ highlights: z.array(z.unknown()).max(32) })
 type Finding = z.infer<typeof highlightSchema>
 type RenderSheet = (segments: Span[], signal: AbortSignal) => ReturnType<typeof makeContactSheet>
 const overlaps = (a: Span, b: Span) => a.endMs > b.startMs && a.startMs < b.endMs
@@ -247,33 +248,20 @@ export class RecordingInsights {
         return activeDuration(h) <= 300_000 && segmentsOf(h).length <= 8 && segmentsOf(h)
           .every((part) => inside(part, bounds) && inside(part, window) && cues.some((cue) => overlaps(cue, part))) ? [h] : []
       }) : []
-      const result = { summary, highlights, window }
-      trace?.('侦察', { ...result, valid: parsed.success })
+      const result = { summary, highlights, window, valid: parsed.success }
+      trace?.('侦察', result)
       return result
     }, (done) => progress(7 + Math.floor(done / groups.length * 48)))
 
-    // 摘要单独归并。进入终审的候选均需经过原片证据复核。
-    let level = parts.map(({ summary, window }) => ({ summary, window }))
-    while (level.length > 1) {
-      const next: typeof level = []
-      for (let i = 0; i < level.length; i += 4) {
-        const batch = level.slice(i, i + 4)
-        if (batch.length === 1) { next.push(batch[0]); continue }
-        const merged = summarySchema.safeParse(await ask('归并时间顺序的分段事件，写出全局中文 Markdown 摘要。仅输出 JSON 对象 {"summary":"中文摘要"}。', { parts: batch }))
-        next.push({ summary: merged.success ? merged.data.summary : batch.map((part) => part.summary).join('\n'), window: { startMs: batch[0].window.startMs, endMs: Math.max(...batch.map(({ window }) => window.endMs)) } })
-      }
-      level = next
-    }
+    if (!parts.some((part) => part.valid)) throw new Error('全部侦察窗口无效，已保留原有高光')
+    const { summary, shortlist } = await selectHighlights(parts, lines, ask, trace)
     progress(65)
-    const proposals = parts.flatMap((part) => part.highlights)
-    const seen = new Set(proposals.filter((h) => /(?:惊呼|惊叹|大笑)/.test(h.title) && /(?:待查|需核对|疑似|疑为)/.test(h.reason)))
-    const shortlist = deduplicateHighlights(proposals.map((h) => seen.has(h) ? { ...h, score: h.score - 12 } : h), 7)
     trace?.('短名单', shortlist)
     const preferenceMemory = shortlist.length ? this.preferences() : undefined
     const visual = shortlist.length && this.contactSheet ? await settings.visualReviewModel() : null
     const renderSheet = visual ? await this.contactSheet!(id) : null
-    const reviewed = await bounded(shortlist, (candidate) => {
-      const relevant = (part: typeof parts[number]) => part.highlights.some((h) => overlaps(candidate, h))
+    const reviewed = await bounded(shortlist, ({ candidate, seeds, links }) => {
+      const relevant = (part: typeof parts[number]) => part.highlights.some((h) => seeds.includes(h))
       const topic = candidate.title + candidate.reason
       const tokens = topic.match(/[\p{L}\p{N}]{2}/gu) ?? []
       const ranked = parts.map((part) => ({ part, score: Number(relevant(part)) * 100 +
@@ -282,7 +270,7 @@ export class RecordingInsights {
         summary: summary.slice(0, 400), topics: highlights.slice(0, 4).map(({ title, startMs }) => ({ title, startMs })),
       }))
         .sort((a, b) => a.window.startMs - b.window.startMs)
-      return editHighlight({ candidate, lines, endMs, index, preferenceMemory, ask, trace,
+      return editHighlight({ candidate, seeds, links, lines, endMs, index, preferenceMemory, ask, trace,
         peaks: peaks.filter((peak) => segmentsOf(candidate).some((part) => overlaps(part, peak))),
         visual: visual?.role, sheet: renderSheet, signal: requestSignal,
         readLocal: this.readLocal && ((spans, signal) => this.readLocal!(id, spans, signal)),
@@ -295,11 +283,11 @@ export class RecordingInsights {
     if (current?.id !== initial.id || current.updated !== initial.updated)
       throw new Error('字幕已更新，请重新分析')
     db.transaction(() => {
-      db.prepare(
+      if (parts.every((part) => part.valid)) db.prepare(
         "DELETE FROM highlights WHERE recording_id=? AND source='ai_auto' AND skill_name=? AND status='candidate'",
       ).run(id, skill.name)
       this.write(id, 'ai_auto', highlights, skill.name)
-      db.prepare('UPDATE recordings SET summary_md=? WHERE id=?').run(level[0].summary, id)
+      db.prepare('UPDATE recordings SET summary_md=? WHERE id=?').run(summary, id)
     })()
   }
 }

@@ -1,6 +1,7 @@
 import type { Store } from '../../db'
 import type { Cue } from '../../../shared/ipc/media'
-export type Line = Pick<Cue, 'startMs' | 'endMs' | 'text'> & { events?: string[] }
+export type TimedWord = { startMs: number; endMs: number; text: string }
+export type Line = Pick<Cue, 'startMs' | 'endMs' | 'text'> & { events?: string[]; words?: TimedWord[] }
 const senseVoiceEvents = new Set(['HAPPY', 'SURPRISED', 'ANGRY', 'SAD', 'FEARFUL', 'DISGUSTED',
   'Laughter', 'Applause', 'Crying', 'Sobbing', 'Sigh', 'Breath', 'Cough', 'Sneeze'])
 

@@ -80,7 +80,7 @@ export function Clips({
   const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
   const visibleCues = useMemo(() => waveRange ? cuesInWaveRange(cues, waveRange) : cues, [cues, waveRange])
   const [ranges, setRanges] = useState<Interval[]>([]),
-    [mode, setMode] = useState<ExtractInput['mode']>(segmentsOf(initialRange ?? { startMs, endMs: startMs }).length > 1 ? 'accurate' : 'lossless'),
+    [mode, setMode] = useState<ExtractInput['mode']>(initialRange && ('source' in initialRange && String(initialRange.source) !== 'favorite' || segmentsOf(initialRange).length > 1) ? 'accurate' : 'lossless'),
     [srt, setSrt] = useState(false)
   const [burn, setBurn] = useState<ExtractInput['burn']>()
   const [track, setTrack] = useState<ClipMusic>()
@@ -188,6 +188,12 @@ export function Clips({
     setWaveRange(null)
     seek({ ms: range.startMs, segments, autoplay: play })
   }
+  const selectHighlight = (range: Interval) => {
+    setDraft(range)
+    setMode('accurate')
+    setPreselect(undefined)
+    playRange(range)
+  }
   const playFavorite = (f: Favorite) => f.recordingId === recordingId ? playRange(f) : openRecording(f.recordingId, f)
   const audio = useAudioPreview(info, () => jumpFocused(now))
   const apply = (range: Interval) => {
@@ -200,8 +206,8 @@ export function Clips({
     await refreshFavorites()
     setNotice('已收藏片段')
   })
-  const exportOne = (range: Interval, id = recordingId) => void act(async () => {
-    const extraction = hasEffects || segmentsOf(range).length > 1 ? 'accurate' : mode
+  const exportOne = (range: Interval, id = recordingId, highlight = false) => void act(async () => {
+    const extraction = highlight || hasEffects || segmentsOf(range).length > 1 ? 'accurate' : mode
     const [job] = await media('extract', { recordingId: id, ranges: [range],
       mode: extraction, subtitles: srt, directory, ...effects })
     setNotice('已加入' + (extraction === 'accurate' ? '精确提取' : '无损快剪') + '任务 #' + job)
@@ -358,12 +364,11 @@ export function Clips({
                     id={recordingId}
                     state={insights}
                     active={active}
-                    jump={playRange} favorite={favorite} exportOne={exportOne}
+                    jump={selectHighlight} favorite={favorite} exportOne={(h) => exportOne(h, recordingId, true)}
                     edit={(h) => {
-                      setWaveRange(null)
+                      selectHighlight(h)
                       setPreselect(h)
                       setSide('字幕')
-                      playRange(h)
                     }}
                   />
                 )}

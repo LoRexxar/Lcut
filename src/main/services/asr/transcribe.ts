@@ -64,7 +64,7 @@ const localResult = z.object({
   tokens: z.array(z.string()).optional(),
   timestamps: z.array(z.number()).optional(),
 })
-export function localLines(result: z.infer<typeof localResult>, startMs: number, endMs: number): Line[] {
+export function localLines(result: z.infer<typeof localResult>, startMs: number, endMs: number, keepWords = false): Line[] {
   const metadata = [result.emotion, result.event].flatMap((tag) =>
     tag ? [tag.startsWith('<|') ? tag : '<|' + tag + '|>'] : []).join('')
   const { text, events } = splitSenseVoice(metadata + result.text)
@@ -77,6 +77,16 @@ export function localLines(result: z.infer<typeof localResult>, startMs: number,
   if (normalized(tokens.join('')) !== normalized(text)) return fallback()
   const lines: Line[] = []
   let from = -1, last = -1, pause = 180, phrase = ''
+  let words: NonNullable<Line['words']> = []
+  const finish = (end: number) => {
+    const stop = Math.min(end, last + pause)
+    const final = words.at(-1)
+    if (final) final.endMs = stop
+    lines.push({ startMs: from, endMs: stop, text: phrase.trim(), ...(keepWords ? { words } : {}) })
+    words = []
+    phrase = ''
+    from = -1
+  }
   for (const [index, token] of tokens.entries()) {
     const time = startMs + Math.round(timestamps[index] * 1000)
     const word = token.replaceAll('▁', ' ')
@@ -86,17 +96,20 @@ export function localLines(result: z.infer<typeof localResult>, startMs: number,
       const sentenceEnd = /[。！？!?；;]$/.test(phrase)
       const clauseEnd = /[，、,:：]$/.test(phrase)
       if (from >= 0 && (sentenceEnd || gap >= 950 || (gap >= 330 && (clauseEnd || phrase.length >= 30)))) {
-        lines.push({ startMs: from, endMs: Math.min(time, last + pause), text: phrase.trim() })
-        phrase = ''
-        from = -1
+        finish(time)
       }
       if (from < 0) from = time
       if (gap > 0 && gap <= 450) pause = Math.max(140, Math.min(320, gap + 80))
       last = time
-    }
+      if (keepWords) {
+        const prior = words.at(-1)
+        if (prior) prior.endMs = Math.min(time, prior.startMs + pause)
+        words.push({ startMs: time, endMs: time + pause, text: word })
+      }
+    } else if (keepWords && words.length) words.at(-1)!.text += word
     phrase += word
   }
-  if (from >= 0) lines.push({ startMs: from, endMs: Math.min(endMs, last + pause), text: phrase.trim() })
+  if (from >= 0) finish(endMs)
   if (!lines.length) return fallback()
   lines[0].events = events
   return lines
@@ -180,7 +193,7 @@ export class Transcriber {
       }
       const results = await this.recognize(paths, signal)
       if (results.length !== spans.length) return []
-      return results.map((result, i) => localLines(result, spans[i].startMs, spans[i].endMs))
+      return results.map((result, i) => localLines(result, spans[i].startMs, spans[i].endMs, true))
     } finally {
       await rm(temp, { recursive: true, force: true })
     }

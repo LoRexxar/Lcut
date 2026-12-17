@@ -218,6 +218,25 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     assert.deepEqual(parseSubtitles(await readFile(effects.file.replace(/\.mp4$/, '.srt'), 'utf8')), [
       { startMs: 500, endMs: 1000, text: '起点' }, { startMs: 1000, endMs: 1100, text: '终点' },
     ])
+    const subtitles = new Subtitles(db, () => {})
+    subtitles.save(1, 'imported', [
+      { startMs: 0, endMs: 6000, text: '片外的另一句话，以及保留的部分' },
+      { startMs: 6300, endMs: 7700, text: '原识别' },
+    ])
+    const corrected = db.prepare("SELECT id FROM transcript_segments WHERE text='原识别'").pluck().get() as number
+    subtitles.edit(corrected, '用户校对')
+    const precise = new Extractor(db, root, tools, async () => silent, async (_source, spans) => {
+      assert.deepEqual(spans.map(({ startMs, endMs }) => ({ startMs, endMs })), [{ startMs: 4000, endMs: 6000 }])
+      return [[{ startMs: 4300, endMs: 5100, text: '保留的部分' }]]
+    })
+    for (const burn of [undefined, 'outline'] as const) {
+      const [cut] = await precise.plan({ recordingId: 1, ranges: [{ title: '边界字幕', startMs: 4000, endMs: 7000 }],
+        mode: 'accurate', subtitles: true, burn })
+      await precise.run(cut, () => {}, signal)
+      assert.deepEqual(parseSubtitles(await readFile(cut.file.replace(/\.mp4$/, '.srt'), 'utf8')), [
+        { startMs: 300, endMs: 1100, text: '保留的部分' }, { startMs: 2300, endMs: 3000, text: '用户校对' },
+      ])
+    }
     await service.attach(1, accurate.clipId, accurate.path)
     const attached = service.list(1)[0]
     assert.equal(attached.source, 'external_refined')

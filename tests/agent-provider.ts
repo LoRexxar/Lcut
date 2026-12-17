@@ -66,7 +66,7 @@ export async function modelEndpoint() {
       )
     } else if (!names.length) {
       const data = JSON.parse(prompt)
-      step = data.kept ? 'critic' : data.candidate ? 'editor' : data.cues ? 'recall' : 'summary'
+      step = data.kept ? 'critic' : data.candidate ? 'editor' : data.topic && data.episodes ? 'outline' : data.cues ? 'recall' : data.clues ? 'selection' : 'summary'
       const image = Array.isArray(content) ? content.find((p: { type: string }) => p.type === 'image_url')?.image_url.url : undefined
       summaries.push({
         strategy: data.strategy,
@@ -82,12 +82,14 @@ export async function modelEndpoint() {
       if (step === 'critic') {
         const plain = data.candidate.title === '例行陈述'
         const revise = data.candidate.title === '未核实的逆转'
-        const cue = data.kept.flatMap((part: { cues: { id: number; text: string }[] }) => part.cues).at(-1)
+        const cues = data.kept.flatMap((part: { cues: { id: number; text: string }[] }) => part.cues)
+        const ref = (cue: { id: number; text: string }) => ({ id: cue.id, quote: cue.text })
         answer = JSON.stringify({ verdict: plain ? 'reject' : revise ? 'revise' : 'keep',
           score: plain ? 49 : 97, reason: plain ? '只是例行陈述。' : revise ? '标题需要忠实。' :
             '「跨窗逆转」回收了此前的绝境铺垫。' + (image ? '计分条变色。' : ''),
           checks: { opening: !plain, payoff: !plain, title: !revise, continuity: true },
-          changes: revise ? ['改用字幕支持的标题'] : [], evidence: [{ id: cue.id, quote: cue.text }] })
+          changes: revise ? ['改用字幕支持的标题'] : [],
+          proof: { setup: ref(cues[0]), turn: ref(cues[0]), payoff: ref(cues.at(-1)) } })
       } else if (step === 'editor') {
         const segments = ((data.candidate.segments ?? [data.candidate]) as { startMs: number; endMs: number }[]).map((part) => {
           const cue = data.cues.find((line: { startMs: number; endMs: number }) =>
@@ -95,10 +97,13 @@ export async function modelEndpoint() {
           const ref = { id: cue.id, quote: cue.text }
           return { from: ref, to: ref }
         })
-        const title = data.candidate.title === '逆转' && data.cues.some((cue: { text: string }) => cue.text === '铺垫前的条件')
-          && !data.feedback ? '未核实的逆转' : data.candidate.title
+        const title = data.hypothesis.title === '逆转' && data.cues.some((cue: { text: string }) => cue.text === '铺垫前的条件')
+          && !data.feedback ? '未核实的逆转' : data.hypothesis.title
         answer = JSON.stringify({ action: 'edit', title, tags: ['赛事'], segments })
-      } else if (step === 'summary') answer = JSON.stringify({ summary: '全场逆转摘要' })
+      } else if (step === 'outline') answer = '{}'
+      else if (step === 'selection') answer = JSON.stringify({ summary: '全场逆转摘要',
+        events: data.clues.map(({ id, title, reason }: { id: number; title: string; reason: string }) => ({ ids: [id], title, reason })) })
+      else if (step === 'summary') answer = JSON.stringify({ summary: '全场逆转摘要' })
       else {
         const cues = data.cues as { startMs: number; endMs: number; text: string }[]
         const climax = cues.find((cue) => cue.text === '跨窗逆转')
