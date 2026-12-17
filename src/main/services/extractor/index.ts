@@ -8,23 +8,29 @@ import { basename, dirname, extname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
-import type { Asset, ClipSettings, ExtractInput, Interval } from '../../../shared/ipc/clips'
+import type { Asset, ClipSettings, ExtractInput, Interval, Segment } from '../../../shared/ipc/clips'
 import { formatSubtitles, type Line } from '../asr/subtitles'
+import { musicFilters, subtitleAss, writeBuiltinMusic, type MusicMix } from './effects'
 
 export type ClipJob = Interval & {
   recordingId: number
   mode: ExtractInput['mode']
   subtitles: boolean
+  burn?: ExtractInput['burn']
+  music?: MusicMix
   file: string
 }
 
 export class Extractor {
   private encoder?: Promise<string>
+  private readonly music = new Map<number, string>()
+  private builtinMusic?: Promise<string>
   constructor(
     private db: Store['sqlite'],
     private dataDir: string,
     private tools: SidecarManager,
     private source: (id: number) => Promise<Source | null>,
+    private calibrate?: (source: Source, spans: Segment[], signal: AbortSignal) => Promise<Line[][]>,
   ) {}
 
   private overrides(): Partial<ClipSettings> {
@@ -85,6 +91,28 @@ export class Extractor {
     if (!row) throw new Error('录像不存在')
     return row
   }
+  musicPath(id: number) { return this.music.get(id) }
+  async selectMusic(file?: string) {
+    if (!file) {
+      file = await (this.builtinMusic ??= (async () => {
+        const directory = join(this.dataDir, 'music')
+        await mkdir(directory, { recursive: true })
+        const path = join(directory, 'light-walk.wav')
+        await writeBuiltinMusic(path)
+        return path
+      })().catch((error) => {
+        this.builtinMusic = undefined
+        throw error
+      }))
+    } else {
+      const stream = await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'stream=index', '-of', 'csv=p=0', file])
+      if (!stream.trim()) throw new Error('请选择含有音轨的本地音频')
+    }
+    const id = [...this.music].find(([, path]) => path === file)?.[0] ?? this.music.size + 1
+    this.music.set(id, file)
+    return id
+  }
   async plan(input: ExtractInput): Promise<ClipJob[]> {
     const path = await this.source(input.recordingId)
     if (!path) throw new Error('原片离线，请先恢复本地副本')
@@ -92,8 +120,12 @@ export class Extractor {
     const directory = input.directory || this.settings().directory
     if (!isAbsolute(directory)) throw new Error('导出目录必须是绝对路径')
     const original = sourceExtension(path)
+    const musicPath = input.music && this.musicPath(input.music.track)
+    if (input.music && !musicPath) throw new Error('请重新选择配乐文件')
+    const music = input.music && musicPath ? { volume: input.music.volume, fade: input.music.fade, duck: input.music.duck, path: musicPath } : undefined
+    const mode = input.burn || music ? 'accurate' : input.mode
     let ext = '.mp4'
-    if (input.mode === 'lossless') {
+    if (mode === 'lossless') {
       if (original === '.mov') ext = '.mov'
       else if (original !== '.mp4') {
         const tracks = JSON.parse(
@@ -126,8 +158,10 @@ export class Extractor {
       return {
         ...range,
         recordingId: input.recordingId,
-        mode: input.mode,
+        mode,
         subtitles: input.subtitles,
+        burn: input.burn,
+        music,
         file: join(directory, '片段-' + name + '-' + randomUUID() + ext),
       }
     })
@@ -177,6 +211,7 @@ export class Extractor {
           ]
     await mkdir(dirname(job.file), { recursive: true })
     let srt: string | null = null
+    let cues: Line[] | undefined
     let videoMoved = false,
       subtitleMoved = false,
       saved = false
@@ -191,8 +226,8 @@ export class Extractor {
       return { video: Number(result.streams[0].start_time ?? 0), start: Number(result.format.start_time ?? 0),
         duration: Number(result.format.duration) }
     }
-    const encode = async (args: string[], output: string, offset = 0) => {
-      const task = this.tools.streamFFmpeg(['-y', ...args, '-progress', 'pipe:1', '-nostats', output], signal)
+    const encode = async (args: string[], output: string, offset = 0, cwd?: string) => {
+      const task = this.tools.streamFFmpeg(['-y', ...args, '-progress', 'pipe:1', '-nostats', output], signal, cwd)
       createInterface({ input: task.stdout }).on('line', (line) => {
         if (line.startsWith('out_time_us=')) {
           const elapsed = Number(line.slice(12)) / 1e6
@@ -202,21 +237,40 @@ export class Extractor {
       await task.done
     }
     try {
-      if (parts.length > 1 && job.mode === 'accurate') {
+      if (job.mode === 'accurate' && (parts.length > 1 || job.burn || job.music)) {
         const audio = (await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
           '-show_entries', 'stream=index', '-of', 'csv=p=0', ...input], 30000, signal)).trim() !== ''
         const filters: string[] = [], labels: string[] = []
+        const inputs = parts.flatMap((part) => ['-ss', String(part.startMs / 1000),
+          '-t', String((part.endMs - part.startMs) / 1000 + .5), '-threads', '2', ...sourceArgs])
         for (const [i, part] of parts.entries()) {
-          const trim = 'start=' + part.startMs / 1000 + ':end=' + part.endMs / 1000
-          filters.push('[0:V:0]trim=' + trim + ',setpts=PTS-STARTPTS[v' + i + ']')
+          const length = (part.endMs - part.startMs) / 1000
+          filters.push(`[${i}:V:0]trim=duration=${length},setpts=PTS-STARTPTS[v${i}]`)
           labels.push('[v' + i + ']')
           if (audio) {
-            filters.push('[0:a:0]atrim=' + trim + ',asetpts=PTS-STARTPTS[a' + i + ']')
+            filters.push(`[${i}:a:0]atrim=duration=${length},asetpts=PTS-STARTPTS[a${i}]`)
             labels.push('[a' + i + ']')
           }
         }
         filters.push(labels.join('') + 'concat=n=' + parts.length + ':v=1:a=' + Number(audio) + '[v]' + (audio ? '[a]' : ''))
-        await encode([...sourceArgs, '-filter_complex', filters.join(';'), '-map', '[v]', ...(audio ? ['-map', '[a]'] : []), ...codec], temp)
+        let outputVideo = '[v]'
+        if (job.burn) {
+          cues = await this.exportCues(job, src, parts, subtitleOffsets, signal)
+          if (!cues.some(({ text }) => text.trim())) throw new Error('该区间没有可烧录的字幕')
+          const filename = 'lcut-' + randomUUID() + '.ass'
+          const file = join(dirname(job.file), filename)
+          temporary.push(file)
+          await writeFile(file, '\uFEFF' + subtitleAss(cues, job.burn), 'utf8')
+          filters.push('[v]ass=filename=' + filename + '[outv]')
+          outputVideo = '[outv]'
+        }
+        if (job.music) {
+          inputs.push('-stream_loop', '-1', '-i', job.music.path)
+          filters.push(...musicFilters(parts.length, seconds, job.music, audio))
+        }
+        await encode([...inputs, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
+          '-map', outputVideo, ...(job.music ? ['-map', '[outa]'] : audio ? ['-map', '[a]'] : []),
+          '-t', String(seconds), ...codec], temp, 0, dirname(job.file))
       } else {
         let offset = 0, concatSeconds = 0, firstVideoTime = 0
         for (const [i, part] of parts.entries()) {
@@ -255,20 +309,7 @@ export class Extractor {
       const duration = await this.inspect(temp, signal),
         size = (await stat(temp)).size
       if (job.subtitles) {
-        const query = this.db
-          .prepare(
-            `SELECT max(s.start_ms,?) - ? startMs,min(s.end_ms,?) - ? endMs,
-        coalesce(s.edited_text,s.text) text FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
-        WHERE t.recording_id=? AND t.is_active=1 AND s.text<>'' AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`,
-          )
-        let offset = 0
-        const cues = parts.flatMap(({ startMs, endMs }, i) => {
-          offset = subtitleOffsets[i] ?? offset
-          const rows = query.all(startMs, startMs - offset, endMs, startMs - offset,
-            job.recordingId, startMs, endMs) as Line[]
-          offset += endMs - startMs
-          return rows
-        })
+        cues ??= await this.exportCues(job, src, parts, subtitleOffsets, signal)
         srt = stem + '.srt'
         await writeFile(stem + '.partial.srt', cues.length ? formatSubtitles(cues, 'srt') : '', 'utf8')
       }
@@ -314,6 +355,28 @@ export class Extractor {
           ].map((f) => rm(f, { force: true })),
         )
     }
+  }
+  private async exportCues(job: ClipJob, src: Source, parts: Segment[], offsets: number[], signal: AbortSignal) {
+    const query = this.db.prepare(`SELECT s.start_ms startMs,s.end_ms endMs,coalesce(s.edited_text,s.text) text,
+      s.edited_text IS NOT NULL edited FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
+      WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`)
+    const groups = parts.map(({ startMs, endMs }) =>
+      (query.all(job.recordingId, startMs, endMs) as (Line & { edited: boolean })[]).filter((line) => line.text.trim()))
+    const needsTiming = (line: Line & { edited: boolean }, part: Segment) => !line.edited && line.endMs - line.startMs >= 6000 &&
+      (part.startMs - line.startMs > 650 || line.endMs - part.endMs > 650)
+    const edges = job.burn && this.calibrate ? parts.flatMap((part, i) => groups[i].filter((line) => needsTiming(line, part))
+      .map((line) => ({ line, startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) }))) : []
+    const timed = edges.length ? await this.calibrate!(src, edges, signal).catch(() => { signal.throwIfAborted(); return [] }) : []
+    const replacement = new Map(edges.flatMap(({ line }, i) => timed[i]?.length ? [[line, timed[i]] as const] : []))
+    let offset = 0
+    return parts.flatMap(({ startMs, endMs }, i) => {
+      offset = offsets[i] ?? offset
+      const rows = groups[i].flatMap((line) => replacement.get(line) ?? [line])
+        .map((line) => ({ startMs: Math.max(line.startMs, startMs) - startMs + offset,
+          endMs: Math.min(line.endMs, endMs) - startMs + offset, text: line.text }))
+      offset += endMs - startMs
+      return rows.filter((line) => line.endMs > line.startMs)
+    })
   }
   list(id: number): Asset[] {
     return this.db

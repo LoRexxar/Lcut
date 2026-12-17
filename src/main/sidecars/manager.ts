@@ -54,7 +54,7 @@ export class SidecarManager {
     return this.invoke(binaries[name].file, args, timeout, signal)
   }
 
-  streamFFmpeg(args: string[], signal: AbortSignal) {
+  streamFFmpeg(args: string[], signal: AbortSignal, cwd?: string) {
     signal.throwIfAborted()
     if (this.closing) throw new Error('引擎管理器正在退出')
     const child = spawn(
@@ -63,6 +63,7 @@ export class SidecarManager {
       {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        cwd,
       },
     )
     let errorText = ''

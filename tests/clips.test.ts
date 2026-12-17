@@ -208,6 +208,16 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     await silentService.run(silentJob, () => {}, signal)
     assert.deepEqual((await mediaInfo(silentJob.file)).streams.map((s: { codec_type: string }) => s.codec_type), ['video'])
     assert.ok(Math.abs(await silentService.inspect(silentJob.file) - 1900) <= 40)
+    const track = await silentService.selectMusic()
+    const [effects] = await silentService.plan({ recordingId: 1, ranges: [combined], mode: 'lossless',
+      subtitles: true, burn: 'box', music: { track, volume: .25, fade: true, duck: true } })
+    assert.equal(effects.mode, 'accurate')
+    await silentService.run(effects, () => {}, signal)
+    assert.deepEqual((await mediaInfo(effects.file)).streams.map((s: { codec_type: string }) => s.codec_type), ['video', 'audio'])
+    assert.ok(Math.abs(await silentService.inspect(effects.file) - 1900) <= 40)
+    assert.deepEqual(parseSubtitles(await readFile(effects.file.replace(/\.mp4$/, '.srt'), 'utf8')), [
+      { startMs: 500, endMs: 1000, text: '起点' }, { startMs: 1000, endMs: 1100, text: '终点' },
+    ])
     await service.attach(1, accurate.clipId, accurate.path)
     const attached = service.list(1)[0]
     assert.equal(attached.source, 'external_refined')

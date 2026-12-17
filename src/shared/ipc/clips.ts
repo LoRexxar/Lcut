@@ -30,6 +30,13 @@ const interval = z
   })
   .transform((r) => withBounds(r, r.startMs, r.endMs))
   .refine((x) => x.endMs > x.startMs, '出点必须晚于入点')
+const mix = z.object({
+  track: id,
+  volume: z.number().min(0).max(1),
+  fade: z.boolean(),
+  duck: z.boolean(),
+})
+const burn = z.enum(['outline', 'box'])
 export const clipInputs = {
   playback: id,
   clips: id,
@@ -45,16 +52,20 @@ export const clipInputs = {
     ranges: z.array(interval).min(1).max(200),
     mode: z.enum(['lossless', 'accurate']),
     subtitles: z.boolean(),
+    burn: burn.optional(),
+    music: mix.optional(),
     directory: z.string().max(2048).optional(),
   }),
   attachClip: z.object({ recordingId: id, clipId: id.optional() }),
   assetAction: z.object({ id, action: z.enum(['reveal', 'open', 'copy', 'remove']) }),
   clipSettings: z.undefined(),
+  clipMusic: z.enum(['builtin', 'file']),
   clipPreference: z.object({ key: z.enum(['directory', 'editor']), reset: z.boolean() }),
 }
 export type Interval = z.infer<typeof interval>
 export type Favorite = Interval & { id: number; recordingId: number; recordingTitle: string }
 export type ExtractInput = z.infer<typeof clipInputs.extract>
+export type ClipMusic = { id: number; name: string; url: string }
 export type Asset = {
   id: number
   clipId: number | null
@@ -99,5 +110,6 @@ export interface ClipResults {
   attachClip: boolean
   assetAction: void
   clipSettings: ClipSettings
+  clipMusic: ClipMusic | null
   clipPreference: ClipSettings
 }

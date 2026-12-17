@@ -22,6 +22,7 @@ import { AgentSettings } from './agent/runtime'
 import { makeContactSheet } from './agent/contact-sheet'
 import { AgentTools } from './agent/tools'
 import { RecordingInsights } from './agent/insights'
+import type { HighlightTrace } from './agent/highlight-editor'
 import { HighlightSkills } from './agent/skills'
 import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
@@ -43,7 +44,7 @@ import type { Platform, BiliOptions } from '../../shared/ipc/publish'
 import type { PlatformUploader } from './publish/uploader'
 import { Publishing } from './publish'
 import { PublishAssets } from './publish/assets'
-import { join, extname } from 'node:path'
+import { basename, join, extname } from 'node:path'
 import { access } from 'node:fs/promises'
 import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
@@ -60,6 +61,7 @@ export function createMedia(
   window: () => BrowserWindow,
   request: (url: string, init?: RequestInit) => Promise<Response>,
   sample = join(tools.directory, '..', '..', 'tests', 'fixtures', 'sensevoice-zh.wav'),
+  highlightTrace?: HighlightTrace,
 ) {
   const db = store.sqlite,
     settings = new MediaSettings(db, new Vault(store.orm)),
@@ -203,7 +205,7 @@ export function createMedia(
     queueAsrBatch(candidates, undefined, true, true)
   }
   const source = (id: number) => library.pick(id)
-  const extractor = new Extractor(db, dataDir, tools, source)
+  const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal))
   const readWaveform = (id: number, signal?: AbortSignal) => {
     const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
     if (!row) throw new Error('录像不存在')
@@ -216,6 +218,9 @@ export function createMedia(
   const insights = new RecordingInsights(db, skills, readWaveform, async (id) => {
     const path = await library.pick(id, false).catch(() => null)
     return path ? (segments, signal) => makeContactSheet(tools, path, segments, signal) : null
+  }, async (id, spans, signal) => {
+    const path = await library.pick(id, false)
+    return path ? asr.calibrate(path, spans, signal) : []
   })
   const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
   const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
@@ -236,7 +241,7 @@ export function createMedia(
   const server = new MediaServer(tools, async (id) => {
     const path = await source(id)
     return path ? { path, ...extractor.recording(id) } : null
-  }, (id) => extractor.playbackAsset(id))
+  }, (id) => extractor.playbackAsset(id), (id) => extractor.musicPath(id))
   let serverReady: Promise<void> | undefined
   const startServer = () => (serverReady ??= server.start())
   let directoryScan: NodeJS.Timeout | undefined
@@ -330,7 +335,7 @@ export function createMedia(
             .prepare('SELECT 1 FROM transcripts WHERE id=? AND recording_id=? AND is_active=1')
             .get(transcript, id)
         )
-          await insights.summarize(id, aiSettings, progress, signal, skill)
+          await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace)
       },
     },
     sync: {
@@ -734,6 +739,20 @@ export function createMedia(
       }
     },
     clipSettings: () => extractor.settings(),
+    async clipMusic(kind) {
+      let file: string | undefined
+      if (kind === 'file') {
+        const result = await dialog.showOpenDialog(window(), {
+          title: '选择本地配乐', properties: ['openFile'],
+          filters: [{ name: '音频文件', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus'] }],
+        })
+        if (result.canceled) return null
+        file = result.filePaths[0]
+      }
+      const id = await extractor.selectMusic(file)
+      await startServer()
+      return { id, name: file ? basename(file) : '轻步 · 内置原创', url: server.url(id, 'music') }
+    },
     async clipPreference({ key, reset }) {
       if (reset) return extractor.preference(key, '')
       const r = await dialog.showOpenDialog(

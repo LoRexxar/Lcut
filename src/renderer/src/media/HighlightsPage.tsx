@@ -53,10 +53,10 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
             else groups.set(item.recordingId, [item])
           }
           for (const [recordingId, ranges] of groups) {
-            await media('extract', { recordingId, ranges, mode: 'lossless', subtitles: false })
+            await media('extract', { recordingId, ranges, mode: 'accurate', subtitles: false })
             setSelected((ids) => ids.filter((id) => !ranges.some((h) => h.id === id)))
           }
-          setNotice('已安排 ' + items.length + ' 个无损提取任务，可前往「成片与片段」查看')
+          setNotice('已安排 ' + items.length + ' 个精确提取任务，可前往「成片与片段」查看')
         } else {
           for (const item of items) {
             await media('markHighlight', { id: item.id, status: action })
@@ -89,7 +89,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
         <option value="newest">最新生成</option><option value="score">评分最高</option><option value="recording">录像时间</option></select>
     </div>
     {!!picked.length && <div className="feed-actions">
-      <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量无损提取所选高光（{picked.length}）</button>
+      <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量精确提取所选高光（{picked.length}）</button>
       <button className="danger" disabled={busy} onClick={() => apply(picked,'dismissed')}>批量删除</button></div>}
     {!data.items.length && <div className="panel"><Empty icon={<Sparkles />} title="暂无符合条件的 AI 高光" /></div>}
     {data.items.map((h) => <article key={h.id} className="panel media-box feed-card highlight-card" onClick={(e) => {

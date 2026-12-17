@@ -1150,3 +1150,10 @@ legend {
 .side-editor .ai-highlights article { padding: 10px 6px; border-top: 1px solid var(--line); }
 .side-editor .ai-highlights article:hover { background: var(--soft); }
 .clip-cues .cue-pagination { padding: 8px 10px; }
+
+.clip-effects { border-block: 1px solid var(--line); padding: .65rem 0; }
+.clip-effects summary { cursor: pointer; font-weight: 600; }
+.clip-effect-fields { display: grid; gap: .7rem; padding-top: .75rem; }
+.clip-effect-fields > label, .clip-music-options, .clip-music-preview { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; }
+.clip-effect-fields input[type='range'] { width: min(250px, 100%); }
+.clip-music-preview audio { width: min(300px, 100%); height: 38px; }

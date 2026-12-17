@@ -4,7 +4,7 @@ import { Segments, Pill } from '../ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
+import type { Favorite, ClipMusic, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { segmentsOf, type Segment } from '../../../shared/ipc/clips'
@@ -80,8 +80,16 @@ export function Clips({
   const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
   const visibleCues = useMemo(() => waveRange ? cuesInWaveRange(cues, waveRange) : cues, [cues, waveRange])
   const [ranges, setRanges] = useState<Interval[]>([]),
-    [mode, setMode] = useState<ExtractInput['mode']>('lossless'),
+    [mode, setMode] = useState<ExtractInput['mode']>(segmentsOf(initialRange ?? { startMs, endMs: startMs }).length > 1 ? 'accurate' : 'lossless'),
     [srt, setSrt] = useState(false)
+  const [burn, setBurn] = useState<ExtractInput['burn']>()
+  const [track, setTrack] = useState<ClipMusic>()
+  const [volume, setVolume] = useState(.2)
+  const [fade, setFade] = useState(true)
+  const [duck, setDuck] = useState(false)
+  const [effectsOpen, setEffectsOpen] = useState(false)
+  const hasEffects = !!(burn || track)
+  const effects = { burn, music: track && { track: track.id, volume, fade, duck } }
   const [directory, setDirectory] = useState(''),
     { act, setNotice, busy } = useActions()
   const [preselect, setPreselect] = useState(edit ? initialRange : undefined)
@@ -93,6 +101,9 @@ export function Clips({
   const initialized = useRef(false)
   const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
   const exportPanel = useRef<HTMLElement>(null)
+  const validDraft = !!(info && draft.title.trim() && draft.startMs >= 0 && draft.endMs > draft.startMs && draft.endMs <= info.durationMs)
+  const exportRanges = ranges.length ? ranges : validDraft ? [draft] : []
+  const precise = hasEffects || exportRanges.some((range) => segmentsOf(range).length > 1)
   const columns = useRef<HTMLDivElement>(null)
   const [ratio, setRatio] = useState(() => {
     const saved = Number(localStorage.getItem('lcut.clipSplitRatio'))
@@ -190,8 +201,10 @@ export function Clips({
     setNotice('已收藏片段')
   })
   const exportOne = (range: Interval, id = recordingId) => void act(async () => {
-    const [job] = await media('extract', { recordingId: id, ranges: [range], mode: 'lossless', subtitles: srt })
-    setNotice('已用默认目录安排无损快剪 · 任务 #' + job)
+    const extraction = hasEffects || segmentsOf(range).length > 1 ? 'accurate' : mode
+    const [job] = await media('extract', { recordingId: id, ranges: [range],
+      mode: extraction, subtitles: srt, directory, ...effects })
+    setNotice('已加入' + (extraction === 'accurate' ? '精确提取' : '无损快剪') + '任务 #' + job)
   })
   const favoriteCurrent = () => {
     const cue = cues.findLast((c) => c.startMs <= now && c.endMs > now)
@@ -406,12 +419,7 @@ export function Clips({
               </label>
             ))}
             <button
-              disabled={
-                !draft.title.trim() ||
-                draft.startMs < 0 ||
-                draft.endMs <= draft.startMs ||
-                draft.endMs > info.durationMs
-              }
+              disabled={!validDraft}
               onClick={() => setRanges([...ranges, { ...draft }])}
             >
               添加区间
@@ -429,10 +437,10 @@ export function Clips({
           <div className="clip-options">
             <Segments
               label="提取模式"
-              value={mode}
-              change={setMode}
+              value={precise ? 'accurate' : mode}
+              change={(value) => { if (!precise) setMode(value) }}
               choices={[
-                ['lossless', '无损快剪'],
+                ...(precise ? [] : [['lossless', '无损快剪'] as const]),
                 ['accurate', '精确提取'],
               ]}
             />
@@ -441,11 +449,41 @@ export function Clips({
               .srt
             </label>
             <small>
-              {mode === 'lossless'
+              {hasEffects ? '字幕或配乐已启用，使用精确提取。' : precise ? '多段按当前预览切点精确提取。' : mode === 'lossless'
                 ? '原始编码与音轨，起点可能提前至关键帧。'
                 : '重新编码此区间，按视频帧对齐。'}
             </small>
           </div>
+          <details className="clip-effects" open={effectsOpen} onToggle={(event) => setEffectsOpen(event.currentTarget.open)}>
+            <summary>字幕烧录与配乐{hasEffects && ' · 已启用'}</summary>
+            <div className="clip-effect-fields">
+              <label>中文字幕烧录
+                <select value={burn ?? ''} onChange={(event) => setBurn((event.target.value || undefined) as ExtractInput['burn'])}>
+                  <option value="">关闭</option>
+                  <option value="outline">白字黑边</option>
+                  <option value="box">白字半透明底</option>
+                </select>
+              </label>
+              <div className="buttons">
+                {(['builtin', 'file'] as const).map((kind) => <button key={kind} disabled={busy} onClick={() =>
+                  void act(async () => { const selected = await media('clipMusic', kind); if (selected) setTrack(selected) })}>
+                  {kind === 'builtin' ? '使用内置原创配乐' : '选择本地音频'}
+                </button>)}
+                {track && <button onClick={() => setTrack(undefined)}>移除配乐</button>}
+              </div>
+              {track && <>
+                <div className="clip-music-preview"><b>{track.name}</b><audio key={track.id} controls src={track.url} preload="metadata" aria-label="试听配乐" /></div>
+                <label>配乐音量 {Math.round(volume * 100)}%
+                  <input type="range" min="0" max="1" step=".01" value={volume} onChange={(e) => setVolume(Number(e.target.value))} />
+                </label>
+                <div className="clip-music-options">
+                  <label><input type="checkbox" checked={fade} onChange={(e) => setFade(e.target.checked)} /> 淡入淡出</label>
+                  <label><input type="checkbox" checked={duck} onChange={(e) => setDuck(e.target.checked)} /> 原声响起时压低配乐</label>
+                </div>
+                <small>配乐循环至成片结束。闪避依据整条原声音轨，含游戏声和现有音乐。</small>
+              </>}
+            </div>
+          </details>
           <div className="media-row">
             <div>
               <small>本次导出目录</small>
@@ -465,14 +503,15 @@ export function Clips({
               {directory && <button onClick={() => setDirectory('')}>使用默认目录</button>}
               <button
                 className="primary"
-                disabled={busy || !ranges.length || !info.url}
+                disabled={busy || !exportRanges.length || !info.url}
                 onClick={() =>
                   void act(async () => {
                     const ids = await media('extract', {
                       recordingId,
-                      ranges,
-                      mode,
+                      ranges: exportRanges,
+                      mode: precise ? 'accurate' : mode,
                       subtitles: srt,
+                      ...effects,
                       directory,
                     })
                     setRanges([])
@@ -480,7 +519,7 @@ export function Clips({
                   })
                 }
               >
-                提交提取{ranges.length ? '（' + ranges.length + '）' : ''}
+                提交提取{exportRanges.length ? '（' + exportRanges.length + '）' : ''}
               </button>
             </div>
           </div>

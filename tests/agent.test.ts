@@ -57,6 +57,9 @@ test('SenseVoice 情绪和声音事件独立落库，局部韵律能识别音量
   const lines = [...Array.from({ length: 12 }, (_, i) => ({ startMs: i * 5000, endMs: i * 5000 + 4000, text: '继续' }))
     .filter((cue) => cue.startMs !== 30_000), ...loud, ...applause].sort((a, b) => a.startMs - b.startMs)
   assert.deepEqual(loud[0].events, ['HAPPY', 'Laughter'])
+  assert.deepEqual(localLines({ text: '看这里。接下句。', tokens: ['看', '这', '里', '。', '接', '下', '句', '。'],
+    timestamps: [.2, .4, .6, 3, 4.2, 4.4, 4.6, 8] }, 10000, 19000).map(({ startMs, endMs, text }) =>
+    [startMs, endMs, text]), [[10200, 10880, '看这里。'], [14200, 14880, '接下句。']])
   assert.deepEqual(applause[0].events, ['Applause'])
   assert.doesNotMatch(formatSubtitles([...loud, ...applause], 'srt'), /<\||Applause|\n2\n/)
   const rms = Array<number>(60).fill(-31)
@@ -536,12 +539,13 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
         ['cheap', 'recall'],
         ['cheap', 'recall'],
         ['cheap', 'summary'],
+        ['cheap', 'editor'],
         ['cheap', 'critic'],
       ],
     )
     const traces = http.summaries.slice(traceStart)
     assert.ok(traces.every((r) => r.strategy === 'semantic-chapter-clipper' && /停在下一独立主题之前/.test(r.instruction)))
-    assert.equal(traces.filter((r) => r.cueStarts.includes(1790100) && r.peakStarts.length).length, 1)
+    assert.equal(traces.filter((r) => r.instruction.startsWith('按时间顺序侦察') && r.cueStarts.includes(1790100) && r.peakStarts.length).length, 1)
     assert.equal(traces.at(-1)?.image, undefined)
     assert.ok(traces.at(-1)?.cueStarts.includes(1800100), '终审应读取候选尾部之后的字幕')
     const findings = (await m.insights(id)).highlights
@@ -610,9 +614,11 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const firstVisualTrace = http.summaries.length
     const [visualJob] = await m.aiSummary({ id: visualId, skill: secondSkill })
     await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'))
-    assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]),
-      [['cheap', 'recall'], ['test-vision', 'critic'], ['test-vision', 'critic']])
-    const [recall, keep, reject] = http.summaries.slice(firstVisualTrace)
+    assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]).sort(),
+      [['cheap', 'recall'], ['cheap', 'editor'], ['cheap', 'editor'], ['test-vision', 'critic'],
+        ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic']].sort())
+    const [recall, revise, reject, keep] = http.summaries.slice(firstVisualTrace).filter((trace, i) => i === 0 || trace.image)
+    assert.ok(revise.image)
     assert.ok(recall.events.includes('SURPRISED'))
     assert.match(keep.image!, /^data:image\/jpeg;base64,\/9j\//)
     assert.match(reject.image!, /^data:image\/jpeg;base64,\/9j\//)
@@ -622,7 +628,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.ok(keep.preferences?.negative.some((item) => item.title === '重复口播' && item.reason === '没有变化'))
     const final = await m.insights(visualId)
     assert.deepEqual(final.highlights.map((h) => [h.title, h.score, h.segments]),
-      [['逆转', 97, [{ startMs: 7750, endMs: 19350 }, { startMs: 41750, endMs: 57350 }]]])
+      [['逆转', 97, [{ startMs: 7850, endMs: 19220 }, { startMs: 41850, endMs: 57220 }]]])
     assert.match(final.highlights[0].reason, /计分条变色/)
     await m.setVisualHighlightReview(false)
     assert.deepEqual((await m.aiCatalog(undefined)).highlightReview, { enabled: false, model: null })

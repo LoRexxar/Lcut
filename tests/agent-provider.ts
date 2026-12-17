@@ -66,11 +66,12 @@ export async function modelEndpoint() {
       )
     } else if (!names.length) {
       const data = JSON.parse(prompt)
-      step = data.candidate ? 'critic' : data.cues ? 'recall' : 'summary'
+      step = data.kept ? 'critic' : data.candidate ? 'editor' : data.cues ? 'recall' : 'summary'
       const image = Array.isArray(content) ? content.find((p: { type: string }) => p.type === 'image_url')?.image_url.url : undefined
       summaries.push({
         strategy: data.strategy,
-        cueStarts: (data.cues ?? []).map((c: { startMs: number }) => c.startMs),
+        cueStarts: (data.cues ?? [...(data.kept ?? []).flatMap((part: { cues: unknown[] }) => part.cues), ...(data.omitted ?? [])])
+          .map((c: { startMs: number }) => c.startMs),
         peakStarts: (data.audioPeaks ?? []).map((p: { startMs: number }) => p.startMs),
         instruction: messages[0].content,
         events: (data.cues ?? []).flatMap((c: { events?: string[] }) => c.events ?? []),
@@ -80,11 +81,23 @@ export async function modelEndpoint() {
       })
       if (step === 'critic') {
         const plain = data.candidate.title === '例行陈述'
-        const refinedSegments = (data.candidate.segments as { startMs: number; endMs: number }[])
-          .map((part, i) => ({ startMs: part.startMs + 100, endMs: part.endMs - (i ? 100 : 200) }))
-        answer = JSON.stringify({ verdict: plain ? 'reject' : 'keep', logicType: plain ? 'plain_narration' : 'contrast_twist',
-          visualNote: image ? '计分条变色，与解说的逆转同步。' : '', refinedSegments: plain ? [] : refinedSegments,
-          score: plain ? 49 : 97, reason: plain ? '只是例行陈述。' : '「跨窗逆转」回收了此前的绝境铺垫。' })
+        const revise = data.candidate.title === '未核实的逆转'
+        const cue = data.kept.flatMap((part: { cues: { id: number; text: string }[] }) => part.cues).at(-1)
+        answer = JSON.stringify({ verdict: plain ? 'reject' : revise ? 'revise' : 'keep',
+          score: plain ? 49 : 97, reason: plain ? '只是例行陈述。' : revise ? '标题需要忠实。' :
+            '「跨窗逆转」回收了此前的绝境铺垫。' + (image ? '计分条变色。' : ''),
+          checks: { opening: !plain, payoff: !plain, title: !revise, continuity: true },
+          changes: revise ? ['改用字幕支持的标题'] : [], evidence: [{ id: cue.id, quote: cue.text }] })
+      } else if (step === 'editor') {
+        const segments = ((data.candidate.segments ?? [data.candidate]) as { startMs: number; endMs: number }[]).map((part) => {
+          const cue = data.cues.find((line: { startMs: number; endMs: number }) =>
+            line.startMs === part.startMs && line.endMs === part.endMs)
+          const ref = { id: cue.id, quote: cue.text }
+          return { from: ref, to: ref }
+        })
+        const title = data.candidate.title === '逆转' && data.cues.some((cue: { text: string }) => cue.text === '铺垫前的条件')
+          && !data.feedback ? '未核实的逆转' : data.candidate.title
+        answer = JSON.stringify({ action: 'edit', title, tags: ['赛事'], segments })
       } else if (step === 'summary') answer = JSON.stringify({ summary: '全场逆转摘要' })
       else {
         const cues = data.cues as { startMs: number; endMs: number; text: string }[]
@@ -93,7 +106,7 @@ export async function modelEndpoint() {
         const plain = cues.find((cue) => cue.text === '例行陈述')
         const ranged = (cue: typeof cues[number]) => ({ startMs: cue.startMs, endMs: cue.endMs })
         const highlights = [
-          ...(climax && setup ? [{ ...highlight, segments: [ranged(setup), ranged(climax)] }] : []),
+          ...(climax && setup ? [{ ...highlight, segments: [ranged(setup), ranged(climax)] }, { title: '缺少时间的候选' }] : []),
           ...(plain ? [{ ...highlight, ...ranged(plain), title: plain.text, score: 89 }] : []),
         ]
         answer = JSON.stringify({ summary: '全场逆转摘要', highlights })

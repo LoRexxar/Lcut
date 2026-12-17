@@ -1,3 +1,5 @@
+import { sourceInput, type Source } from '../source'
+import type { Segment } from '../../../shared/ipc/clips'
 import { denoiseFilter } from '../audio/denoise'
 import type { Denoise } from '../../../shared/ipc/media'
 import type { AsrEngine } from '../../../shared/ipc/agent'
@@ -67,23 +69,37 @@ export function localLines(result: z.infer<typeof localResult>, startMs: number,
     tag ? [tag.startsWith('<|') ? tag : '<|' + tag + '|>'] : []).join('')
   const { text, events } = splitSenseVoice(metadata + result.text)
   if (!text && !events) return []
-  const firstToken = result.timestamps?.[0]
-  const origin = startMs
-  if (firstToken !== undefined && firstToken >= 0 && origin + firstToken * 1000 < endMs)
-    startMs = origin + Math.round(firstToken * 1000)
-  const parts = text.match(/[^。！？!?；;]+[。！？!?；;]*|[。！？!?；;]+/g) ?? [text]
-  if (parts.length < 2 || !result.timestamps?.length || result.tokens?.length !== result.timestamps.length)
-    return [{ startMs, endMs, text, events }]
-  // 仅在标点能对应到真实 token 边界时拆句。
-  const times: number[] = []
-  for (let i = 1; i < result.tokens.length; i++)
-    if (/[。！？!?；;]$/.test(result.tokens[i - 1]))
-      times.push(origin + Math.round(result.timestamps[i] * 1000))
-  if (times.length !== parts.length - 1 || times.some((t, i) => t <= (times[i - 1] ?? startMs) || t >= endMs))
-    return [{ startMs, endMs, text, events }]
-  // 原生标签按识别语段给出，将其记在首句以免拆句后重复计数。
-  return parts.map((s, i) => ({ text: s.trim(), startMs: times[i - 1] ?? startMs, endMs: times[i] ?? endMs,
-    events: i === 0 ? events : undefined }))
+  const { tokens, timestamps } = result
+  const fallback = () => [{ startMs, endMs, text, events }]
+  if (!tokens?.length || tokens.length !== timestamps?.length) return fallback()
+  const spoken = /[\p{L}\p{N}]/u
+  const normalized = (value: string) => value.replace(/[\s▁]/g, '')
+  if (normalized(tokens.join('')) !== normalized(text)) return fallback()
+  const lines: Line[] = []
+  let from = -1, last = -1, pause = 180, phrase = ''
+  for (const [index, token] of tokens.entries()) {
+    const time = startMs + Math.round(timestamps[index] * 1000)
+    const word = token.replaceAll('▁', ' ')
+    if (spoken.test(word) && time >= startMs && time < endMs) {
+      if (last > time) return fallback()
+      const gap = time - last
+      const sentenceEnd = /[。！？!?；;]$/.test(phrase)
+      const clauseEnd = /[，、,:：]$/.test(phrase)
+      if (from >= 0 && (sentenceEnd || gap >= 950 || (gap >= 330 && (clauseEnd || phrase.length >= 30)))) {
+        lines.push({ startMs: from, endMs: Math.min(time, last + pause), text: phrase.trim() })
+        phrase = ''
+        from = -1
+      }
+      if (from < 0) from = time
+      if (gap > 0 && gap <= 450) pause = Math.max(140, Math.min(320, gap + 80))
+      last = time
+    }
+    phrase += word
+  }
+  if (from >= 0) lines.push({ startMs: from, endMs: Math.min(endMs, last + pause), text: phrase.trim() })
+  if (!lines.length) return fallback()
+  lines[0].events = events
+  return lines
 }
 // 每个 24 秒窗口两侧各带 1 秒上下文。SenseVoice 的 token 按绝对时间归属到唯一窗口。
 function ownedTokens(result: z.infer<typeof localResult>, origin: number, start: number, end: number) {
@@ -139,6 +155,36 @@ export class Transcriber {
     private request: (url: string, init?: RequestInit) => Promise<Response>,
     private agent?: AgentSettings,
   ) {}
+  private async recognize(paths: string[], signal: AbortSignal) {
+    const raw = await this.tools.run('sherpa-onnx', [
+      '--sense-voice-model=' + join(this.model.folder, 'model.int8.onnx'),
+      '--tokens=' + join(this.model.folder, 'tokens.txt'),
+      '--sense-voice-language=auto', '--sense-voice-use-itn=true', '--num-threads=2', ...paths,
+    ], 300000, signal)
+    return [...raw.matchAll(/(?:^|\n)(\{\s*"[^\n]*?\})\s*\r?\n----/g)].map((m) => localResult.parse(JSON.parse(m[1])))
+  }
+  async calibrate(source: Source, spans: Segment[], signal: AbortSignal) {
+    if (!(await this.model.status()).ready) return []
+    const root = join(this.dir, 'asr-tmp')
+    await mkdir(root, { recursive: true })
+    const temp = await mkdtemp(join(root, 'cut-'))
+    const input = sourceInput(source)
+    try {
+      const paths: string[] = []
+      for (const [i, span] of spans.entries()) {
+        const path = join(temp, i + '.wav')
+        await this.tools.run('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(span.startMs / 1000),
+          ...input.slice(0, -1), '-i', input.at(-1)!, '-t', String((span.endMs - span.startMs) / 1000),
+          '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', path], 30000, signal)
+        paths.push(path)
+      }
+      const results = await this.recognize(paths, signal)
+      if (results.length !== spans.length) return []
+      return results.map((result, i) => localLines(result, spans[i].startMs, spans[i].endMs))
+    } finally {
+      await rm(temp, { recursive: true, force: true })
+    }
+  }
   async requireReady(engine: AsrEngine) {
     const { cloud, audio } = this.settings.read()
     if (engine === 'offline' && !(await this.model.status()).ready) throw new Error('请先下载离线模型')
@@ -304,22 +350,7 @@ export class Transcriber {
           await writeFile(path, wavBytes(pcm.subarray(r.a, r.b)))
         }
         if (paths.length && engine === 'offline') {
-          const result = await this.tools.run(
-            'sherpa-onnx',
-            [
-              '--sense-voice-model=' + join(this.model.folder, 'model.int8.onnx'),
-              '--tokens=' + join(this.model.folder, 'tokens.txt'),
-              '--sense-voice-language=auto',
-              '--sense-voice-use-itn=true',
-              '--num-threads=2',
-              ...paths,
-            ],
-            300000,
-            signal,
-          )
-          const results = [...result.matchAll(/(?:^|\n)(\{\s*"[^\n]*?\})\s*\r?\n----/g)].map((m) =>
-            localResult.parse(JSON.parse(m[1])),
-          )
+          const results = await this.recognize(paths, signal)
           if (results.length !== ranges.length) throw new Error('离线引擎返回的语段数量不匹配')
           results.forEach((res, i) =>
             out.push(
@@ -400,8 +431,8 @@ export class Transcriber {
           previous.text &&
           following.text &&
           previous.endMs === offset &&
-          following.startMs - offset < 800 &&
-          following.endMs - previous.startMs <= 30000 &&
+          following.startMs - offset < (engine === 'offline' ? 320 : 800) &&
+          following.endMs - previous.startMs <= (engine === 'offline' ? 12000 : 30000) &&
           !/[。！？!?.；;]$/.test(previous.text)
         ) {
           const space = /[a-z0-9]$/i.test(previous.text) && /^[a-z0-9]/i.test(following.text) ? ' ' : ''

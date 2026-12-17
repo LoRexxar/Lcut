@@ -43,6 +43,7 @@ export class MediaServer {
     private tools: SidecarManager,
     private source: (id: number) => Promise<Source | null>,
     private asset?: (id: number) => Source | undefined,
+    private music?: (id: number) => string | undefined,
   ) {}
   async start() {
     await new Promise<void>((resolve, reject) => {
@@ -53,7 +54,7 @@ export class MediaServer {
       })
     })
   }
-  url(id: number, kind: 'assets' | 'recordings' = 'recordings') {
+  url(id: number, kind: 'assets' | 'recordings' | 'music' = 'recordings') {
     return (
       'http://127.0.0.1:' +
       (this.http.address() as AddressInfo).port +
@@ -73,6 +74,16 @@ export class MediaServer {
     res.setHeader('Access-Control-Allow-Origin', '*')
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD' }).end()
+      return
+    }
+    const track = /^\/music\/(\d+)$/.exec(url.pathname)
+    if (track) {
+      const path = this.music?.(Number(track[1]))
+      if (!path) { res.writeHead(404).end(); return }
+      const mime = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
+        '.flac': 'audio/flac', '.ogg': 'audio/ogg', '.opus': 'audio/ogg' }
+      const type = mime[extname(path).toLowerCase() as keyof typeof mime] ?? 'application/octet-stream'
+      await this.localFile(path, type, req, res)
       return
     }
     const match = /^\/(recordings|assets)\/(\d+)$/.exec(url.pathname)
@@ -110,26 +121,7 @@ export class MediaServer {
       return
     }
     if (noise === null && typeof src.path === 'string' && nativeContainer(src.path)) {
-      const file = await open(src.path, 'r')
-      try {
-        const { size } = await file.stat()
-        const range = req.headers.range ? byteRange(req.headers.range, size) : undefined
-        if (req.headers.range && !range) {
-          res.writeHead(416, { 'Content-Range': 'bytes */' + size }).end()
-          return
-        }
-        const headers = {
-          'Content-Type': extname(src.path).toLowerCase() === '.mov' ? 'video/quicktime' : 'video/mp4',
-          'Accept-Ranges': 'bytes',
-          'Content-Length': range ? range.end - range.start + 1 : size,
-          ...(range && { 'Content-Range': 'bytes ' + range.start + '-' + range.end + '/' + size }),
-        }
-        res.writeHead(range ? 206 : 200, headers)
-        if (req.method === 'HEAD' || !size) res.end()
-        else await pipeline(file.createReadStream({ ...range, autoClose: false }), res)
-      } finally {
-        await file.close()
-      }
+      await this.localFile(src.path, extname(src.path).toLowerCase() === '.mov' ? 'video/quicktime' : 'video/mp4', req, res)
       return
     }
     const start = Number(url.searchParams.get('start') ?? 0)
@@ -186,6 +178,28 @@ export class MediaServer {
     proc.stdout.pipe(res, { end: false })
     await proc.done
     res.end()
+  }
+  private async localFile(path: string, type: string, req: IncomingMessage, res: ServerResponse) {
+    const file = await open(path, 'r')
+    try {
+      const { size } = await file.stat()
+      const range = req.headers.range ? byteRange(req.headers.range, size) : undefined
+      if (req.headers.range && !range) {
+        res.writeHead(416, { 'Content-Range': 'bytes */' + size }).end()
+        return
+      }
+      const headers = {
+        'Content-Type': type,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': range ? range.end - range.start + 1 : size,
+        ...(range && { 'Content-Range': 'bytes ' + range.start + '-' + range.end + '/' + size }),
+      }
+      res.writeHead(range ? 206 : 200, headers)
+      if (req.method === 'HEAD' || !size) res.end()
+      else await pipeline(file.createReadStream({ ...range, autoClose: false }), res)
+    } finally {
+      await file.close()
+    }
   }
   async stop() {
     if (!this.http.listening) return
