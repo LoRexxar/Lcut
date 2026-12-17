@@ -11,6 +11,7 @@ import type { SidecarManager } from '../../sidecars/manager'
 import type { Asset, ClipSettings, ExtractInput, Interval, Segment } from '../../../shared/ipc/clips'
 import { formatSubtitles, type Line } from '../asr/subtitles'
 import { musicFilters, subtitleAss, writeBuiltinMusic, type MusicMix } from './effects'
+import { alignExportSubtitle, exportSubtitleText } from './subtitle-boundary'
 
 export type ClipJob = Interval & {
   recordingId: number
@@ -211,7 +212,7 @@ export class Extractor {
           ]
     await mkdir(dirname(job.file), { recursive: true })
     let srt: string | null = null
-    let cues: Line[] | undefined
+    let captions: { cues: Line[]; unaligned: number } | undefined
     let videoMoved = false,
       subtitleMoved = false,
       saved = false
@@ -255,12 +256,12 @@ export class Extractor {
         filters.push(labels.join('') + 'concat=n=' + parts.length + ':v=1:a=' + Number(audio) + '[v]' + (audio ? '[a]' : ''))
         let outputVideo = '[v]'
         if (job.burn) {
-          cues = await this.exportCues(job, src, parts, subtitleOffsets, signal)
-          if (!cues.some(({ text }) => text.trim())) throw new Error('该区间没有可烧录的字幕')
+          captions = await this.exportCues(job, src, parts, subtitleOffsets, signal)
+          if (!captions.cues.length) throw new Error('该区间没有可烧录的字幕')
           const filename = 'lcut-' + randomUUID() + '.ass'
           const file = join(dirname(job.file), filename)
           temporary.push(file)
-          await writeFile(file, '\uFEFF' + subtitleAss(cues, job.burn), 'utf8')
+          await writeFile(file, '\uFEFF' + subtitleAss(captions.cues, job.burn), 'utf8')
           filters.push('[v]ass=filename=' + filename + '[outv]')
           outputVideo = '[outv]'
         }
@@ -309,9 +310,9 @@ export class Extractor {
       const duration = await this.inspect(temp, signal),
         size = (await stat(temp)).size
       if (job.subtitles) {
-        cues ??= await this.exportCues(job, src, parts, subtitleOffsets, signal)
+        captions ??= await this.exportCues(job, src, parts, subtitleOffsets, signal)
         srt = stem + '.srt'
-        await writeFile(stem + '.partial.srt', cues.length ? formatSubtitles(cues, 'srt') : '', 'utf8')
+        await writeFile(stem + '.partial.srt', captions.cues.length ? formatSubtitles(captions.cues, 'srt') : '', 'utf8')
       }
       signal.throwIfAborted()
       await rename(temp, job.file)
@@ -343,6 +344,7 @@ export class Extractor {
           .run(id, job.recordingId, job.title, job.file, duration)
       })()
       saved = true
+      if (captions?.unaligned) return `有 ${captions.unaligned} 条字幕无法核实裁剪处的文字，导出已标注待校对，原字幕已保留。`
     } finally {
       await Promise.all(temporary.map((file) => rm(file, { force: true })))
       if (!saved)
@@ -357,26 +359,35 @@ export class Extractor {
     }
   }
   private async exportCues(job: ClipJob, src: Source, parts: Segment[], offsets: number[], signal: AbortSignal) {
-    const query = this.db.prepare(`SELECT s.start_ms startMs,s.end_ms endMs,coalesce(s.edited_text,s.text) text,
-      s.edited_text IS NOT NULL edited FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
+    const query = this.db.prepare(`SELECT s.start_ms startMs,s.end_ms endMs,coalesce(s.edited_text,s.text) text
+      FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
       WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`)
     const groups = parts.map(({ startMs, endMs }) =>
-      (query.all(job.recordingId, startMs, endMs) as (Line & { edited: boolean })[]).filter((line) => line.text.trim()))
-    const needsTiming = (line: Line & { edited: boolean }, part: Segment) => job.mode === 'accurate' && !line.edited &&
-      line.endMs - line.startMs >= 4500 && (part.startMs - line.startMs > 350 || line.endMs - part.endMs > 350)
+      (query.all(job.recordingId, startMs, endMs) as Line[]).filter((line) => line.text.trim()))
+    const needsTiming = (line: Line, part: Segment) => job.mode === 'accurate' &&
+      (line.endMs - line.startMs >= 4500 || /[。！？!?；;][^\p{L}\p{N}]*[\p{L}\p{N}]/u.test(line.text)) &&
+      (part.startMs - line.startMs > 350 || line.endMs - part.endMs > 350)
     const edges = parts.flatMap((part, i) => groups[i].filter((line) => needsTiming(line, part))
-      .map((line) => ({ line, startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) })))
-    const timed = edges.length && this.calibrate ? await this.calibrate(src, edges, signal).catch(() => { signal.throwIfAborted(); return [] }) : []
-    const replacement = new Map(edges.map(({ line }, i) => [line, timed[i] ?? []] as const))
+      .map((line) => ({ line, span: { startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) } })))
+    const timed = edges.length && this.calibrate ? await this.calibrate(src, edges.map(({ span }) => span), signal)
+      .catch(() => { signal.throwIfAborted(); return [] }) : []
+    let unaligned = 0
+    const replacement = new Map(edges.map(({ line, span }, i) => {
+      const result = alignExportSubtitle(line, span, timed[i] ?? [])
+      if (result?.text && result.endMs > result.startMs) return [line, result] as const
+      unaligned++
+      return [line, { ...span, text: '〔字幕边界待校对〕' }] as const
+    }))
     let offset = 0
-    return parts.flatMap(({ startMs, endMs }, i) => {
+    const cues = parts.flatMap(({ startMs, endMs }, i) => {
       offset = offsets[i] ?? offset
-      const rows = groups[i].flatMap((line) => replacement.get(line) ?? [line])
+      const rows = groups[i].map((line) => replacement.get(line) ?? line)
         .map((line) => ({ startMs: Math.max(line.startMs, startMs) - startMs + offset,
-          endMs: Math.min(line.endMs, endMs) - startMs + offset, text: line.text }))
+          endMs: Math.min(line.endMs, endMs) - startMs + offset, text: exportSubtitleText(line.text) }))
       offset += endMs - startMs
-      return rows.filter((line) => line.endMs > line.startMs)
+      return rows.filter((line) => line.endMs > line.startMs && line.text)
     })
+    return { cues, unaligned }
   }
   list(id: number): Asset[] {
     return this.db

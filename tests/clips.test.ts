@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { openDatabase } from '../src/main/db'
 import { MediaServer } from '../src/main/services/media-server'
 import { Extractor } from '../src/main/services/extractor'
+import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/extractor/subtitle-boundary'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
 import { cuesInWaveRange, isRangeDrag, waveformRange } from '../src/renderer/src/media/waveRange'
@@ -26,6 +27,23 @@ test('波形单击与横向框选分离，反向框选保留所有相交字幕�
   ]
   assert.deepEqual(cuesInWaveRange(cues, range).map(({ id }) => id), [2, 3, 4])
   assert.deepEqual(cuesInWaveRange(cues, { startMs: 7000, endMs: 7500 }), [])
+})
+
+test('导出用听清的边界保留原字和校对字，不从片外恢复半句', () => {
+  const authored = { startMs: 1000, endMs: 6200, text: '订单已生效，第二十号明天出发？别忘了带证件。' }
+  const span = { startMs: 1000, endMs: 4100 }
+  const observed = [{ startMs: 1140, endMs: 3970, text: '订单已生肖，第20号明天出发？。' }]
+  assert.deepEqual(alignExportSubtitle(authored, span, observed), {
+    startMs: 1140, endMs: 3970, text: '订单已生效，第二十号明天出发？',
+  })
+  const edited = { ...authored, text: '订单已确认，第２０号明天出发？。别忘了带证件。' }
+  assert.equal(alignExportSubtitle(edited, span, observed)?.text, '订单已确认，第２０号明天出发？')
+  const tail = { startMs: 4800, endMs: 6200, text: '别忘了带证件。' }
+  assert.equal(alignExportSubtitle(edited, { startMs: 4750, endMs: 6200 }, [tail])?.text, tail.text)
+  assert.equal(alignExportSubtitle(edited, span, []), undefined)
+  const numeric = { ...authored, text: '领取凭证编号为二十，记得带证件。' }
+  assert.equal(alignExportSubtitle(numeric, span, [{ ...observed[0], text: '领取凭证编号为21' }]), undefined)
+  assert.equal(exportSubtitleText('，下一句？。'), '下一句？')
 })
 
 test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出、伴随字幕和精剪回挂', async () => {
@@ -225,9 +243,10 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     ])
     const corrected = db.prepare("SELECT id FROM transcript_segments WHERE text='原识别'").pluck().get() as number
     subtitles.edit(corrected, '用户校对')
+    let timedRecognized = true
     const precise = new Extractor(db, root, tools, async () => silent, async (_source, spans) => {
       assert.deepEqual(spans.map(({ startMs, endMs }) => ({ startMs, endMs })), [{ startMs: 4000, endMs: 6000 }])
-      return [[{ startMs: 4300, endMs: 5100, text: '保留的部分' }]]
+      return timedRecognized ? [[{ startMs: 4300, endMs: 5100, text: '保留的部分' }]] : []
     })
     for (const burn of [undefined, 'outline'] as const) {
       const [cut] = await precise.plan({ recordingId: 1, ranges: [{ title: '边界字幕', startMs: 4000, endMs: 7000 }],
@@ -237,6 +256,12 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
         { startMs: 300, endMs: 1100, text: '保留的部分' }, { startMs: 2300, endMs: 3000, text: '用户校对' },
       ])
     }
+    timedRecognized = false
+    const [uncertain] = await precise.plan({ recordingId: 1, ranges: [{ title: '边界待校对', startMs: 4000, endMs: 7000 }],
+      mode: 'accurate', subtitles: true, burn: 'outline' })
+    assert.match((await precise.run(uncertain, () => {}, signal)) ?? '', /1 条字幕.*待校对/)
+    const fallback = parseSubtitles(await readFile(uncertain.file.replace(/\.mp4$/, '.srt'), 'utf8'))
+    assert.deepEqual(fallback.map(({ text }) => text), ['〔字幕边界待校对〕', '用户校对'])
     await service.attach(1, accurate.clipId, accurate.path)
     const attached = service.list(1)[0]
     assert.equal(attached.source, 'external_refined')
