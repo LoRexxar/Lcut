@@ -61,8 +61,8 @@ export class Extractor {
       .pluck().get(recordingId, range.startMs, range.endMs, segmentJson(range))
     if (existing !== undefined) return Number(existing)
     return Number(this.db.prepare(`
-      INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,segments_json) VALUES(?,'favorite',?,?,?,?)
-    `).run(recordingId, range.title, range.startMs, range.endMs, segmentJson(range)).lastInsertRowid)
+      INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,segments_json,feedback_at) VALUES(?,'favorite',?,?,?,?,?)
+    `).run(recordingId, range.title, range.startMs, range.endMs, segmentJson(range), Date.now()).lastInsertRowid)
   }
 
   favoriteRename(id: number, title: string) {
@@ -259,7 +259,7 @@ export class Extractor {
           .prepare(
             `SELECT max(s.start_ms,?) - ? startMs,min(s.end_ms,?) - ? endMs,
         coalesce(s.edited_text,s.text) text FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
-        WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`,
+        WHERE t.recording_id=? AND t.is_active=1 AND s.text<>'' AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`,
           )
         let offset = 0
         const cues = parts.flatMap(({ startMs, endMs }, i) => {

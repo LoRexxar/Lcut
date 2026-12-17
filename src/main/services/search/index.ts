@@ -189,7 +189,7 @@ export class SubtitleSearch {
       `SELECT ${cueFields},s.transcript_id tid,r.id recordingId,r.title,r.sync_status syncStatus,coalesce(r.streamer_name,'') streamer FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id AND t.is_active=1 JOIN recordings r ON r.id=t.recording_id WHERE s.id=?`,
     )
     const around = this.db.prepare(
-      `SELECT ${cueFields} FROM transcript_segments s WHERE s.transcript_id=? AND s.end_ms>=? AND s.start_ms<=? ORDER BY s.seq`,
+      `SELECT ${cueFields} FROM transcript_segments s WHERE s.transcript_id=? AND s.text<>'' AND s.end_ms>=? AND s.start_ms<=? ORDER BY s.seq`,
     )
     const result: SearchHit[] = []
     const online = new Map<number, boolean>()

@@ -8,7 +8,7 @@ import { z } from 'zod'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { MediaSettings } from './config'
 import type { ModelManager } from './model'
-import { correctText, type Line } from './subtitles'
+import { correctText, splitSenseVoice, type Line } from './subtitles'
 
 // FFmpeg 输出固定为 16 kHz、单声道、16 位 PCM。按实际样本数还原时间。
 function pcmData(wav: Buffer) {
@@ -57,27 +57,33 @@ function speech(pcm: Buffer) {
 }
 const localResult = z.object({
   text: z.string(),
+  emotion: z.string().optional(),
+  event: z.string().optional(),
   tokens: z.array(z.string()).optional(),
   timestamps: z.array(z.number()).optional(),
 })
-function localLines(result: z.infer<typeof localResult>, startMs: number, endMs: number): Line[] {
-  const text = result.text.replace(/<\|[^|]*\|>/g, '').trim()
-  if (!text) return []
+export function localLines(result: z.infer<typeof localResult>, startMs: number, endMs: number): Line[] {
+  const metadata = [result.emotion, result.event].flatMap((tag) =>
+    tag ? [tag.startsWith('<|') ? tag : '<|' + tag + '|>'] : []).join('')
+  const { text, events } = splitSenseVoice(metadata + result.text)
+  if (!text && !events) return []
   const firstToken = result.timestamps?.[0]
   const origin = startMs
   if (firstToken !== undefined && firstToken >= 0 && origin + firstToken * 1000 < endMs)
     startMs = origin + Math.round(firstToken * 1000)
   const parts = text.match(/[^。！？!?；;]+[。！？!?；;]*|[。！？!?；;]+/g) ?? [text]
   if (parts.length < 2 || !result.timestamps?.length || result.tokens?.length !== result.timestamps.length)
-    return [{ startMs, endMs, text }]
+    return [{ startMs, endMs, text, events }]
   // 仅在标点能对应到真实 token 边界时拆句。
   const times: number[] = []
   for (let i = 1; i < result.tokens.length; i++)
     if (/[。！？!?；;]$/.test(result.tokens[i - 1]))
       times.push(origin + Math.round(result.timestamps[i] * 1000))
   if (times.length !== parts.length - 1 || times.some((t, i) => t <= (times[i - 1] ?? startMs) || t >= endMs))
-    return [{ startMs, endMs, text }]
-  return parts.map((s, i) => ({ text: s.trim(), startMs: times[i - 1] ?? startMs, endMs: times[i] ?? endMs }))
+    return [{ startMs, endMs, text, events }]
+  // 原生标签按识别语段给出，将其记在首句以免拆句后重复计数。
+  return parts.map((s, i) => ({ text: s.trim(), startMs: times[i - 1] ?? startMs, endMs: times[i] ?? endMs,
+    events: i === 0 ? events : undefined }))
 }
 // 每个 24 秒窗口两侧各带 1 秒上下文。SenseVoice 的 token 按绝对时间归属到唯一窗口。
 function ownedTokens(result: z.infer<typeof localResult>, origin: number, start: number, end: number) {
@@ -86,13 +92,15 @@ function ownedTokens(result: z.infer<typeof localResult>, origin: number, start:
   const owned = timestamps
     .map((t, i) => ({ t, word: tokens[i] }))
     .filter(({ t }) => origin + t * 1000 >= start && origin + t * 1000 < end)
+  if (!owned.length) return { text: '' }
   if (owned.length === tokens.length) return result
   return {
+    ...result,
     text: owned
       .map((x) => x.word)
       .join('')
       .replaceAll('▁', ' ')
-      .trim(),
+      .trim() + (result.text.match(/<\|[^|]*\|>/g) ?? []).join(''),
     tokens: owned.map((x) => x.word),
     timestamps: owned.map((x) => x.t),
   }
@@ -389,6 +397,8 @@ export class Transcriber {
         if (
           previous &&
           following &&
+          previous.text &&
+          following.text &&
           previous.endMs === offset &&
           following.startMs - offset < 800 &&
           following.endMs - previous.startMs <= 30000 &&
@@ -396,6 +406,7 @@ export class Transcriber {
         ) {
           const space = /[a-z0-9]$/i.test(previous.text) && /^[a-z0-9]/i.test(following.text) ? ' ' : ''
           previous.text += space + following.text
+          if (following.events) previous.events = [...new Set([...(previous.events ?? []), ...following.events])]
           previous.endMs = following.endMs
           out.splice(before, 1)
         }
@@ -403,7 +414,7 @@ export class Transcriber {
       }
       return out
         .map((c) => ({ ...c, text: correctText(c.text, config.hotwords) }))
-        .filter((c) => c.text && c.endMs > c.startMs)
+        .filter((c) => (c.text || c.events?.length) && c.endMs > c.startMs)
         .sort((a, b) => a.startMs - b.startMs)
     } finally {
       await rm(temp, { recursive: true, force: true })

@@ -163,6 +163,7 @@ export const transcriptSegments = sqliteTable(
     endMs: integer('end_ms').notNull(),
     text: text('text').notNull(),
     editedText: text('edited_text'),
+    audioEvents: text('audio_events'),
     confidence: real('confidence'),
   },
   (t) => [
@@ -205,6 +206,7 @@ export const highlights = sqliteTable('highlights', {
   tagsJson: text('tags_json'),
   segmentsJson: text('segments_json'),
   status: text('status').notNull().default('candidate'),
+  feedbackAt: integer('feedback_at'),
 })
 
 export const extractedClips = sqliteTable('extracted_clips', {

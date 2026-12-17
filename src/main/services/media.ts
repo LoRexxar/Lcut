@@ -19,6 +19,7 @@ import { Transcriber } from './asr/transcribe'
 import { SubtitleSearch } from './search'
 import { Vault } from './vault'
 import { AgentSettings } from './agent/runtime'
+import { makeContactSheet } from './agent/contact-sheet'
 import { AgentTools } from './agent/tools'
 import { RecordingInsights } from './agent/insights'
 import { HighlightSkills } from './agent/skills'
@@ -212,7 +213,10 @@ export function createMedia(
       return { path, durationMs: extractor.recording(id).durationMs }
     }, signal)
   }
-  const insights = new RecordingInsights(db, skills, readWaveform)
+  const insights = new RecordingInsights(db, skills, readWaveform, async (id) => {
+    const path = await library.pick(id, false).catch(() => null)
+    return path ? (segments, signal) => makeContactSheet(tools, path, segments, signal) : null
+  })
   const profile = createHash('sha256').update(dataDir).digest('hex').slice(0, 24)
   const cli = new Biliup(join(tools.directory, 'biliup.exe'), join(tmpdir(), 'Lcut-biliup-' + profile))
   const vault = new Vault(store.orm)
@@ -520,6 +524,7 @@ export function createMedia(
     aiLoginAnswer: (v) => aiSettings.answer(v),
     aiLogout: (p) => aiSettings.logout(p),
     aiCatalog: () => aiSettings.catalog(),
+    setVisualHighlightReview: (enabled) => aiSettings.setVisualHighlightReview(enabled),
     aiTestProvider: (provider) => aiSettings.testProvider(provider),
     aiDisableProvider: (input) => aiSettings.disableProvider(input),
     aiChoose: (x) => aiSettings.choose(x),

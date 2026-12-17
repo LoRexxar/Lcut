@@ -1,6 +1,17 @@
 import type { Store } from '../../db'
 import type { Cue } from '../../../shared/ipc/media'
-export type Line = Pick<Cue, 'startMs' | 'endMs' | 'text'>
+export type Line = Pick<Cue, 'startMs' | 'endMs' | 'text'> & { events?: string[] }
+const senseVoiceEvents = new Set(['HAPPY', 'SURPRISED', 'ANGRY', 'SAD', 'FEARFUL', 'DISGUSTED',
+  'Laughter', 'Applause', 'Crying', 'Sobbing', 'Sigh', 'Breath', 'Cough', 'Sneeze'])
+
+export function splitSenseVoice(raw: string) {
+  const events = new Set<string>()
+  const text = raw.replace(/<\|([^|]*)\|>/g, (_, tag: string) => {
+    if (senseVoiceEvents.has(tag)) events.add(tag)
+    return ''
+  }).trim()
+  return { text, events: events.size ? [...events] : undefined }
+}
 const timestamp = /(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{3})/
 function millis(s: string) {
   const m = timestamp.exec(s)
@@ -55,7 +66,7 @@ function stamp(ms: number) {
 }
 export function formatSubtitles(cues: Line[], format: 'srt' | 'txt') {
   return (
-    cues
+    cues.filter((c) => c.text)
       .map((c, i) =>
         format === 'txt'
           ? c.text
@@ -99,7 +110,7 @@ export class Subtitles {
   list(recording: number) {
     return this.db
       .prepare(
-        `SELECT ${cueFields} FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id WHERE t.recording_id=? AND t.is_active=1 ORDER BY s.seq`,
+        `SELECT ${cueFields} FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id WHERE t.recording_id=? AND t.is_active=1 AND s.text<>'' ORDER BY s.seq`,
       )
       .all(recording) as Cue[]
   }
@@ -112,7 +123,8 @@ export class Subtitles {
     this.index(t)
   }
   save(r: number, engine: string, lines: Line[], jobId?: number) {
-    if (!lines.length) throw new Error('未识别到语音')
+    const count = lines.filter((c) => c.text).length
+    if (!count) throw new Error('未识别到语音')
     return this.db.transaction(() => {
       if (jobId && this.db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(jobId)) return
       this.db.prepare('UPDATE transcripts SET is_active=0 WHERE recording_id=? AND is_active=1').run(r)
@@ -124,15 +136,15 @@ export class Subtitles {
           .run(
             r,
             engine,
-            lines.length,
+            count,
             lines.reduce((n, c) => n + c.text.length, 0),
             jobId ?? null,
           ).lastInsertRowid,
       )
       const stmt = this.db.prepare(
-        'INSERT INTO transcript_segments(transcript_id,recording_id,seq,start_ms,end_ms,text) VALUES(?,?,?,?,?,?)',
+        'INSERT INTO transcript_segments(transcript_id,recording_id,seq,start_ms,end_ms,text,audio_events) VALUES(?,?,?,?,?,?,?)',
       )
-      lines.forEach((c, i) => stmt.run(t, r, i, c.startMs, c.endMs, c.text))
+      lines.forEach((c, i) => stmt.run(t, r, i, c.startMs, c.endMs, c.text, c.events?.length ? JSON.stringify(c.events) : null))
       this.db.prepare("UPDATE recordings SET asr_status='ready' WHERE id=?").run(r)
       this.chunk(t, r)
       return t

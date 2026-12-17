@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -25,6 +25,33 @@ test('旧工作台偏好默认自动播放，关闭后重新打开仍生效', as
 
 const migrations = resolve('resources/migrations')
 const filename = () => join(mkdtempSync(join(tmpdir(), 'lcut-core-')), 'lcut.db')
+
+test('0013 旧库升级保留字幕、收藏和外键，新增音频事件为空', async () => {
+  const path = filename(), previous = join(path, '..', '旧迁移')
+  const journal = JSON.parse(await readFile(join(migrations, 'meta', '_journal.json'), 'utf8')) as
+    { entries: { idx: number; tag: string }[] }
+  journal.entries = journal.entries.filter(({ idx }) => idx <= 13)
+  await mkdir(join(previous, 'meta'), { recursive: true })
+  await Promise.all([
+    writeFile(join(previous, 'meta', '_journal.json'), JSON.stringify(journal)),
+    ...journal.entries.map(({ tag }) => copyFile(join(migrations, tag + '.sql'), join(previous, tag + '.sql'))),
+  ])
+  const old = openDatabase(path, previous).sqlite
+  old.exec(`INSERT INTO recordings(id,title) VALUES(1,'旧录像');
+    INSERT INTO transcripts(id,recording_id,engine) VALUES(1,1,'offline');
+    INSERT INTO transcript_segments(transcript_id,recording_id,seq,start_ms,end_ms,text) VALUES(1,1,0,0,1000,'旧字幕');
+    INSERT INTO highlights(id,recording_id,title,start_ms,end_ms,source) VALUES(1,1,'旧收藏',0,1000,'favorite');
+    INSERT INTO extracted_clips(recording_id,highlight_id,title,start_ms,end_ms,video_path) VALUES(1,1,'旧导出',0,1000,'导出.mp4');`)
+  old.close()
+  const upgraded = openDatabase(path, migrations).sqlite
+  try {
+    assert.deepEqual(upgraded.prepare('SELECT text,audio_events FROM transcript_segments').get(), { text: '旧字幕', audio_events: null })
+    assert.deepEqual(upgraded.prepare('SELECT title,feedback_at FROM highlights').get(), { title: '旧收藏', feedback_at: null })
+    assert.deepEqual(upgraded.pragma('foreign_key_check'), [])
+    upgraded.exec('DELETE FROM highlights WHERE id=1')
+    assert.equal(upgraded.prepare('SELECT highlight_id FROM extracted_clips').pluck().get(), null)
+  } finally { upgraded.close() }
+})
 
 test('迁移、中文分词和向量索引随字幕写入、编辑及级联删除', () => {
   const { sqlite } = openDatabase(filename(), migrations)

@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Pause, Play, RotateCcw, RotateCw, Star } from 'lucide-react'
 import { segmentsOf, type Segment, type Interval, type Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
 import { useSpacePlayback } from './useSpacePlayback'
 import { streamPlayback } from './remux'
+import { focusTimeline, sourceToVirtual, virtualToSource } from './focusTimeline'
 
 export const preciseTime = (ms: number) => time(ms) + '.' + String(Math.floor(ms) % 1000).padStart(3, '0')
+const focusTime = (ms: number) => preciseTime(ms).replace(/^00:/, '')
 export type PlayTarget = { ms: number; autoplay?: boolean; segments?: Segment[] }
 type Props = {
   info: Playback
@@ -19,9 +21,13 @@ type Props = {
   spacePlayback?: boolean
   onFavorite?: () => void
   mark?: (edge: 'startMs' | 'endMs') => void
+  focusSegments?: Segment[]
+  focused?: boolean
+  toggleFocus?: () => void
 }
 
-export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite }: Props) {
+export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite,
+  focusSegments, focused, toggleFocus }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
@@ -30,9 +36,13 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
     [error, setError] = useState('')
   const [step, setStep] = useState<{ owner: PlayTarget; index: number; ms: number; autoplay: boolean }>()
   const current = step?.owner === target ? step : undefined
-  const index = current?.index ?? 0
   const parts = target.segments
-  const positionMs = current?.ms ?? parts?.[0]?.startMs ?? target.ms
+  const positionMs = current?.ms ?? target.ms
+  const index = current?.index ?? (parts ? Math.max(0, parts.findLastIndex((part) => part.startMs <= positionMs)) : 0)
+  const focus = useMemo(() => focused && focusSegments?.length ? focusTimeline(focusSegments) : undefined, [focused, focusSegments])
+  const duration = focus?.totalDurationMs ?? info.durationMs
+  const elapsed = focus ? sourceToVirtual(focus, now, parts === focusSegments ? index : undefined) : now
+  const display = drag ?? elapsed
   const finished = useRef(false)
   const lastRate = useRef(rate)
   useEffect(() => {
@@ -55,11 +65,14 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
     const start = Math.min(positionMs / 1000, Math.max(0, (info.durationMs - 1) / 1000))
     const controller = new AbortController()
     setError('')
-    finished.current = false
-    const autoplay = current?.autoplay ?? target.autoplay ?? resume.current
+    const atEnd = !!parts?.length && index === parts.length - 1 && positionMs >= parts[index].endMs
+    finished.current = atEnd
+    const autoplay = !atEnd && (current?.autoplay ?? target.autoplay ?? resume.current)
+    resume.current = autoplay
     v.pause()
     const ready = () => {
       if (controller.signal.aborted) return
+      setTime(Math.round(v.currentTime * 1000))
       v.playbackRate = lastRate.current
       if (autoplay) void v.play().catch((e) => {
         if (!controller.signal.aborted && e.name !== 'AbortError') setError(String(e))
@@ -87,14 +100,13 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
       else v.addEventListener('loadedmetadata', position, { once: true, signal: controller.signal })
     }
     return () => {
-      resume.current = !v.paused
       controller.abort()
       if (info.remux) {
         v.removeAttribute('src')
         v.load()
       }
     }
-  }, [info, target, current])
+  }, [info, target, current, index, parts, positionMs, setTime])
   useEffect(() => {
     const video = ref.current
     const part = parts?.[index]
@@ -114,6 +126,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
         if (next) setStep({ owner: target, index: index + 1, ms: next.startMs, autoplay: true })
         else {
           finished.current = true
+          resume.current = false
           video.currentTime = part.endMs / 1000
         }
       }
@@ -128,16 +141,27 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
   const toggle = () => {
     const video = ref.current
     if (!video) return
-    if (!video.paused) video.pause()
+    if (!video.paused) {
+      resume.current = false
+      video.pause()
+    }
     else if (finished.current && parts?.length) {
       setStep({ owner: target, index: 0, ms: parts[0].startMs, autoplay: true })
-    } else void video.play().catch((error) => setError(String(error)))
+    } else {
+      resume.current = true
+      void video.play().catch((error) => { resume.current = false; setError(String(error)) })
+    }
   }
   useSpacePlayback(!!spacePlayback && !!info.url, toggle)
   const jump = (n: number) => {
+    if (focus) {
+      const { index, ms } = virtualToSource(focus, n)
+      setStep({ owner: target, index, ms, autoplay: resume.current })
+      return
+    }
     const ms = Math.min(info.durationMs, Math.max(0, n))
     const at = parts?.findIndex((s) => s.startMs <= ms && ms < s.endMs) ?? -1
-    if (at >= 0) setStep({ owner: target, index: at, ms, autoplay: !ref.current?.paused })
+    if (at >= 0) setStep({ owner: target, index: at, ms, autoplay: resume.current })
     else seek(ms)
   }
   const marker = (r: Interval, i: number, kind: 'range' | 'highlight' | 'selection') => segmentsOf(r).map((part, j) => (
@@ -162,6 +186,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
             aria-label="录像预览"
             onPlay={() => setPlaying(true)}
             onPause={() => setPlaying(false)}
+            onEnded={() => { if (!parts?.length) resume.current = false }}
             onTimeUpdate={(e) => {
               const ms = Math.round(e.currentTarget.currentTime * 1000)
               setTime(ms)
@@ -177,31 +202,42 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
       </div>
       {error && <p role="alert">{error}</p>}
       <div className="transport">
-        <strong>{preciseTime(drag ?? now)}</strong>
-        <small> / {time(info.durationMs)}</small>
+        <div className="transport-clock">
+          <span><strong>{focus ? focusTime(display) : preciseTime(display)}</strong>
+            <small> / {focus ? focusTime(duration) : time(duration)}</small></span>
+          {focus && <small>原片 {time(drag === undefined ? now : virtualToSource(focus, drag).ms)}</small>}
+          {focusSegments?.length && <div className="transport-focus">
+            {focus && <small>仅看高光区间（共 {focusSegments.length} 段）</small>}
+            <button type="button" onClick={toggleFocus}>{focus ? '切回完整时间轴' : '聚焦高光区间'}</button>
+          </div>}
+        </div>
         <div className="clip-track">
-          {highlights.map((h, i) => marker(h, i, 'highlight'))}
-          {ranges.map((r, i) => marker(r, i, 'range'))}
-          {marker(clip, -1, 'selection')}
+          {focus ? focus.parts.map((part) => <i key={part.index} className="focus-part"
+            title={preciseTime(part.startMs) + ' – ' + preciseTime(part.endMs)}
+            style={{ left: (part.virtualStartMs / duration) * 100 + '%',
+              width: ((part.virtualEndMs - part.virtualStartMs) / duration) * 100 + '%' }} />) : <>
+            {highlights.map((h, i) => marker(h, i, 'highlight'))}
+            {ranges.map((r, i) => marker(r, i, 'range'))}
+            {marker(clip, -1, 'selection')}
+          </>}
         </div>
         <input
           type="range"
           className="scrub"
-          style={{ '--played': ((drag ?? now) / info.durationMs) * 100 + '%' } as CSSProperties}
+          style={{ '--played': (duration ? display / duration * 100 : 0) + '%' } as CSSProperties}
           aria-label="播放位置"
           min={0}
-          max={info.durationMs}
+          max={duration}
           step={1}
-          value={drag ?? now}
+          value={display}
           onChange={(e) => setDrag(Number(e.target.value))}
           onPointerUp={(e) => {
             jump(Number(e.currentTarget.value))
             setDrag(undefined)
           }}
-          onKeyUp={(e) => {
-            jump(Number(e.currentTarget.value))
-            setDrag(undefined)
-          }}
+          onPointerCancel={() => setDrag(undefined)}
+          onBlur={() => setDrag(undefined)}
+          onKeyUp={() => { if (drag !== undefined) jump(drag); setDrag(undefined) }}
           disabled={!info.url}
         />
         <div className="transport-actions">
@@ -213,10 +249,10 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
           >
             {playing ? <Pause size={15} /> : <Play size={15} />}
           </button>
-          <button disabled={!info.url} aria-label="后退5秒" onClick={() => jump(now - 5000)}>
+          <button disabled={!info.url} aria-label="后退5秒" onClick={() => jump(elapsed - 5000)}>
             <RotateCcw size={14} /> 5s
           </button>
-          <button disabled={!info.url} aria-label="前进5秒" onClick={() => jump(now + 5000)}>
+          <button disabled={!info.url} aria-label="前进5秒" onClick={() => jump(elapsed + 5000)}>
             <RotateCw size={14} /> 5s
           </button>
           <select aria-label="播放倍速" value={rate} onChange={(e) => setRate(+e.target.value)}>

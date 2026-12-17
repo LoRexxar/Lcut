@@ -8,7 +8,8 @@ import { openDatabase } from '../src/main/db'
 import { JobQueue } from '../src/main/services/queue'
 import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
-import { Subtitles } from '../src/main/services/asr/subtitles'
+import { formatSubtitles, Subtitles } from '../src/main/services/asr/subtitles'
+import { localLines } from '../src/main/services/asr/transcribe'
 import { modelEndpoint } from './agent-provider'
 import { audioEmptyMessage, readyModels } from '../src/renderer/src/media/modelChoices'
 import type { Catalog } from '../src/shared/ipc/agent'
@@ -16,13 +17,14 @@ import type { DirectoryPriority, DuplicateGroup, LibraryGroup } from '../src/sha
 import { autoHighlightSkills } from '../src/main/services/library/groups'
 import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
-import { analysisWindows, energyPeaks, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
+import { analysisWindows, energyPeaks, extractProsodySignals, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
+import { contactSheetTimes, makeContactSheet } from '../src/main/services/agent/contact-sheet'
 
 test('模型选择仅列出适合当前用途的已授权模型，授权状态更新立即生效', () => {
   const models = [
-    { provider: 'openai', id: 'gpt-audio', name: 'GPT Audio', ready: true, audio: true, reasoning: false },
-    { provider: 'google', id: 'gemini-pro', name: 'Gemini Pro', ready: false, audio: true, reasoning: true },
-    { provider: 'anthropic', id: 'claude', name: 'Claude', ready: true, audio: false, reasoning: true },
+    { provider: 'openai', id: 'gpt-audio', name: 'GPT Audio', ready: true, audio: true, vision: false, reasoning: false },
+    { provider: 'google', id: 'gemini-pro', name: 'Gemini Pro', ready: false, audio: true, vision: true, reasoning: true },
+    { provider: 'anthropic', id: 'claude', name: 'Claude', ready: true, audio: false, vision: true, reasoning: true },
   ]
   assert.deepEqual(readyModels(models, 'chat').map((m) => m.id), ['claude'])
   assert.deepEqual(readyModels(models, 'background').map((m) => m.id), ['claude'])
@@ -31,7 +33,8 @@ test('模型选择仅列出适合当前用途的已授权模型，授权状态�
   assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gemini-pro', 'gpt-audio'])
   models[0].ready = models[1].ready = false
   assert.deepEqual(readyModels(models, 'audio'), [])
-  const catalog: Catalog = { models, selection: { chat: null, background: null, audio: null }, thinking: 'off', providers: [] }
+  const catalog: Catalog = { models, selection: { chat: null, background: null, audio: null }, thinking: 'off', providers: [],
+    highlightReview: { enabled: true, model: null } }
   assert.match(audioEmptyMessage(catalog), /配置提供商授权/)
   catalog.providers.push({ id: 'anthropic', name: 'Anthropic', ready: true, disabled: false, signedIn: false, local: false, oauth: false })
   assert.match(audioEmptyMessage(catalog), /当前已授权的大模型暂不支持原生音频输入/)
@@ -45,6 +48,35 @@ test('模型选择仅列出适合当前用途的已授权模型，授权状态�
   assert.equal(audioFormat({ provider: 'dashscope', api: 'openai-completions', id: 'qwen3-omni-flash' }), 'openai')
   assert.equal(audioFormat({ provider: 'custom', api: 'openai-completions', id: 'sound', input: ['text', 'audio'] }), 'openai')
   assert.equal(audioFormat({ provider: 'openrouter', api: 'openai-completions', id: 'qwen3-omni-flash' }), undefined)
+})
+
+test('SenseVoice 情绪和声音事件独立落库，局部韵律能识别音量与语速突增', () => {
+  const loud = localLines({ text: '<|zh|><|HAPPY|><|Laughter|><|withitn|><|Speech|>这下真的把整个比赛局势彻底逆转回来了！' },
+    30_000, 35_000)
+  const applause = localLines({ text: '<|en|><|NEUTRAL|>', event: '<|Applause|>' }, 35_000, 36_000)
+  const lines = [...Array.from({ length: 12 }, (_, i) => ({ startMs: i * 5000, endMs: i * 5000 + 4000, text: '继续' }))
+    .filter((cue) => cue.startMs !== 30_000), ...loud, ...applause].sort((a, b) => a.startMs - b.startMs)
+  assert.deepEqual(loud[0].events, ['HAPPY', 'Laughter'])
+  assert.deepEqual(applause[0].events, ['Applause'])
+  assert.doesNotMatch(formatSubtitles([...loud, ...applause], 'srt'), /<\||Applause|\n2\n/)
+  const rms = Array<number>(60).fill(-31)
+  rms[31] = -12
+  const signals = extractProsodySignals({ durationMs: 60_000, rms, peak: rms }, lines)
+  assert.deepEqual(signals.filter((item) => item.type === 'local_surge'),
+    [{ type: 'local_surge', startMs: 31_000, endMs: 32_000, dbAboveBaseline: 19 }])
+  assert.ok(signals.some((item) => item.type === 'pace_surge' && item.startMs === 30_000))
+  assert.deepEqual(signals.find((item) => item.type === 'emotion_event'),
+    { type: 'emotion_event', startMs: 30_000, endMs: 36_000, events: ['HAPPY', 'Laughter', 'Applause'] })
+  const { sqlite } = openDatabase(':memory:', resolve('resources/migrations'))
+  try {
+    sqlite.exec("INSERT INTO recordings(id,title) VALUES(1,'声音事件验收')")
+    const subtitles = new Subtitles(sqlite, () => {})
+    subtitles.save(1, 'offline', [...loud, ...applause])
+    assert.deepEqual(sqlite.prepare('SELECT audio_events FROM transcript_segments ORDER BY seq').pluck().all(),
+      ['["HAPPY","Laughter"]', '["Applause"]'])
+    assert.deepEqual(subtitles.list(1).map((cue) => cue.text), [loud[0].text])
+    assert.equal(formatSubtitles(subtitles.list(1), 'txt'), loud[0].text + '\n')
+  } finally { sqlite.close() }
 })
 
 test('原生 Skill 发现按自定义、pi、内置取舍并持久化默认策略', async () => {
@@ -189,7 +221,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
           fixture: {
             baseUrl: http.url,
             api: 'openai-completions',
-            models: [{ id: 'chat' }, { id: 'cheap' }, { id: 'test-audio', input: ['text', 'audio'] }],
+            models: [{ id: 'chat' }, { id: 'cheap' }, { id: 'test-vision', input: ['text', 'image'] },
+              { id: 'test-audio', input: ['text', 'audio'] }],
           },
           'fixture-expired': {
             baseUrl: http.url, api: 'openai-completions', models: [{ id: 'chat' }],
@@ -234,7 +267,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
         .filter((x) => x.provider === 'fixture' && x.ready)
         .map((x) => x.id)
         .sort(),
-      ['chat', 'cheap', 'test-audio'],
+      ['chat', 'cheap', 'test-audio', 'test-vision'],
     )
     for (const [role, id] of [
       ['chat', 'chat'],
@@ -481,7 +514,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     new Subtitles(db, () => {}).save(
       id,
       'imported',
-      [0, 1750000, 1790000, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + (t === 1750000 ? 20000 : 6900), text: t === 1790000 ? '跨窗逆转' : '逆转' })),
+      [0, 1750000, 1790000, 1800000, 3600000].map((t) => ({ startMs: t + 100, endMs: t + (t === 1750000 ? 20000 : 6900),
+        text: t === 1790000 ? '跨窗逆转' : t === 1750000 ? '绝境铺垫' : '逆转' })),
     )
     const rms = Array(1200).fill(-64)
     const durationMs = 3610000
@@ -498,16 +532,18 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.deepEqual(
       http.calls.slice(before).map((c) => [c.model, c.step]),
       [
-        ['cheap', 'map'],
-        ['cheap', 'map'],
-        ['cheap', 'map'],
-        ['cheap', 'reduce'],
+        ['cheap', 'recall'],
+        ['cheap', 'recall'],
+        ['cheap', 'recall'],
+        ['cheap', 'summary'],
+        ['cheap', 'critic'],
       ],
     )
     const traces = http.summaries.slice(traceStart)
-    assert.ok(traces.every((r) => r.strategy === 'semantic-chapter-clipper' &&
-      /叙事完整度/.test(r.instruction) && /停在下一独立主题之前/.test(r.instruction)))
-    assert.equal(traces.filter((r) => r.cueStarts.includes(1790100) && r.peakStarts.length).length, 2)
+    assert.ok(traces.every((r) => r.strategy === 'semantic-chapter-clipper' && /停在下一独立主题之前/.test(r.instruction)))
+    assert.equal(traces.filter((r) => r.cueStarts.includes(1790100) && r.peakStarts.length).length, 1)
+    assert.equal(traces.at(-1)?.image, undefined)
+    assert.ok(traces.at(-1)?.cueStarts.includes(1800100), '终审应读取候选尾部之后的字幕')
     const findings = (await m.insights(id)).highlights
     assert.deepEqual(findings.filter((h) => h.startMs < 1790100 && h.endMs > 1796900).map((h) => [h.score, h.source]), [[97, 'ai_auto']])
     const multi = findings.find((h) => h.segments?.length === 2)!
@@ -535,13 +571,70 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await wait(() => queue.list().some((j) => j.id === rerun && j.status === 'succeeded'))
     assert.deepEqual((await m.insights(id)).highlights.filter((h) => h.skillName === secondSkill), game)
     assert.deepEqual((await m.allHighlights({ skill: secondSkill })).items.map((h) => h.id).sort(), game.map((h) => h.id).sort())
+
+    const file = join(videos, '画面终审.mp4')
+    await tools.run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=8:d=82',
+      '-f', 'lavfi', '-i', 'sine=duration=82', '-c:v', 'libx264', '-preset', 'ultrafast',
+      '-c:a', 'aac', file])
+    const visualId = Number(db.prepare("INSERT INTO recordings(title,duration_ms) VALUES('画面终审',82000)").run().lastInsertRowid)
+    db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,?,?)')
+      .run(visualId, local, '画面终审.mp4')
+    const segments = [{ startMs: 8000, endMs: 19000 }, { startMs: 42000, endMs: 57000 }]
+    const sheet = await makeContactSheet(tools, file, segments)
+    assert.ok(sheet)
+    assert.deepEqual(sheet.times, contactSheetTimes(segments))
+    assert.deepEqual(sheet.times, [9444, 12333, 15222, 18111, 44000, 46888, 49777, 52666, 55555])
+    const jpeg = Buffer.from(sheet.image.data, 'base64')
+    assert.ok(jpeg.length > 5000 && jpeg.length <= 180_000)
+    assert.equal(jpeg.readUInt16BE(0), 0xffd8)
+    const sheetPath = join(root, '九宫格.jpg')
+    await writeFile(sheetPath, jpeg)
+    assert.match(await tools.run('ffprobe', ['-v', 'error', '-show_entries', 'stream=width,height',
+      '-of', 'csv=p=0', sheetPath]), /960,540/)
+    assert.equal(await makeContactSheet(tools, join(root, '离线.mp4'), segments), null)
+
+    new Subtitles(db, () => {}).save(visualId, 'offline', [
+      { startMs: 3000, endMs: 7100, text: '铺垫前的条件' },
+      { ...segments[0], text: '绝境铺垫' },
+      { ...segments[1], text: '跨窗逆转', events: ['SURPRISED', 'Laughter'] },
+      { startMs: 58000, endMs: 60000, text: '终审应读到的赛后反应' },
+      { startMs: 61000, endMs: 81000, text: '例行陈述' },
+    ])
+    const feedback = Number(db.prepare(`INSERT INTO highlights(recording_id,title,start_ms,end_ms,source,reason)
+      VALUES(?,'重复口播',61000,81000,'ai_auto','没有变化')`).run(visualId).lastInsertRowid)
+    await m.markHighlight({ id: feedback, status: 'dismissed' })
+    await m.favoriteSave({ recordingId: visualId, range: { title: '绝境操作', startMs: 8200, endMs: 18000 } })
+    await m.aiChoose({ role: 'chat', model: { provider: 'fixture', id: 'test-vision' } })
+    assert.deepEqual((await m.aiCatalog(undefined)).highlightReview, { enabled: true, model: { provider: 'fixture', id: 'test-vision' } })
+    const firstVisualCall = http.calls.length
+    const firstVisualTrace = http.summaries.length
+    const [visualJob] = await m.aiSummary({ id: visualId, skill: secondSkill })
+    await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'))
+    assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]),
+      [['cheap', 'recall'], ['test-vision', 'critic'], ['test-vision', 'critic']])
+    const [recall, keep, reject] = http.summaries.slice(firstVisualTrace)
+    assert.ok(recall.events.includes('SURPRISED'))
+    assert.match(keep.image!, /^data:image\/jpeg;base64,\/9j\//)
+    assert.match(reject.image!, /^data:image\/jpeg;base64,\/9j\//)
+    assert.equal(keep.times?.length, 9)
+    assert.ok(keep.cueStarts.includes(3000) && keep.cueStarts.includes(58000))
+    assert.ok(keep.preferences?.positive.includes('绝境操作'))
+    assert.ok(keep.preferences?.negative.some((item) => item.title === '重复口播' && item.reason === '没有变化'))
+    const final = await m.insights(visualId)
+    assert.deepEqual(final.highlights.map((h) => [h.title, h.score, h.segments]),
+      [['逆转', 97, [{ startMs: 7750, endMs: 19350 }, { startMs: 41750, endMs: 57350 }]]])
+    assert.match(final.highlights[0].reason, /计分条变色/)
+    await m.setVisualHighlightReview(false)
+    assert.deepEqual((await m.aiCatalog(undefined)).highlightReview, { enabled: false, model: null })
+    assert.equal((await m.aiSettings(undefined)).visualHighlightReview, false)
+
     await other.aiDelete(s.id)
     assert.equal((await m.aiList(undefined)).length, 0)
     assert.equal((await m.aiDrafts(undefined)).length, 1)
     console.log(
       '自动扫描 → pi 音频大模型转写 → 摘要；四轮工具调用、重开会话、确认导出字节',
       (await stat(clip.path)).size,
-      '；长字幕三次 Map、一次 Reduce',
+      '；长字幕分窗召回、摘要归并、视觉与纯文本终审',
     )
   } finally {
     await queue.stop()

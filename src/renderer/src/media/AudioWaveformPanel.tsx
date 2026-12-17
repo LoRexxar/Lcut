@@ -1,11 +1,12 @@
 import { useEffect, useEffectEvent, useMemo, useState } from 'react'
 import { AudioLines, ChevronDown, ChevronUp, X } from 'lucide-react'
 import { Segments } from '../ui'
-import type { Playback } from '../../../shared/ipc/clips'
+import { segmentsOf, type Playback, type Segment } from '../../../shared/ipc/clips'
 import type { Waveform as Envelope } from '../../../shared/ipc/media'
 import { Waveform, waveformRegions, type WaveMark, type WaveMode } from './Waveform'
 import { media, useActions } from './common'
 import type { WaveRange } from './waveRange'
+import { focusTimeline, sliceWaveformForSegments, sourceToVirtual, splitFocusRange, virtualToSource } from './focusTimeline'
 
 export function useAudioPreview(info: Playback | undefined, resumeAtCurrent: () => void) {
   const [threshold, setThreshold] = useState(-35)
@@ -36,7 +37,7 @@ export function useAudioPreview(info: Playback | undefined, resumeAtCurrent: () 
   }
 }
 
-export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range, onRangeChange, compact = false, onSelectVoice }: {
+export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range, onRangeChange, compact = false, onSelectVoice, focusSegments }: {
   recordingId: number
   now: number
   marks: WaveMark[]
@@ -46,6 +47,7 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range
   onRangeChange: (range: WaveRange | null) => void
   compact?: boolean
   onSelectVoice?: (startMs: number, endMs: number) => void
+  focusSegments?: Segment[]
 }) {
   const [data, setData] = useState<Envelope>()
   const [error, setError] = useState('')
@@ -78,15 +80,33 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range
   }, [recordingId, online])
 
   const { threshold, setThreshold } = audio
-  const duration = data?.durationMs ?? 0
-  const buckets = data?.rms.length ?? 1
+  const focus = useMemo(() => focusSegments?.length ? focusTimeline(focusSegments) : undefined, [focusSegments])
+  const sliced = useMemo(() => data && focusSegments?.length ? sliceWaveformForSegments(data, focusSegments) : undefined, [data, focusSegments])
+  const shown = sliced?.envelope ?? data
+  const duration = shown?.durationMs ?? 0
+  const virtualNow = focus ? sourceToVirtual(focus, now) : now
+  const buckets = shown?.rms.length || 1
   const timeAt = (bucket: number) => Math.round(bucket * duration / buckets)
-  const regions = useMemo(() => data ? waveformRegions(data.rms, threshold) : [], [data, threshold])
+  const sourceMs = (ms: number) => focus ? virtualToSource(focus, ms).ms : ms
+  const seekAt = (ms: number) => seek(sourceMs(ms))
+  const regions = useMemo(() => shown ? waveformRegions(shown.rms, threshold) : [], [shown, threshold])
   const voice = regions.filter((r) => r.voice)
   const percent = Math.round(100 * voice.reduce((n, r) => n + r.until - r.from, 0) / buckets)
-  const jumpVoice = voice.find((r) => timeAt(r.from) > now + 5)
-  const jumpBackground = regions.find((r) => !r.voice && timeAt(r.from) > now + 5)
-  const currentVoice = voice.find((r) => timeAt(r.until) > now)
+  const jumpVoice = voice.find((r) => timeAt(r.from) > virtualNow + 5)
+  const jumpBackground = regions.find((r) => !r.voice && timeAt(r.from) > virtualNow + 5)
+  const currentVoice = voice.find((r) => timeAt(r.until) > virtualNow)
+  const project = <T extends Segment>(item: T) => focus ? focus.parts.flatMap((part) => {
+    const start = Math.max(part.startMs, item.startMs), end = Math.min(part.endMs, item.endMs)
+    const offset = part.virtualStartMs - part.startMs
+    return end > start ? [{ ...item, startMs: start + offset, endMs: end + offset }] : []
+  }) : [item]
+  const projectedRange = range && segmentsOf(range).flatMap(project)
+  const displayedRange = projectedRange?.length ? { startMs: projectedRange[0].startMs, endMs: projectedRange.at(-1)!.endMs } : null
+  const selectRange = (picked: WaveRange) => {
+    if (!focus) { onRangeChange(picked); return }
+    const segments = splitFocusRange(focus, picked.startMs, picked.endMs)
+    if (segments.length) onRangeChange({ startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs, segments })
+  }
   const changeThreshold = (value: number) => {
     const db = Math.round(Math.max(-60, Math.min(-5, value)))
     setThreshold(db)
@@ -128,9 +148,10 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range
       </div>
     </header>
     {open && <>
-      {data && online ? (
-        <Waveform data={data} threshold={threshold} mode={mode} now={now} marks={marks} seek={seek}
-          range={range} onRangeChange={onRangeChange} />
+      {shown && online ? (
+        <Waveform data={shown} threshold={threshold} mode={mode} now={virtualNow} marks={marks.flatMap(project)} seek={seekAt}
+          range={displayedRange} onRangeChange={selectRange} breaks={sliced?.breaks}
+          sourceAt={focus ? sourceMs : undefined} axisStartMs={focus?.parts.length === 1 ? focus.parts[0].startMs : 0} />
       ) : <p role={error ? 'alert' : 'status'} className="waveform-placeholder">
         {!online ? '连接原片后可查看音量波形' : error || '正在分析原始音轨，完成后会缓存波形'}
       </p>}
@@ -141,11 +162,16 @@ export function AudioWaveformPanel({ recordingId, now, marks, seek, audio, range
         </div>}
         <div className="waveform-actions buttons">
           <button className="sm" disabled={!online || !jumpVoice}
-            onClick={() => jumpVoice && seek(timeAt(jumpVoice.from))}>下一段说话</button>
+            onClick={() => jumpVoice && seekAt(timeAt(jumpVoice.from))}>下一段说话</button>
           <button className="sm" disabled={!online || !jumpBackground}
-            onClick={() => jumpBackground && seek(timeAt(jumpBackground.from))}>下一段背景音</button>
+            onClick={() => jumpBackground && seekAt(timeAt(jumpBackground.from))}>下一段背景音</button>
           {onSelectVoice && <button className="sm wave-select" disabled={!online || !currentVoice}
-            onClick={() => currentVoice && onSelectVoice(timeAt(currentVoice.from), timeAt(currentVoice.until))}>当前说话段设为区间</button>}
+            onClick={() => {
+              if (!currentVoice) return
+              const start = timeAt(currentVoice.from), end = timeAt(currentVoice.until)
+              const part = focus ? splitFocusRange(focus, start, end).find((item) => item.endMs > now) : { startMs: start, endMs: end }
+              if (part) onSelectVoice(part.startMs, part.endMs)
+            }}>当前说话段设为区间</button>}
           <button className="sm ghost" disabled={busy || !online || !audio.playback?.audioCodec}
             onClick={() => void act(async () => {
               const job = await media('asr', { id: recordingId, denoise: { enabled: true, thresholdDb: threshold } })

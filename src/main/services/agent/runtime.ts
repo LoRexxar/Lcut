@@ -15,6 +15,7 @@ const defaults: Saved = {
   autoAsr: 'offline',
   defaultAsr: 'offline',
   autoSummary: false,
+  visualHighlightReview: true,
 }
 
 export class AgentSettings {
@@ -31,6 +32,7 @@ export class AgentSettings {
     return {
       ...previous,
       defaultAsr: previous.defaultAsr ?? (previous.autoAsr === 'off' ? 'offline' : previous.autoAsr),
+      visualHighlightReview: previous.visualHighlightReview ?? true,
     }
   }
   asrPriority(): AsrPriority {
@@ -65,7 +67,8 @@ export class AgentSettings {
   save(input: Params<'aiSaveSettings'>) {
     this.loading = undefined
     const old = this.read(),
-      next: Saved = { ...input, defaultAsr: input.autoAsr === 'off' ? old.defaultAsr : input.autoAsr }
+      next: Saved = { ...input, defaultAsr: input.autoAsr === 'off' ? old.defaultAsr : input.autoAsr,
+        visualHighlightReview: input.visualHighlightReview ?? old.visualHighlightReview }
     this.db.transaction(() => {
       for (const role of ['chat', 'background'] as const) {
         const { key, model, baseUrl } = input[role]
@@ -79,6 +82,11 @@ export class AgentSettings {
         .run(JSON.stringify(next))
     })()
   }
+  setVisualHighlightReview(enabled: boolean) {
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('agent',?)")
+      .run(JSON.stringify({ ...this.read(), visualHighlightReview: enabled }))
+  }
+
   private loading?: ReturnType<AgentSettings['load']>
   private async load() {
     const { ModelRuntime, ModelRegistry, getAgentDir } = await import('@earendil-works/pi-coding-agent')
@@ -240,6 +248,7 @@ export class AgentSettings {
       reasoning: !!m.reasoning,
       ready: !disabled.has(m.provider) && available.has(m.provider + '\n' + m.id),
       audio: format(m) !== undefined,
+      vision: m.input.includes('image'),
     }))
     for (const preset of presets.filter((p) => !registry.find(p.provider, p.id)))
       models.push({
@@ -249,6 +258,7 @@ export class AgentSettings {
         reasoning: false,
         ready: !disabled.has('openai') && runtime.hasConfiguredAuth('openai'),
         audio: true,
+        vision: false,
       })
     const providers = runtime.getProviders().map((p) => ({
       id: p.id,
@@ -259,7 +269,10 @@ export class AgentSettings {
       ready: !disabled.has(p.id) && runtime.hasConfiguredAuth(p.id),
       local: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + p.id),
     }))
-    return { ...prefs, models, providers }
+    const enabled = this.read().visualHighlightReview
+    const visual = await this.visualReviewModel()
+    const model = visual ? { provider: visual.model.provider, id: visual.model.id } : null
+    return { ...prefs, models, providers, highlightReview: { enabled, model } }
   }
   private loginFlow?: {
     view: ProviderLogin
@@ -379,13 +392,15 @@ export class AgentSettings {
       this.vault.remove(k)
     }
   }
-  private async resolve(role: Role | 'audio') {
+  private async resolve(role: Role | 'audio', requireEnabledSelection = false) {
     const { registry, runtime, findModel, format } = await this.models(),
       { selection, thinking } = this.prefs()
     const disabled = this.disabledProviders()
     const selected = selection[role] ?? (role === 'background' ? selection.chat : null)
     if (role === 'audio' && selected && disabled.has(selected.provider))
       throw new Error('所选音频模型的提供商已停用，请在设置中重新选择有效的音频模型')
+    if (requireEnabledSelection && selected && disabled.has(selected.provider))
+      throw new Error('所选模型的提供商已停用')
     const active = selected && !disabled.has(selected.provider) ? selected : null
     const model = active
       ? findModel(active.provider, active.id, role === 'audio')
@@ -396,6 +411,16 @@ export class AgentSettings {
       throw new Error('请选择有效且已授权的音频模型，或配置独立语音服务')
     if (!model) throw new Error('请在设置中选择已授权的模型')
     return { model, runtime, thinking, format }
+  }
+  async visualReviewModel() {
+    if (!this.read().visualHighlightReview) return null
+    for (const role of ['background', 'chat'] as const) {
+      // 所选模型失效时，继续尝试另一用途的已授权模型。
+      const resolved = await this.resolve(role, true).catch(() => undefined)
+      if (resolved?.model.input.includes('image') && resolved.runtime.hasConfiguredAuth(resolved.model.provider))
+        return { role, model: resolved.model }
+    }
+    return null
   }
   async audioSelection() {
     const selection = this.prefs().selection.audio

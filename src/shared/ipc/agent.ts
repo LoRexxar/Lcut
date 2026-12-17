@@ -135,11 +135,13 @@ const session = z.uuid()
 export const engineMode = z.enum(['off', ...asrEngine.options])
 const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().min(1).max(500) })
 export type ModelChoice = z.infer<typeof choice>
+export type HighlightReviewConfig = { enabled: boolean; model: ModelChoice | null }
 export type Catalog = {
-  models: (ModelChoice & { name: string; ready: boolean; audio: boolean; reasoning: boolean })[]
+  models: (ModelChoice & { name: string; ready: boolean; audio: boolean; vision: boolean; reasoning: boolean })[]
   providers: { id: string; name: string; ready: boolean; disabled: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
   selection: Record<'chat' | 'background' | 'audio', ModelChoice | null>
   thinking: 'off' | 'low' | 'medium' | 'high'
+  highlightReview: HighlightReviewConfig
 }
 export type ProviderLogin = {
   provider: string
@@ -161,6 +163,7 @@ export type SkillInfo = {
 export type SkillCatalog = { selected: string; enabled: string[]; skills: SkillInfo[] }
 export const agentInputs = {
   aiCatalog: z.undefined(),
+  setVisualHighlightReview: z.boolean(),
   aiLogin: z.string().min(1).max(160),
   aiLoginState: z.undefined(),
   aiLoginOpen: z.undefined(),
@@ -193,6 +196,7 @@ export const agentInputs = {
     background: endpoint,
     autoAsr: engineMode,
     autoSummary: z.boolean(),
+    visualHighlightReview: z.boolean().optional(),
   }),
   aiDrafts: z.undefined(),
   aiList: z.undefined(),
@@ -226,6 +230,7 @@ export type AiSettings = {
   autoAsr: z.infer<typeof engineMode>
   defaultAsr: AsrEngine
   autoSummary: boolean
+  visualHighlightReview: boolean
   executionMode: z.infer<typeof aiExecutionMode>
 }
 export type HighlightFilter = NonNullable<z.infer<typeof agentInputs.allHighlights>>
@@ -239,6 +244,7 @@ export interface AgentResults {
   aiLoginCancel: void
   aiLogout: void
   aiCatalog: Catalog
+  setVisualHighlightReview: void
   aiChoose: void
   aiProviderKey: void
   aiTestProvider: ProviderTest

@@ -38,7 +38,8 @@ test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及�
     INSERT INTO recordings(id,title) VALUES(1,'旧录像');
     INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(1,2,'旧录像.mp4');
   `)
-  new Subtitles(old, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 600, text: '升级保留字幕' }])
+  old.exec(`INSERT INTO transcripts(id,recording_id,engine,segment_count,word_count) VALUES(1,1,'imported',1,6);
+    INSERT INTO transcript_segments(transcript_id,recording_id,seq,start_ms,end_ms,text) VALUES(1,1,0,0,600,'升级保留字幕');`)
   old.close()
   journal.entries.push(v15)
   await Promise.all([

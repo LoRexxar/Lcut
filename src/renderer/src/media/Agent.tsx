@@ -27,6 +27,8 @@ import { HighlightSkillPreferences } from './HighlightSkills'
 
 export function AgentPreferences() {
   const modelCatalog = useModelCatalog()
+  const review = modelCatalog.catalog?.highlightReview
+  const { act, busy } = useActions()
   return (
     <div className="media-stack">
       <section className="panel media-box media-stack">
@@ -35,6 +37,20 @@ export function AgentPreferences() {
           <ModelPicker role="chat" label="主对话模型" {...modelCatalog} />
           <ModelPicker role="background" label="后台摘要模型" {...modelCatalog} />
         </div>
+        <label className="agent-visual-review">
+          <input type="checkbox" role="switch" checked={review?.enabled ?? true} disabled={busy || !review}
+            onChange={(event) => {
+              const enabled = event.target.checked
+              void act(async () => {
+                await media('setVisualHighlightReview', enabled)
+                await modelCatalog.reload()
+              })
+            }} />
+          VLM 九宫格画面复核
+        </label>
+        {review && <small role="status">{!review.enabled ? '已关闭 · 使用多阶段文本与韵律终审'
+          : review.model ? '已就绪 · 使用 ' + review.model.provider + '/' + review.model.id + ' 抽帧复核候选高光'
+            : '当前模型未就绪或暂不支持图像输入，将使用多阶段文本与韵律终审'}</small>}
       </section>
       <ProviderAccess {...modelCatalog} />
       <HighlightSkillPreferences />

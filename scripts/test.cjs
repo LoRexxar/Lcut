@@ -11,6 +11,7 @@ const result = spawnSync(
     'tests/core.test.ts',
     'tests/media.test.ts',
     'tests/clips.test.ts',
+    'tests/focus-timeline.test.ts',
     'tests/sync.test.ts',
     'tests/agent.test.ts',
     'tests/publish.test.ts',

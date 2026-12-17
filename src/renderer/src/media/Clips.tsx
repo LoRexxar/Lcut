@@ -7,7 +7,8 @@ import type { Cue } from '../../../shared/ipc/media'
 import type { Favorite, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
-import { segmentsOf } from '../../../shared/ipc/clips'
+import { segmentsOf, type Segment } from '../../../shared/ipc/clips'
+import { sourceToVirtual, virtualToSource } from './focusTimeline'
 import { RangeSummary } from './RangeSummary'
 import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { cuesInWaveRange, type WaveRange } from './waveRange'
@@ -74,6 +75,8 @@ export function Clips({
   const [now, setNow] = useState(startMs),
     [target, seek] = useState<PlayTarget>(() => initialRange ? { ms: startMs, segments: segmentsOf(initialRange), autoplay } : { ms: startMs }),
     [draft, setDraft] = useState<Interval>({ title: '', startMs, endMs: startMs })
+  const [focusSegments, setFocusSegments] = useState<Segment[] | undefined>(() => target.segments)
+  const [focused, setFocused] = useState(true)
   const [waveRange, setWaveRange] = useState<WaveRange | null>(null)
   const visibleCues = useMemo(() => waveRange ? cuesInWaveRange(cues, waveRange) : cues, [cues, waveRange])
   const [ranges, setRanges] = useState<Interval[]>([]),
@@ -103,7 +106,7 @@ export function Clips({
     .filter((range) => range.recordingId === recordingId), [jobs, recordingId])
   const replicaRevision = changedJobs(jobs, ['pull', 'sync'])
   useEffect(() => {
-    if (!active) seek({ ms: now })
+    if (!active) seek({ ms: now, segments: target.segments, autoplay: false })
   }, [active])
   useEffect(() => {
     if (!active) return
@@ -150,15 +153,35 @@ export function Clips({
     setNow(ms)
     seek({ ms, autoplay: play })
   }
+  const jumpFocused = (ms: number, play?: boolean) => {
+    if (!focused || !focusSegments) { jump(ms, play); return }
+    const position = virtualToSource(focusSegments, sourceToVirtual(focusSegments, ms)).ms
+    setNow(position)
+    seek({ ms: position, segments: focusSegments, autoplay: play })
+  }
+  const toggleFocus = () => {
+    if (!focusSegments) return
+    setWaveRange(null)
+    if (!focused && target.segments !== focusSegments) {
+      const ms = virtualToSource(focusSegments, sourceToVirtual(focusSegments, now)).ms
+      setNow(ms)
+      seek({ ms, segments: focusSegments })
+    }
+    setFocused(!focused)
+  }
   const playRange = (range: Interval, play = autoplay) => {
+    const segments = segmentsOf(range)
     setNow(range.startMs)
-    seek({ ms: range.startMs, segments: segmentsOf(range), autoplay: play })
+    setFocusSegments(segments)
+    setFocused(true)
+    setWaveRange(null)
+    seek({ ms: range.startMs, segments, autoplay: play })
   }
   const playFavorite = (f: Favorite) => f.recordingId === recordingId ? playRange(f) : openRecording(f.recordingId, f)
-  const audio = useAudioPreview(info, () => jump(now))
+  const audio = useAudioPreview(info, () => jumpFocused(now))
   const apply = (range: Interval) => {
     setDraft(range)
-    jump(range.startMs)
+    jumpFocused(range.startMs)
   }
   const refreshFavorites = async () => setFavorites(await media('favorites', undefined))
   const favorite = (range: Interval) => void act(async () => {
@@ -211,6 +234,9 @@ export function Clips({
                   spacePlayback={active}
                   info={audio.playback}
                   target={target}
+                  focusSegments={focusSegments}
+                  focused={focused}
+                  toggleFocus={toggleFocus}
                   now={now}
                   setTime={setNow}
                   seek={jump}
@@ -267,9 +293,9 @@ export function Clips({
                     apply={apply}
                     busy={busy}
                     now={now}
-                    seek={(ms) => jump(ms, autoplay)}
+                    seek={(ms) => jumpFocused(ms, autoplay)}
                     select={(c, edge) => {
-                      jump(edge === 'startMs' ? c.startMs : c.endMs)
+                      jumpFocused(edge === 'startMs' ? c.startMs : c.endMs)
                       setDraft({
                         ...draft, segments: undefined,
                         [edge]: c[edge],
@@ -330,7 +356,8 @@ export function Clips({
                 )}
               </div>
             </div>
-            {active && <AudioWaveformPanel compact recordingId={recordingId} now={now} seek={jump} audio={audio}
+            {active && <AudioWaveformPanel compact recordingId={recordingId} now={now} seek={jumpFocused} audio={audio}
+              focusSegments={focused ? focusSegments : undefined}
               range={waveRange}
               onRangeChange={(range) => {
                 setPreselect(undefined)

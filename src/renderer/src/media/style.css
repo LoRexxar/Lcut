@@ -488,6 +488,9 @@ legend {
 .transport small {
   font-size: 11px;
 }
+.transport-clock, .transport-focus { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.transport-focus { margin-left: auto; }
+.transport .transport-focus button { min-height: 23px; height: 23px; border-radius: 999px; }
 .transport .buttons {
   gap: 5px;
 }
@@ -523,6 +526,8 @@ legend {
 .clip-track .highlight {
   background: var(--warn);
 }
+.clip-track .focus-part { height: 100%; background: var(--warn); }
+.clip-track .focus-part + .focus-part { border-left: 2px solid var(--paper); }
 .scrub {
   display: block;
   width: 100%;

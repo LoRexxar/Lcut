@@ -106,6 +106,7 @@
 .waveform-guides i { position: absolute; inset-inline: 0; border-top: 1px solid var(--wave-grid); }
 .waveform-guides .waveform-baseline { border-color: var(--wave-baseline); }
 .waveform-guides .waveform-tick { inset: 0 auto 0 auto; border-left: 1px solid var(--wave-grid); border-top: 0; }
+.waveform-break { position: absolute; z-index: 1; inset-block: 0; border-left: 1px dashed var(--wave-head); pointer-events: none; }
 .waveform-mark { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--wave-selection); }
 .waveform-mark.queued { top: auto; bottom: 7px; height: 7px; background: var(--wave-queue); border-top: 1px solid var(--accent); }
 .waveform-mark:is(.favorite,.highlight) { top: auto; height: 4px; background: var(--wave-highlight); border-radius: 4px 4px 0 0; }

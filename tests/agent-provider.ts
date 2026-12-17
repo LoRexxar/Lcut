@@ -4,7 +4,8 @@ import type { AddressInfo } from 'node:net'
 
 export async function modelEndpoint() {
   const calls: { model: string; tools: string[]; step: string }[] = []
-  const summaries: { strategy: string; cueStarts: number[]; peakStarts: number[]; instruction: string }[] = []
+  const summaries: { strategy: string; cueStarts: number[]; peakStarts: number[]; instruction: string;
+    events: string[]; image?: string; times?: string[]; preferences?: { positive: string[]; negative: { title: string; reason: string }[] } }[] = []
   const server = createServer(async (req, res) => {
     const body: Buffer[] = []
     for await (const part of req) body.push(part)
@@ -65,23 +66,38 @@ export async function modelEndpoint() {
       )
     } else if (!names.length) {
       const data = JSON.parse(prompt)
-      step = data.cues ? 'map' : 'reduce'
+      step = data.candidate ? 'critic' : data.cues ? 'recall' : 'summary'
+      const image = Array.isArray(content) ? content.find((p: { type: string }) => p.type === 'image_url')?.image_url.url : undefined
       summaries.push({
         strategy: data.strategy,
         cueStarts: (data.cues ?? []).map((c: { startMs: number }) => c.startMs),
         peakStarts: (data.audioPeaks ?? []).map((p: { startMs: number }) => p.startMs),
         instruction: messages[0].content,
+        events: (data.cues ?? []).flatMap((c: { events?: string[] }) => c.events ?? []),
+        image,
+        times: data.frames?.times,
+        preferences: data.preferenceMemory,
       })
-      const cue = data.cues?.find((c: { text: string }) => c.text === '跨窗逆转') ?? data.cues?.[0]
-      const setup = data.cues?.find((c: { startMs: number }) => c.startMs === 1750100)
-      const h = cue
-        ? setup && cue !== setup
-          ? { title: highlight.title, tags: highlight.tags, score: highlight.score, reason: highlight.reason,
-              segments: [setup, cue].map(({ startMs, endMs }) => ({ startMs, endMs })) }
-          : { ...highlight, startMs: cue.startMs, endMs: cue.endMs }
-        : data.parts.flatMap((p: { highlights: unknown[] }) => p.highlights).find(Boolean)
-      const adjusted = step === 'reduce' && h ? { ...h, startMs: h.startMs + 100, endMs: h.endMs - 100, score: 97 } : h
-      answer = JSON.stringify({ summary: step === 'map' ? '分段关键事件' : '全场逆转摘要', highlights: adjusted ? [adjusted] : [] })
+      if (step === 'critic') {
+        const plain = data.candidate.title === '例行陈述'
+        const refinedSegments = (data.candidate.segments as { startMs: number; endMs: number }[])
+          .map((part, i) => ({ startMs: part.startMs + 100, endMs: part.endMs - (i ? 100 : 200) }))
+        answer = JSON.stringify({ verdict: plain ? 'reject' : 'keep', logicType: plain ? 'plain_narration' : 'contrast_twist',
+          visualNote: image ? '计分条变色，与解说的逆转同步。' : '', refinedSegments: plain ? [] : refinedSegments,
+          score: plain ? 49 : 97, reason: plain ? '只是例行陈述。' : '「跨窗逆转」回收了此前的绝境铺垫。' })
+      } else if (step === 'summary') answer = JSON.stringify({ summary: '全场逆转摘要' })
+      else {
+        const cues = data.cues as { startMs: number; endMs: number; text: string }[]
+        const climax = cues.find((cue) => cue.text === '跨窗逆转')
+        const setup = cues.find((cue) => cue.text === '绝境铺垫')
+        const plain = cues.find((cue) => cue.text === '例行陈述')
+        const ranged = (cue: typeof cues[number]) => ({ startMs: cue.startMs, endMs: cue.endMs })
+        const highlights = [
+          ...(climax && setup ? [{ ...highlight, segments: [ranged(setup), ranged(climax)] }] : []),
+          ...(plain ? [{ ...highlight, ...ranged(plain), title: plain.text, score: 89 }] : []),
+        ]
+        answer = JSON.stringify({ summary: '全场逆转摘要', highlights })
+      }
     } else if (prompt === '停止测试') {
       step = 'abort'
     } else {

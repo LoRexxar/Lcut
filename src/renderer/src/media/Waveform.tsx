@@ -24,7 +24,7 @@ export function waveformRegions(rms: number[], threshold: number) {
   return regions
 }
 
-export function Waveform({ data, threshold, mode, now, marks, seek, range, onRangeChange }: {
+export function Waveform({ data, threshold, mode, now, marks, seek, range, onRangeChange, breaks, sourceAt, axisStartMs = 0 }: {
   data: Envelope
   threshold: number
   mode: WaveMode
@@ -33,6 +33,9 @@ export function Waveform({ data, threshold, mode, now, marks, seek, range, onRan
   seek: (ms: number) => void
   range: WaveRange | null
   onRangeChange: (range: WaveRange) => void
+  breaks?: number[]
+  sourceAt?: (ms: number) => number
+  axisStartMs?: number
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [box, setBox] = useState({ width: 0, height: 0 })
@@ -131,9 +134,11 @@ export function Waveform({ data, threshold, mode, now, marks, seek, range, onRan
             style={{ left: fraction(startMs) * 100 + '%', width: (fraction(endMs) - fraction(startMs)) * 100 + '%' }} />
         ))}
       </div>
+      {breaks?.map((ratio) => <i key={ratio} className="waveform-break"
+        style={{ left: ratio * 100 + '%' }} aria-hidden="true" />)}
       <canvas ref={canvas} tabIndex={0} role="slider" aria-label="音量波形播放位置"
         aria-valuemin={0} aria-valuemax={data.durationMs} aria-valuenow={Math.round(fraction(now) * data.durationMs)}
-        aria-valuetext={time(now)}
+        aria-valuetext={sourceAt ? '高光 ' + waveTime(now) + '，原片 ' + waveTime(sourceAt(now)) : time(now)}
         aria-description="单击定位，拖动框选时间，Esc 清除框选"
         className={preview ? 'is-selecting' : undefined}
         onKeyDown={(event) => {
@@ -189,14 +194,15 @@ export function Waveform({ data, threshold, mode, now, marks, seek, range, onRan
       {preview ? <output className="waveform-tooltip waveform-range-tooltip"
         style={{ left: 'clamp(7.5rem, ' + fraction((preview.startMs + preview.endMs) / 2) * 100 + '%, 100% - 7.5rem)' }}>
         {waveRangeLabel(preview)} · {((preview.endMs - preview.startMs) / 1000).toFixed(1)} 秒
-      </output> : hover !== undefined && (
-        <output className="waveform-tooltip" style={{ left: 12 + fraction(hover) * 76 + '%' }}>
-          {time(hover)} · {data.rms[Math.min(data.rms.length - 1, Math.floor(fraction(hover) * data.rms.length))].toFixed(1)} dBFS
+      </output> : hover !== undefined && data.rms.length > 0 && (
+        <output className="waveform-tooltip" style={{ left: 'clamp(8rem, ' + fraction(hover) * 100 + '%, 100% - 8rem)' }}>
+          {sourceAt ? '片段 ' + waveTime(hover) + ' · 原片 ' + waveTime(sourceAt(hover)) : time(hover)}
+          {' · '}{data.rms[Math.min(data.rms.length - 1, Math.floor(fraction(hover) * data.rms.length))].toFixed(1)} dBFS
         </output>
       )}
     </div>
     <div className="waveform-axis" aria-hidden="true">
-      {[0, .25, .5, .75, 1].map((f) => <small key={f}>{time(data.durationMs * f)}</small>)}
+      {[0, .25, .5, .75, 1].map((f) => <small key={f}>{sourceAt ? waveTime(axisStartMs + data.durationMs * f) : time(data.durationMs * f)}</small>)}
     </div>
   </div>
 }
