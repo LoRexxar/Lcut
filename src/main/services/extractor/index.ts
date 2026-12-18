@@ -10,14 +10,17 @@ import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { Asset, ClipSettings, ExtractInput, Interval, Segment } from '../../../shared/ipc/clips'
 import { formatSubtitles, type Line } from '../asr/subtitles'
-import { musicFilters, subtitleAss, writeBuiltinMusic, type MusicMix } from './effects'
-import { alignExportSubtitle, exportSubtitleText } from './subtitle-boundary'
+import { audioConcat, audioInputs, musicFilters, pickMoment, soundtracks, subtitleAss, type MusicMix } from './effects'
+import { exportSubtitleText } from './subtitle-boundary'
+import { ClipCaptionStore, type ReviewClipCaptions } from './clip-caption-store'
+import type { MusicMood } from './caption-review'
 
 export type ClipJob = Interval & {
   recordingId: number
   mode: ExtractInput['mode']
   subtitles: boolean
   burn?: ExtractInput['burn']
+  subtitleReview?: boolean
   music?: MusicMix
   file: string
 }
@@ -25,14 +28,16 @@ export type ClipJob = Interval & {
 export class Extractor {
   private encoder?: Promise<string>
   private readonly music = new Map<number, string>()
-  private builtinMusic?: Promise<string>
+  private readonly captions: ClipCaptionStore
   constructor(
     private db: Store['sqlite'],
     private dataDir: string,
     private tools: SidecarManager,
     private source: (id: number) => Promise<Source | null>,
-    private calibrate?: (source: Source, spans: Segment[], signal: AbortSignal) => Promise<Line[][]>,
-  ) {}
+    calibrate?: (source: Source, spans: Segment[], signal: AbortSignal) => Promise<Line[][]>,
+    polish?: ReviewClipCaptions,
+    hotwords?: () => string,
+  ) { this.captions = new ClipCaptionStore(db, calibrate, polish, hotwords) }
 
   private overrides(): Partial<ClipSettings> {
     const row = this.db.prepare("SELECT value FROM media_settings WHERE key='clips'").pluck().get() as
@@ -41,9 +46,9 @@ export class Extractor {
     return row ? JSON.parse(row) : {}
   }
   settings(): ClipSettings {
-    return { directory: join(this.dataDir, 'clips'), editor: '', ...this.overrides() }
+    return { directory: join(this.dataDir, 'clips'), editor: '', autoPolish: true, ...this.overrides() }
   }
-  preference(key: keyof ClipSettings, value: string) {
+  preference(key: 'directory' | 'editor', value: string) {
     const prefs = this.overrides()
     if (value) prefs[key] = value
     else delete prefs[key]
@@ -52,6 +57,35 @@ export class Extractor {
       .run(JSON.stringify(prefs))
     return this.settings()
   }
+  autoPolish(enabled: boolean) {
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('clips',?)")
+      .run(JSON.stringify({ ...this.overrides(), autoPolish: enabled }))
+    return this.settings()
+  }
+
+  async captionDraft(id: number, range: Interval, polish: boolean, signal: AbortSignal) {
+    const parts = segmentsOf(range)
+    if (!polish) return this.captions.peek(id, parts)
+    const src = await this.source(id)
+    if (!src) return this.captions.peek(id, parts)
+    return this.captions.prepare(id, src, parts, this.settings().autoPolish, signal)
+  }
+
+  async polishFindings(id: number, findings: Interval[], signal: AbortSignal) {
+    if (!this.settings().autoPolish) return
+    let unavailable = 0
+    for (const finding of findings) {
+      signal.throwIfAborted()
+      try {
+        if ((await this.captionDraft(id, finding, true, signal)).state !== 'reviewed') unavailable++
+      } catch {
+        signal.throwIfAborted()
+        unavailable++
+      }
+    }
+    if (unavailable) return `${unavailable} 条高光未能应用模型精校，保留高光和本地字幕。`
+  }
+
   favorites() {
     const rows = this.db.prepare(`
       SELECT h.id,h.recording_id recordingId,r.title recordingTitle,h.title,h.start_ms startMs,h.end_ms endMs,h.segments_json segmentsJson
@@ -93,19 +127,10 @@ export class Extractor {
     return row
   }
   musicPath(id: number) { return this.music.get(id) }
-  async selectMusic(file?: string) {
-    if (!file) {
-      file = await (this.builtinMusic ??= (async () => {
-        const directory = join(this.dataDir, 'music')
-        await mkdir(directory, { recursive: true })
-        const path = join(directory, 'light-walk.wav')
-        await writeBuiltinMusic(path)
-        return path
-      })().catch((error) => {
-        this.builtinMusic = undefined
-        throw error
-      }))
-    } else {
+  private soundtrack(mood: MusicMood) { return join(dirname(this.tools.directory), 'music', soundtracks[mood].file) }
+  async selectMusic(file?: string, mood: MusicMood = 'comic') {
+    if (!file) file = this.soundtrack(mood)
+    else {
       const stream = await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
         '-show_entries', 'stream=index', '-of', 'csv=p=0', file])
       if (!stream.trim()) throw new Error('请选择含有音轨的本地音频')
@@ -121,10 +146,8 @@ export class Extractor {
     const directory = input.directory || this.settings().directory
     if (!isAbsolute(directory)) throw new Error('导出目录必须是绝对路径')
     const original = sourceExtension(path)
-    const musicPath = input.music && this.musicPath(input.music.track)
-    if (input.music && !musicPath) throw new Error('请重新选择配乐文件')
-    const music = input.music && musicPath ? { volume: input.music.volume, fade: input.music.fade, duck: input.music.duck, path: musicPath } : undefined
-    const mode = input.burn || music ? 'accurate' : input.mode
+    const music = input.music && this.musicOptions(input.music)
+    const mode = input.burn || music || input.subtitleReview && input.subtitles ? 'accurate' : input.mode
     let ext = '.mp4'
     if (mode === 'lossless') {
       if (original === '.mov') ext = '.mov'
@@ -162,6 +185,7 @@ export class Extractor {
         mode,
         subtitles: input.subtitles,
         burn: input.burn,
+        subtitleReview: input.subtitleReview,
         music,
         file: join(directory, '片段-' + name + '-' + randomUUID() + ext),
       }
@@ -212,7 +236,7 @@ export class Extractor {
           ]
     await mkdir(dirname(job.file), { recursive: true })
     let srt: string | null = null
-    let captions: { cues: Line[]; unaligned: number } | undefined
+    let captions: Awaited<ReturnType<ClipCaptionStore['prepare']>> | undefined
     let videoMoved = false,
       subtitleMoved = false,
       saved = false
@@ -238,12 +262,12 @@ export class Extractor {
       await task.done
     }
     try {
+      if (job.mode === 'accurate' && (job.burn || job.subtitles || job.music?.smart))
+        captions = await this.captions.prepare(job.recordingId, src, parts, !!job.subtitleReview && this.settings().autoPolish, signal)
       if (job.mode === 'accurate' && (parts.length > 1 || job.burn || job.music)) {
-        const audio = (await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
-          '-show_entries', 'stream=index', '-of', 'csv=p=0', ...input], 30000, signal)).trim() !== ''
+        const audio = await this.hasAudio(src, signal)
         const filters: string[] = [], labels: string[] = []
-        const inputs = parts.flatMap((part) => ['-ss', String(part.startMs / 1000),
-          '-t', String((part.endMs - part.startMs) / 1000 + .5), '-threads', '2', ...sourceArgs])
+        const inputs = audioInputs(sourceArgs, parts)
         for (const [i, part] of parts.entries()) {
           const length = (part.endMs - part.startMs) / 1000
           filters.push(`[${i}:V:0]trim=duration=${length},setpts=PTS-STARTPTS[v${i}]`)
@@ -256,18 +280,20 @@ export class Extractor {
         filters.push(labels.join('') + 'concat=n=' + parts.length + ':v=1:a=' + Number(audio) + '[v]' + (audio ? '[a]' : ''))
         let outputVideo = '[v]'
         if (job.burn) {
-          captions = await this.exportCues(job, src, parts, subtitleOffsets, signal)
-          if (!captions.cues.length) throw new Error('该区间没有可烧录的字幕')
+          if (!captions?.cues.length) throw new Error('该区间没有可烧录的字幕')
+          const size = JSON.parse(await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+            '-show_entries', 'stream=width,height', '-of', 'json', ...input], 30000, signal)).streams[0]
           const filename = 'lcut-' + randomUUID() + '.ass'
           const file = join(dirname(job.file), filename)
           temporary.push(file)
-          await writeFile(file, '\uFEFF' + subtitleAss(captions.cues, job.burn), 'utf8')
+          await writeFile(file, '\uFEFF' + subtitleAss(captions.cues, job.burn, size?.width, size?.height), 'utf8')
           filters.push('[v]ass=filename=' + filename + '[outv]')
           outputVideo = '[outv]'
         }
         if (job.music) {
-          inputs.push('-stream_loop', '-1', '-t', String(seconds), '-i', job.music.path)
-          filters.push(...musicFilters(parts.length, seconds, job.music, audio))
+          const mix = this.chooseMix(job.music, parts, seconds * 1000, captions)
+          inputs.push('-stream_loop', '-1', '-t', String(seconds), '-i', mix.path)
+          filters.push(...musicFilters(parts.length, seconds, mix, audio))
         }
         await encode([...inputs, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
           '-map', outputVideo, ...(job.music ? ['-map', '[outa]'] : audio ? ['-map', '[a]'] : []),
@@ -310,9 +336,9 @@ export class Extractor {
       const duration = await this.inspect(temp, signal),
         size = (await stat(temp)).size
       if (job.subtitles) {
-        captions ??= await this.exportCues(job, src, parts, subtitleOffsets, signal)
+        const cues = captions?.cues ?? this.losslessCues(job, parts, subtitleOffsets)
         srt = stem + '.srt'
-        await writeFile(stem + '.partial.srt', captions.cues.length ? formatSubtitles(captions.cues, 'srt') : '', 'utf8')
+        await writeFile(stem + '.partial.srt', cues.length ? formatSubtitles(cues, 'srt') : '', 'utf8')
       }
       signal.throwIfAborted()
       await rename(temp, job.file)
@@ -344,7 +370,10 @@ export class Extractor {
           .run(id, job.recordingId, job.title, job.file, duration)
       })()
       saved = true
-      if (captions?.unaligned) return `有 ${captions.unaligned} 条字幕无法核实裁剪处的文字，导出已标注待校对，原字幕已保留。`
+      const warnings = []
+      if (captions?.unaligned) warnings.push(`有 ${captions.unaligned} 条字幕无法核实裁剪处的文字，导出已标注待校对，原字幕已保留。`)
+      if (job.subtitleReview && captions?.state !== 'reviewed') warnings.push('模型精校未应用，已导出本地字幕。')
+      return warnings.join(' ') || undefined
     } finally {
       await Promise.all(temporary.map((file) => rm(file, { force: true })))
       if (!saved)
@@ -358,37 +387,80 @@ export class Extractor {
         )
     }
   }
-  private async exportCues(job: ClipJob, src: Source, parts: Segment[], offsets: number[], signal: AbortSignal) {
+  private losslessCues(job: ClipJob, parts: Segment[], offsets: number[]) {
     const query = this.db.prepare(`SELECT s.start_ms startMs,s.end_ms endMs,coalesce(s.edited_text,s.text) text
       FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id
       WHERE t.recording_id=? AND t.is_active=1 AND s.end_ms>? AND s.start_ms<? ORDER BY s.start_ms,s.seq`)
-    const groups = parts.map(({ startMs, endMs }) =>
-      (query.all(job.recordingId, startMs, endMs) as Line[]).filter((line) => line.text.trim()))
-    const needsTiming = (line: Line, part: Segment) => job.mode === 'accurate' &&
-      (line.endMs - line.startMs >= 4500 || /[。！？!?；;][^\p{L}\p{N}]*[\p{L}\p{N}]/u.test(line.text)) &&
-      (part.startMs - line.startMs > 350 || line.endMs - part.endMs > 350)
-    const edges = parts.flatMap((part, i) => groups[i].filter((line) => needsTiming(line, part))
-      .map((line) => ({ line, span: { startMs: Math.max(part.startMs, line.startMs), endMs: Math.min(part.endMs, line.endMs) } })))
-    const timed = edges.length && this.calibrate ? await this.calibrate(src, edges.map(({ span }) => span), signal)
-      .catch(() => { signal.throwIfAborted(); return [] }) : []
-    let unaligned = 0
-    const replacement = new Map(edges.map(({ line, span }, i) => {
-      const result = alignExportSubtitle(line, span, timed[i] ?? [])
-      if (result?.text && result.endMs > result.startMs) return [line, result] as const
-      unaligned++
-      return [line, { ...span, text: '〔字幕边界待校对〕' }] as const
-    }))
     let offset = 0
-    const cues = parts.flatMap(({ startMs, endMs }, i) => {
+    return parts.flatMap(({ startMs, endMs }, i) => {
       offset = offsets[i] ?? offset
-      const rows = groups[i].map((line) => replacement.get(line) ?? line)
-        .map((line) => ({ startMs: Math.max(line.startMs, startMs) - startMs + offset,
-          endMs: Math.min(line.endMs, endMs) - startMs + offset, text: exportSubtitleText(line.text) }))
+      const rows = (query.all(job.recordingId, startMs, endMs) as Line[]).map((line) => ({
+        startMs: Math.max(line.startMs, startMs) - startMs + offset,
+        endMs: Math.min(line.endMs, endMs) - startMs + offset, text: exportSubtitleText(line.text),
+      }))
       offset += endMs - startMs
       return rows.filter((line) => line.endMs > line.startMs && line.text)
     })
-    return { cues, unaligned }
   }
+
+  private musicOptions(input: NonNullable<ExtractInput['music']>): MusicMix {
+    const { track, smart, ...options } = input
+    if (track === 'auto') return { ...options, smart: true }
+    const path = this.musicPath(track)
+    if (!path) throw new Error('请重新选择配乐文件')
+    return { ...options, path, smart }
+  }
+
+  private chooseMix(mix: MusicMix, parts: Segment[], duration: number,
+    captions?: Awaited<ReturnType<ClipCaptionStore['prepare']>>) {
+    const suggested = captions?.music
+    const moment = mix.smart ? suggested && suggested.startMs >= duration * .40 ? suggested :
+      { ...pickMoment(captions?.cues ?? [], parts, duration), ...(suggested && { mood: suggested.mood }) } : undefined
+    const path = mix.path ?? this.soundtrack(moment?.mood ?? 'comic')
+    const selected = (Object.keys(soundtracks) as MusicMood[]).find((mood) => this.soundtrack(mood) === path)
+    return { ...mix, path, moment: moment && { ...moment, mood: selected ?? moment.mood } }
+  }
+
+  private async hasAudio(src: Source, signal: AbortSignal) {
+    return (await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
+      '-show_entries', 'stream=index', '-of', 'csv=p=0', ...sourceInput(src)], 30_000, signal)).trim() !== ''
+  }
+
+  async mixPreview(id: number, range: Interval, music: NonNullable<ExtractInput['music']>) {
+    const src = await this.source(id)
+    if (!src || range.endMs > this.recording(id).durationMs) throw new Error('请先选择可以播放的片段')
+    const signal = AbortSignal.timeout(75_000)
+    const parts = segmentsOf(range), duration = activeDuration(range)
+    const options = this.musicOptions(music)
+    const captions = options.smart ? await this.captions.prepare(id, src, parts, false, signal) : undefined
+    const mix = this.chooseMix(options, parts, duration, captions)
+    const startMs = Math.max(0, Math.min(duration - 12_000, (mix.moment?.startMs ?? 0) - 5500))
+    const endMs = Math.min(duration, startMs + 12_000)
+    let at = 0
+    const sections = parts.flatMap((part) => {
+      const length = part.endMs - part.startMs, cutStart = Math.max(0, startMs - at), cutEnd = Math.min(length, endMs - at)
+      at += length
+      return cutStart < cutEnd ? [{ startMs: part.startMs + cutStart, endMs: part.startMs + cutEnd }] : []
+    })
+    const original = await this.hasAudio(src, signal)
+    const input = sourceInput(src)
+    const inputs = original ? audioInputs([...input.slice(0, -1), '-i', input.at(-1)!], sections) : []
+    const seconds = (endMs - startMs) / 1000
+    const bundled = (Object.keys(soundtracks) as MusicMood[]).find((mood) => this.soundtrack(mood) === mix.path)
+    const filters = [...(original ? audioConcat(sections) : []),
+      ...musicFilters(original ? sections.length : 0, seconds, mix, original, startMs / 1000, duration / 1000)]
+    const task = this.tools.streamFFmpeg([...inputs, '-stream_loop', '-1',
+      ...(bundled && startMs ? ['-ss', String(startMs / 1000 % 32)] : []),
+      '-t', String(seconds), '-i', mix.path, '-filter_complex_threads', '1', '-filter_complex', filters.join(';'),
+      '-map', '[outa]', '-t', String(seconds), '-c:a', 'libmp3lame', '-b:a', '96k', '-f', 'mp3', 'pipe:1'], signal)
+    const [bytes] = await Promise.all([(async () => {
+      const chunks: Buffer[] = []
+      for await (const chunk of task.stdout) chunks.push(chunk as Buffer)
+      return Buffer.concat(chunks).toString('base64')
+    })(), task.done])
+    return { audio: bytes, name: bundled ? soundtracks[bundled].title : basename(mix.path), startMs }
+  }
+
   list(id: number): Asset[] {
     return this.db
       .prepare(

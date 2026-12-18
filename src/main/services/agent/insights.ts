@@ -290,5 +290,6 @@ export class RecordingInsights {
       this.write(id, 'ai_auto', highlights, skill.name)
       db.prepare('UPDATE recordings SET summary_md=? WHERE id=?').run(summary, id)
     })()
+    return highlights
   }
 }

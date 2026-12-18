@@ -542,6 +542,11 @@ legend {
 .side-editor > .segments {
   margin: 9px 12px 5px;
 }
+.clip-caption-draft { padding: 7px 12px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.clip-caption-draft summary { cursor: pointer; font-size: 13px; }
+.clip-caption-draft .buttons { margin: 6px 0; }
+.clip-caption-lines { max-height: 126px; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
+.clip-caption-lines > div { padding: 4px 0; }
 .clip-cues {
   display: flex;
   flex-direction: column;

@@ -17,6 +17,9 @@ extraResources:
   - from: resources/bin
     to: bin
     filter: ["**/*", "!.gitkeep"]
+  - from: resources/music
+    to: music
+    filter: ["*.ogg", "*.md"]
   - from: resources/models
     to: models
     filter: ["**/*", "!**/.gitkeep"]

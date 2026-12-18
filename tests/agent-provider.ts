@@ -52,6 +52,9 @@ export async function modelEndpoint() {
       }
       step = 'audio'
       answer = '星河逆转'
+    } else if (!names.length && Array.isArray(JSON.parse(prompt.startsWith('{') ? prompt : '{}').lines)) {
+      step = 'subtitle-review'
+      answer = JSON.stringify({ edits: [], breaks: [] })
     } else if (!names.length && Array.isArray(JSON.parse(prompt.startsWith('{') ? prompt : '{}').clips)) {
       step = 'audience'
       const request = JSON.parse(prompt) as { clips: { clip: number; grid?: number;

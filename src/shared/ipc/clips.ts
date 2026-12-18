@@ -31,7 +31,8 @@ const interval = z
   .transform((r) => withBounds(r, r.startMs, r.endMs))
   .refine((x) => x.endMs > x.startMs, '出点必须晚于入点')
 const mix = z.object({
-  track: id,
+  track: z.union([id, z.literal('auto')]),
+  smart: z.boolean().optional(),
   volume: z.number().min(0).max(1),
   fade: z.boolean(),
   duck: z.boolean(),
@@ -53,13 +54,17 @@ export const clipInputs = {
     mode: z.enum(['lossless', 'accurate']),
     subtitles: z.boolean(),
     burn: burn.optional(),
+    subtitleReview: z.boolean().optional(),
     music: mix.optional(),
     directory: z.string().max(2048).optional(),
   }),
   attachClip: z.object({ recordingId: id, clipId: id.optional() }),
   assetAction: z.object({ id, action: z.enum(['reveal', 'open', 'copy', 'remove']) }),
   clipSettings: z.undefined(),
-  clipMusic: z.enum(['builtin', 'file']),
+  clipMusic: z.enum(['builtin', 'file', 'comic', 'suspense', 'jazzy', 'action']),
+  clipAutoPolish: z.boolean(),
+  clipSubtitleDraft: z.object({ recordingId: id, range: interval, polish: z.boolean().default(false) }),
+  clipMixPreview: z.object({ recordingId: id, range: interval, music: mix }),
   clipPreference: z.object({ key: z.enum(['directory', 'editor']), reset: z.boolean() }),
 }
 export type Interval = z.infer<typeof interval>
@@ -87,7 +92,9 @@ export type LibraryAsset = Omit<Asset, 'source'> & {
   createdAt: number
   exists: boolean
 }
-export type ClipSettings = { directory: string; editor: string }
+export type ClipSettings = { directory: string; editor: string; autoPolish: boolean }
+export type ClipCaptionDraft = { state: 'original' | 'local' | 'reviewed' | 'unavailable'; original: (Segment & { text: string })[];
+  cues: (Segment & { text: string })[]; corrections?: number }
 export type Playback = {
   nasOnly: boolean
   title: string
@@ -111,5 +118,8 @@ export interface ClipResults {
   assetAction: void
   clipSettings: ClipSettings
   clipMusic: ClipMusic | null
+  clipAutoPolish: ClipSettings
+  clipSubtitleDraft: ClipCaptionDraft
+  clipMixPreview: { audio: string; name: string; startMs: number }
   clipPreference: ClipSettings
 }

@@ -8,6 +8,9 @@ import { openDatabase } from '../src/main/db'
 import { MediaServer } from '../src/main/services/media-server'
 import { Extractor } from '../src/main/services/extractor'
 import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/extractor/subtitle-boundary'
+import { captionTimeline, captionWidth } from '../src/main/services/extractor/caption-timeline'
+import { applyCaptionReview } from '../src/main/services/extractor/caption-review'
+import { layoutCaption, subtitleAss } from '../src/main/services/extractor/effects'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
 import { cuesInWaveRange, isRangeDrag, waveformRange } from '../src/renderer/src/media/waveRange'
@@ -44,6 +47,37 @@ test('导出用听清的边界保留原字和校对字，不从片外恢复半�
   const numeric = { ...authored, text: '领取凭证编号为二十，记得带证件。' }
   assert.equal(alignExportSubtitle(numeric, span, [{ ...observed[0], text: '领取凭证编号为21' }]), undefined)
   assert.equal(exportSubtitleText('，下一句？。'), '下一句？')
+})
+
+test('精校校验事实与人工改字，词时标断句，窄画幅按宽度排版', () => {
+  const text = '他从侧门抵达，等所有工作人员确认之后再出发。'
+  const words = [...text].map((char, i) => ({ text: char, startMs: 100 + i * 185, endMs: 240 + i * 185 }))
+  const parts = [{ span: { startMs: 0, endMs: 7000 }, offset: 0,
+    cues: [{ startMs: 0, endMs: 4700, text }, { startMs: 4700, endMs: 5800, text: '我没拿好合约20份。', edited: true },
+      { startMs: 6000, endMs: 7000, text: '还没发送20份。' }],
+    heard: [{ startMs: 100, endMs: 4700, text, words }] }]
+  const result = applyCaptionReview(parts, { edits: [
+    { id: 1, from: '侧门', to: '南门' }, { id: 2, from: '合约', to: '合同' },
+    { id: 3, from: '没发送', to: '已发送' }, { id: 3, from: '20', to: '30' },
+  ] })
+  assert.equal(result?.count, 1)
+  assert.match(parts[0].cues[0].text, /南门/)
+  assert.equal(parts[0].cues[1].text, '我没拿好合约20份。')
+  assert.equal(parts[0].cues[2].text, '还没发送20份。')
+  parts[0].cues[0].text = text
+  const timeline = captionTimeline(parts)
+  assert.ok(timeline.filter((line) => line.endMs <= 4700).length > 1)
+  assert.ok(timeline[1].startMs > timeline[0].startMs)
+  const late = '请在窗口领好文件，然后确认交接完成。'
+  const spoken = [...'请在窗口领好文件然后那个要稍等一下先排个队然后再确认交接完成']
+    .map((char, i) => ({ text: char, startMs: 200 + i * 230, endMs: 380 + i * 230 }))
+  const grounded = captionTimeline([{ span: {startMs: 0, endMs: 9000}, offset: 0,
+    cues: [{ startMs: 0, endMs: 8600, text: late }],
+    heard: [{ startMs: 200, endMs: 8600, text: '', words: spoken }] }])
+  assert.ok(grounded.at(-1)!.endMs >= spoken.at(-1)!.endMs)
+  const layout = layoutCaption('LongMixedEnglishWord混排字幕文字可以安全显示', 9).split('\\N')
+  assert.ok(layout.length <= 2 && layout.every((line) => captionWidth(line) <= 9))
+  assert.match(subtitleAss(timeline, 'box', 360, 640), /PlayResX: 405/)
 })
 
 test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出、伴随字幕和精剪回挂', async () => {
@@ -245,7 +279,7 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     subtitles.edit(corrected, '用户校对')
     let timedRecognized = true
     const precise = new Extractor(db, root, tools, async () => silent, async (_source, spans) => {
-      assert.deepEqual(spans.map(({ startMs, endMs }) => ({ startMs, endMs })), [{ startMs: 4000, endMs: 6000 }])
+      assert.deepEqual(spans.map(({ startMs, endMs }) => ({ startMs, endMs })), [{ startMs: timedRecognized ? 4000 : 4100, endMs: 7000 }])
       return timedRecognized ? [[{ startMs: 4300, endMs: 5100, text: '保留的部分' }]] : []
     })
     for (const burn of [undefined, 'outline'] as const) {
@@ -257,7 +291,7 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
       ])
     }
     timedRecognized = false
-    const [uncertain] = await precise.plan({ recordingId: 1, ranges: [{ title: '边界待校对', startMs: 4000, endMs: 7000 }],
+    const [uncertain] = await precise.plan({ recordingId: 1, ranges: [{ title: '边界待校对', startMs: 4100, endMs: 7000 }],
       mode: 'accurate', subtitles: true, burn: 'outline' })
     assert.match((await precise.run(uncertain, () => {}, signal)) ?? '', /1 条字幕.*待校对/)
     const fallback = parseSubtitles(await readFile(uncertain.file.replace(/\.mp4$/, '.srt'), 'utf8'))

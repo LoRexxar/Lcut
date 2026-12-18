@@ -23,6 +23,7 @@ export const highlightSchema = z
   .refine((h) => h.endMs > h.startMs, '高光出点必须晚于入点')
 import { platforms } from '../platforms'
 export const extractProposal = clipInputs.extract
+  .omit({ subtitleReview: true })
   .extend({
     mode: z.enum(['lossless', 'accurate']).default('lossless'),
     subtitles: z.boolean().default(false),

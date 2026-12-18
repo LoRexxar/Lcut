@@ -412,6 +412,12 @@ export class AgentSettings {
     if (!model) throw new Error('请在设置中选择已授权的模型')
     return { model, runtime, thinking, format }
   }
+  async hasSubtitleReviewModel() {
+    const { selection } = this.prefs()
+    if (!selection.background && !selection.chat) return false
+    const chosen = await this.resolve('background', true).catch(() => undefined)
+    return !!chosen && chosen.runtime.hasConfiguredAuth(chosen.model.provider)
+  }
   async visualReviewModel() {
     if (!this.read().visualHighlightReview) return null
     for (const role of ['background', 'chat'] as const) {

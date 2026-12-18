@@ -22,10 +22,10 @@ function numberKey(value: string) {
   return fraction ? integer + '.' + [...fraction].map(digit).join('') : integer
 }
 
-const units = (text: string) => [...text.matchAll(numeric)].map((match) => ({
+export const subtitleUnits = (text: string) => [...text.matchAll(numeric)].map((match) => ({
   key: numberKey(match[0]), start: match.index, end: match.index + match[0].length,
 }))
-type Unit = ReturnType<typeof units>[number]
+type Unit = ReturnType<typeof subtitleUnits>[number]
 
 export function exportSubtitleText(text: string) {
   return text.trim().replace(/^[，,、；;：:\s]+/u, '')
@@ -56,10 +56,10 @@ function boundary(source: Unit[], heard: Unit[], side: 'start' | 'end') {
 }
 
 export function alignExportSubtitle(line: Line, span: Segment, recognized: Line[]): Line | undefined {
-  const spoken = recognized.filter((row) => row.startMs < span.endMs && row.endMs > span.startMs && units(row.text).length)
+  const spoken = recognized.filter((row) => row.startMs < span.endMs && row.endMs > span.startMs && subtitleUnits(row.text).length)
   if (!spoken.length) return undefined
   // 只识别实际保留的声音，以识别文本找字界，再从现有字幕取字。
-  const heard = units(spoken.map((row) => row.text).join(' ')), source = units(line.text)
+  const heard = subtitleUnits(spoken.map((row) => row.text).join(' ')), source = subtitleUnits(line.text)
   const first = span.startMs > line.startMs ? boundary(source, heard, 'start') : 0
   const last = span.endMs < line.endMs ? boundary(source, heard, 'end') : source.length
   if (first === undefined || last === undefined || first >= last) return undefined

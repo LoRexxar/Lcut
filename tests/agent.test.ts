@@ -292,8 +292,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
   const media = services(),
     m = media.methods
   queue = new JobQueue(store.orm, media.handlers, () => {})
-  const wait = async (fn: () => boolean) => {
-    for (let i = 0; i < 300; i++) {
+  const wait = async (fn: () => boolean, attempts = 300) => {
+    for (let i = 0; i < attempts; i++) {
       if (fn()) return
       await delay(70)
     }
@@ -701,10 +701,10 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     const firstVisualCall = http.calls.length
     const firstVisualTrace = http.summaries.length
     const [visualJob] = await m.aiSummary({ id: visualId, skill: secondSkill })
-    await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'))
+    await wait(() => queue.list().some((j) => j.id === visualJob && j.status === 'succeeded'), 600)
     assert.deepEqual(http.calls.slice(firstVisualCall).map((call) => [call.model, call.step]).sort(),
       [['cheap', 'recall'], ['cheap', 'selection'], ['cheap', 'outline'], ['cheap', 'editor'], ['cheap', 'editor'], ['test-vision', 'critic'],
-        ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic'], ['test-vision', 'audience']].sort())
+        ['test-vision', 'critic'], ['cheap', 'editor'], ['test-vision', 'critic'], ['test-vision', 'audience'], ['cheap', 'subtitle-review']].sort())
     const [recall, revise, reject, keep] = http.summaries.slice(firstVisualTrace).filter((trace, i) => i === 0 || trace.image)
     assert.ok(revise.image)
     assert.ok(recall.events.includes('SURPRISED'))
@@ -718,6 +718,13 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.deepEqual(final.highlights.map((h) => [h.title, h.score, h.segments]),
       [['逆转', 97, [{ startMs: 7850, endMs: 19220 }, { startMs: 41850, endMs: 57220 }]]])
     assert.match(final.highlights[0].reason, /计分条变色/)
+    const cut = final.highlights[0]
+    assert.equal((await m.clipSubtitleDraft({ recordingId: visualId, range: cut, polish: false })).state, 'reviewed')
+    const previousReviews = http.calls.filter((call) => call.step === 'subtitle-review').length
+    await m.clipSubtitleDraft({ recordingId: visualId, range: cut, polish: true })
+    assert.equal(http.calls.filter((call) => call.step === 'subtitle-review').length, previousReviews)
+    await m.editCue({ id: (await m.transcript(visualId))[1].id, text: '人工校对的前提' })
+    assert.equal((await m.clipSubtitleDraft({ recordingId: visualId, range: cut, polish: false })).state, 'original')
     await m.setVisualHighlightReview(false)
     assert.deepEqual((await m.aiCatalog(undefined)).highlightReview, { enabled: false, model: null })
     assert.equal((await m.aiSettings(undefined)).visualHighlightReview, false)

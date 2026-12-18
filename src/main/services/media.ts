@@ -48,6 +48,8 @@ import { basename, join, extname } from 'node:path'
 import { access } from 'node:fs/promises'
 import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
+import { reviewCaptions } from './extractor/caption-review'
+import { soundtracks } from './extractor/effects'
 import type { Job } from '../../shared/ipc'
 
 type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
@@ -205,7 +207,8 @@ export function createMedia(
     queueAsrBatch(candidates, undefined, true, true)
   }
   const source = (id: number) => library.pick(id)
-  const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal))
+  const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal),
+    (parts, hotwords, signal) => reviewCaptions(aiSettings, parts, hotwords, signal), () => settings.read().hotwords)
   const readWaveform = (id: number, signal?: AbortSignal) => {
     const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
     if (!row) throw new Error('录像不存在')
@@ -335,7 +338,10 @@ export function createMedia(
             .prepare('SELECT 1 FROM transcripts WHERE id=? AND recording_id=? AND is_active=1')
             .get(transcript, id)
         )
-          await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace)
+        {
+          const findings = await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace)
+          return extractor.polishFindings(id, findings, signal)
+        }
       },
     },
     sync: {
@@ -739,6 +745,9 @@ export function createMedia(
       }
     },
     clipSettings: () => extractor.settings(),
+    clipAutoPolish: (enabled) => extractor.autoPolish(enabled),
+    clipSubtitleDraft: ({ recordingId, range, polish }) => extractor.captionDraft(recordingId, range, polish, AbortSignal.timeout(90_000)),
+    clipMixPreview: ({ recordingId, range, music }) => extractor.mixPreview(recordingId, range, music),
     async clipMusic(kind) {
       let file: string | undefined
       if (kind === 'file') {
@@ -749,9 +758,10 @@ export function createMedia(
         if (result.canceled) return null
         file = result.filePaths[0]
       }
-      const id = await extractor.selectMusic(file)
+      const mood = kind === 'builtin' || kind === 'file' ? 'comic' : kind
+      const id = await extractor.selectMusic(file, mood)
       await startServer()
-      return { id, name: file ? basename(file) : '轻步 · 内置原创', url: server.url(id, 'music') }
+      return { id, name: file ? basename(file) : soundtracks[mood].title, url: server.url(id, 'music') }
     },
     async clipPreference({ key, reset }) {
       if (reset) return extractor.preference(key, '')
