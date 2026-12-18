@@ -208,7 +208,7 @@ export function createMedia(
   }
   const source = (id: number) => library.pick(id)
   const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal),
-    (parts, hotwords, signal) => reviewCaptions(aiSettings, parts, hotwords, signal), () => settings.read().hotwords)
+    (parts, hotwords, signal, related) => reviewCaptions(aiSettings, parts, hotwords, signal, related), () => settings.read().hotwords)
   const readWaveform = (id: number, signal?: AbortSignal) => {
     const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
     if (!row) throw new Error('录像不存在')

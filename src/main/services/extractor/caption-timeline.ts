@@ -34,7 +34,7 @@ function locate(text: string, heard: TimedWord[]) {
     const first = owners[start], last = owners[end - 1]
     return { key, word: first === last ? first : { ...first, endMs: last.endMs } }
   })
-  if (!source.length || !observed.length || source.length * observed.length > 90_000) return []
+  if (!source.length || !observed.length || source.length * observed.length > 90_000) return undefined
   const anchor = (tail: boolean) => {
     for (let size = Math.min(source.length, 10); size >= Math.min(source.length, 4); size--) {
       const text = tail ? source.slice(-size) : source.slice(0, size)
@@ -46,7 +46,7 @@ function locate(text: string, heard: TimedWord[]) {
   }
   const first = anchor(false), last = anchor(true)
   const audio = observed.slice(first?.from ?? 0, last?.to)
-  if (!audio.length) return []
+  if (!audio.length) return undefined
   const scores = [Array<number>(audio.length + 1).fill(0)]
   for (const [i, unit] of source.entries()) {
     const above = scores[i], row = [i + 1]
@@ -69,7 +69,7 @@ function locate(text: string, heard: TimedWord[]) {
   }
   if (first) for (let k = 0; k < first.size; k++) words[k] = observed[first.from + k].word
   if (last) for (let k = 0; k < last.size; k++) words[source.length - last.size + k] = observed[last.from + k].word
-  return matched >= Math.max(2, Math.ceil(source.length * .52)) ? words : []
+  return matched >= Math.max(2, Math.ceil(source.length * .52)) ? { words, audio } : undefined
 }
 
 const punctuation = /[。！？!?；;]/u
@@ -98,29 +98,43 @@ export function cleanCaptionSpeech(parts: CaptionPart[]) {
 }
 function canBreak(text: string, index: number) {
   const previous = text[index - 1] ?? '', next = text[index] ?? ''
-  return !(/[的了着过吗呢吧]$/u.test(next)) && !(/(?:改成|变成|调整|如果|或者)$/u.test(text.slice(0, index))) &&
+  const head = text.slice(0, index)
+  const clause = head.replace(/[，、：,:\s]+$/u, '')
+  return !(/[的了着过吗呢吧]$/u.test(next)) &&
+    !(/[最更很太挺较]$/u.test(clause)) &&
+    !(/(?:改成|变成|调整|如果|或者|(?:^|[，。！？；、\s])(?:我|你|您|他|她|它)(?:们)?|[\d零一二两三四五六七八九十百千几半][个位名项台头只辆本张份件次])$/u.test(clause)) &&
+    !(/[我你您他她它]$/u.test(clause) && /^(?:想|能|会|可以|要|是|不|被|有|的|跟|说|在|自己)/u.test(text.slice(index))) &&
     !(/[\w.%+\-]/.test(previous) && /[\w.%+\-]/.test(next)) &&
     !(/[\d零〇一二两三四五六七八九十百千]/u.test(previous) && /[%％元秒分小时年月日号岁倍个层级帧]/u.test(next))
 }
 
-function splitCue(cue: Caption, heard: Line[]): Line[] {
+type TimedCaption = Line & { separate?: boolean }
+const withoutPunctuation = (text: string) => text.replace(/[^\p{L}\p{N}]+$/gu, '')
+
+function splitCue(cue: Caption, heard: Line[]): TimedCaption[] {
   const text = cue.text
   const audio = heard.flatMap((line) => line.words ?? []).filter((word) =>
     word.startMs < cue.endMs + 380 && word.endMs > cue.startMs - 380)
-  const atoms = subtitleUnits(text), words = locate(text, audio)
-  if (!words.length) return [cue]
+  const atoms = subtitleUnits(text), located = locate(text, audio)
+  if (!located) return [cue]
+  const { words, audio: tokens } = located
   const joints = new Set([...segmenter.segment(text)].map(({ index }) => index))
-  const boundaries: { to: number; startMs: number; endMs: number; value: number }[] = []
+  type Cut = { to: number; startMs: number; endMs: number; value: number; hard?: boolean }
+  const cuts = new Map<number, Cut>()
+  const put = (cut: Cut) => {
+    const old = cuts.get(cut.to)
+    if (!old || cut.value > old.value) cuts.set(cut.to, cut)
+  }
   let previous: TimedWord | undefined, previousIndex = -1
   for (const [index, word] of words.entries()) {
     if (!word || word === previous) continue
     if (previous && previousIndex === index - 1) {
       const between = text.slice(atoms[index - 1].end, atoms[index].start)
       const pause = word.startMs - previous.endMs
-      if (joints.has(atoms[index].start) && canBreak(text, atoms[index].start)) boundaries.push({
-        to: atoms[index].start, startMs: word.startMs, endMs: previous.endMs,
+      if (joints.has(atoms[index].start) && canBreak(text, atoms[index].start)) put({
+        to: atoms[index].start, startMs: word.startMs, endMs: previous.endMs, hard: pause >= 480,
         value: pause >= 480 ? 10 : punctuation.test(between) ? 8 : punctuationOrPause.test(between) ? 6 :
-          cue.breakAfter?.some((phrase) => text.slice(0, atoms[index].start).trimEnd().endsWith(phrase)) ? 6 : pause >= 200 ? 5 : pause >= 85 ? 2 : 0,
+          cue.breakAfter?.some((phrase) => withoutPunctuation(text.slice(0, atoms[index].start)).endsWith(withoutPunctuation(phrase))) ? 7 : pause >= 200 ? 5 : pause >= 85 ? 2 : 0,
       })
     }
     previous = word
@@ -135,35 +149,54 @@ function splitCue(cue: Caption, heard: Line[]): Line[] {
       const positions = atoms.flatMap((_, j) => j && prefix.slice(0, length).every(({ key }, k) =>
         atoms[j + k]?.key === key) ? [j] : [])
       if (positions.length !== 1) continue
-      const index = positions[0], to = atoms[index].start
+      let index = positions[0]
+      if (!canBreak(text, atoms[index].start) && /^[我你您他她它](?:们)?$/u.test(text.slice(atoms[index - 1].start, atoms[index].start))) index--
+      if (!index) break
+      const to = atoms[index].start
       const preceding = words.slice(0, index).findLast((word) => word && word.endMs <= line.startMs - 300)
-      if (preceding && joints.has(to) && canBreak(text, to)) {
-        const duplicate = boundaries.findIndex((item) => item.to === to)
-        if (duplicate >= 0) boundaries.splice(duplicate, 1)
-        boundaries.push({ to, startMs: line.startMs, endMs: preceding.endMs, value: 12 })
-      }
+      const subject = words[index]
+      const startMs = subject && subject.startMs >= line.startMs - 350 ? Math.min(subject.startMs, line.startMs) : line.startMs
+      if (preceding && canBreak(text, to))
+        put({ to, startMs, endMs: preceding.endMs, value: 12, hard: true })
       break
     }
   }
-  boundaries.sort((a, b) => a.to - b.to)
+  // 同一句里有多次数值时，用下一分句的完整词串定位，避免误对齐到口误前的同一个动词。
+  for (let i = 1; i < atoms.length; i++) {
+    const to = atoms[i].start
+    if (!punctuationOrPause.test(text.slice(atoms[i - 1].end, to)) || !canBreak(text, to)) continue
+    const end = atoms.findIndex((unit, j) => j > i && punctuationOrPause.test(text.slice(atoms[j - 1].end, unit.start)))
+    const clause = atoms.slice(i, end < 0 ? undefined : end)
+    if (clause.length < 3 || clause.length > 12 || !clause.some(({ key }) => /^\d/u.test(key))) continue
+    const prefix = atoms.slice(0, i).map(({ key }) => key).join('')
+    if (!/\d/u.test(prefix)) continue
+    const matches = tokens.flatMap((token, j) => clause.every(({ key }, k) => tokens[j + k]?.key === key) ? [token.word] : [])
+    const next = matches.length === 1 ? matches[0] : undefined
+    const before = next && words.slice(0, i).findLast((word) => word && word.endMs <= next.startMs)
+    if (next && before) put({ to, startMs: next.startMs, endMs: before.endMs, hard: true, value: 11 })
+  }
+  const boundaries = [...cuts.values()].sort((a, b) => a.to - b.to)
   const first = words.find((word) => word)!
   const last = words.findLast((word) => word)!
-  const result: Line[] = []
-  let from = 0, startMs = Math.max(cue.startMs, first.startMs)
+  const result: TimedCaption[] = []
+  let from = 0, startMs = Math.max(cue.startMs, first.startMs), separate = false
   while (from < text.length) {
     const rest = captionWidth(text.slice(from))
-    const candidates = boundaries.filter((item) => item.to > from && (item.endMs - startMs >= 550 || item.value >= 10) &&
-      captionWidth(text.slice(item.to)) >= 4)
+    const required = boundaries.find((item) => item.hard && item.to > from && item.startMs > startMs)
+    const candidates = boundaries.filter((item) => item.to > from && item.endMs - startMs >= 520 &&
+      (!required || item.to < required.to) && captionWidth(text.slice(item.to)) >= 4)
     const options = candidates.map((item) => ({ ...item, width: captionWidth(text.slice(from, item.to)) }))
-      .filter((item) => item.width <= 19 && (item.width >= 7 || item.value >= 6))
-    const best = options.sort((a, b) => b.value - a.value || Math.abs(a.width - 14) - Math.abs(b.width - 14))[0]
-    const edge = best && (best.value >= 10 || rest > 19 || best.value >= 6 && rest > 16 || last.endMs - startMs > 4600) ? best :
-      rest > 25 ? candidates.find((item) => captionWidth(text.slice(from, item.to)) >= 13) : undefined
+      .filter((item) => item.width <= 17 && (item.width >= 7 || item.value >= 6))
+    const best = options.sort((a, b) => b.value - a.value || Math.abs(a.width - 13) - Math.abs(b.width - 13))[0]
+    const widthToCut = captionWidth(text.slice(from, required?.to))
+    const edge = best && (widthToCut > 18 || best.value >= 7 && rest > 15 || last.endMs - startMs > 4600) ? best :
+      required ?? (rest > 23 ? candidates.find((item) => captionWidth(text.slice(from, item.to)) >= 13) : undefined)
     const endMs = Math.min(cue.endMs, edge ? Math.min(edge.startMs, edge.endMs + 115) : last.endMs + 260)
-    result.push({ startMs, endMs, text: exportSubtitleText(text.slice(from, edge?.to)) })
+    result.push({ startMs, endMs, text: exportSubtitleText(text.slice(from, edge?.to)), separate })
     if (!edge) break
     from = edge.to
     startMs = Math.max(startMs, edge.startMs)
+    separate = !!edge.hard
   }
   return result.filter((line) => line.endMs > line.startMs && line.text)
 }
@@ -178,8 +211,8 @@ export function captionTimeline(parts: CaptionPart[]) {
     for (const [i, line] of lines.entries()) {
       const previous = result.at(-1)
       const brief = (row: Line) => (row.endMs - row.startMs < 660 || captionWidth(row.text) < 4) && captionWidth(row.text) < 7
-      if (previous && (brief(line) || brief(previous)) && line.startMs - previous.endMs <= 550 &&
-        captionWidth(previous.text + line.text) <= 23) {
+      if (previous && !line.separate && (brief(line) || brief(previous)) && line.startMs - previous.endMs <= 240 &&
+        captionWidth(previous.text + line.text) <= 19) {
         const separator = /[A-Za-z0-9]$/.test(previous.text) && /^[A-Za-z0-9]/.test(line.text) ? ' ' :
           punctuationOrPause.test(previous.text.at(-1) ?? '') ? '' : '，'
         previous.text += separator + line.text

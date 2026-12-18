@@ -10,7 +10,7 @@ import { Extractor } from '../src/main/services/extractor'
 import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/extractor/subtitle-boundary'
 import { captionTimeline, captionWidth } from '../src/main/services/extractor/caption-timeline'
 import { applyCaptionReview } from '../src/main/services/extractor/caption-review'
-import { layoutCaption, subtitleAss } from '../src/main/services/extractor/effects'
+import { layoutCaption, musicFilters, subtitleAss } from '../src/main/services/extractor/effects'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
 import { cuesInWaveRange, isRangeDrag, waveformRange } from '../src/renderer/src/media/waveRange'
@@ -75,9 +75,36 @@ test('精校校验事实与人工改字，词时标断句，窄画幅按宽度�
     cues: [{ startMs: 0, endMs: 8600, text: late }],
     heard: [{ startMs: 200, endMs: 8600, text: '', words: spoken }] }])
   assert.ok(grounded.at(-1)!.endMs >= spoken.at(-1)!.endMs)
-  const layout = layoutCaption('LongMixedEnglishWord混排字幕文字可以安全显示', 9).split('\\N')
-  assert.ok(layout.length <= 2 && layout.every((line) => captionWidth(line) <= 9))
+  const mixed = 'LongMixedEnglishWord混排字幕文字可以安全显示'
+  const layout = layoutCaption(mixed, 9).split('\\N')
+  assert.equal(layout.join(''), mixed)
+  assert.ok(layout.every((line) => captionWidth(line) <= 9))
   assert.match(subtitleAss(timeline, 'box', 360, 640), /PlayResX: 405/)
+})
+
+test('停顿后的数字单独显示，断句建议匹配末尾标点并保留数量短语', () => {
+  const timed = (text: string, startMs: number) => ({ text, startMs, endMs: startMs + text.length * 180,
+    words: [...text].map((char, i) => ({ text: char, startMs: startMs + i * 180, endMs: startMs + i * 180 + 160 })) })
+  const parts = [{ span: { startMs: 0, endMs: 10_000 }, offset: 0,
+    cues: [{ startMs: 0, endMs: 10_000, text: '好，出库前还有2.6米，复核是26米，你能再数一下这一个包装箱吗？' }],
+    heard: [timed('好', 100), timed('出库前还有2.6米', 2000), timed('复核是26米', 4700), timed('你能再数一下这一个包装箱吗', 6500)] }]
+  applyCaptionReview(parts, { breaks: [{ id: 1, after: '还有2.6米，' }] })
+  const cues = captionTimeline(parts)
+  assert.deepEqual(cues.slice(0, 3).map(({ startMs, text }) => [startMs, text]),
+    [[100, '好，'], [2000, '出库前还有2.6米，'], [4700, '复核是26米，']])
+  assert.ok(cues.some(({ text }) => text.includes('一个包装箱')))
+  assert.ok(cues.every(({ text }) => !text.endsWith('你')))
+})
+
+test('关掉原声闪避时保留智能配乐的情绪曲线', () => {
+  const mix = { smart: true, duck: true, volume: .3, fade: true,
+    moment: { mood: 'comic' as const, startMs: 6300, endMs: 7700 } }
+  const on = musicFilters(2, 10, mix, true)
+  const off = musicFilters(2, 10, { ...mix, duck: false }, true)
+  assert.equal(on[0], off[0])
+  assert.notEqual(off[0], musicFilters(2, 10, { ...mix, duck: false, smart: false }, true)[0])
+  assert.ok(on.some((filter) => filter.includes('sidechaincompress')))
+  assert.ok(off.every((filter) => !filter.includes('sidechaincompress')))
 })
 
 test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出、伴随字幕和精剪回挂', async () => {

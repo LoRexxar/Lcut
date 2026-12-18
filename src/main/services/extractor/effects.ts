@@ -36,24 +36,27 @@ const assTime = (ms: number) => {
 
 export function layoutCaption(text: string, budget: number) {
   const chars = [...text]
-  if (captionWidth(text) <= budget) return text
-  const limit = (values: string[]) => {
-    let i = 0, width = 0
-    for (; i < values.length && width + captionWidth(values[i]) <= budget; i++) width += captionWidth(values[i])
-    return i
+  const rows: string[] = []
+  let from = 0
+  while (from < chars.length) {
+    let next = from, width = 0
+    while (next < chars.length && (next === from || width + captionWidth(chars[next]) <= budget)) {
+      width += captionWidth(chars[next])
+      next++
+    }
+    if (next < chars.length) {
+      const visible = chars.slice(from, next).join('')
+      const preferred = chars.slice(from, next).findLastIndex((char) => /[，。！？、；：\s]/u.test(char))
+      const word = visible.match(/[a-zA-Z0-9.%-]+$/u)?.[0]
+      const acronym = /\p{Script=Han}[A-Z]*$/u.test(visible) && /^[A-Z][A-Z0-9]{0,4}(?![A-Za-z0-9])/u.test(chars.slice(next).join(''))
+      if (preferred >= Math.floor((next - from) * .68)) next = from + preferred + 1
+      else if (acronym && next - (word?.length ?? 0) - 1 > from) next -= (word?.length ?? 0) + 1
+      else if (word && next - word.length > from && /[\w.%]/u.test(chars[next])) next -= word.length
+    }
+    rows.push(chars.slice(from, next).join('').trim())
+    from = next
   }
-  let split = limit(chars)
-  // 优先在标点、空格或一个完整词后换行，极端长的英文串才按可显示边界折行。
-  const preferred = chars.slice(0, split).findLastIndex((c) => /[，。！？、；：\s]/u.test(c))
-  if (preferred >= Math.floor(split * .64)) split = preferred + 1
-  else {
-    const word = chars.slice(0, split).join('').match(/[a-zA-Z0-9.%-]+$/u)?.[0]
-    if (word && split - word.length >= Math.floor(split * .62) && /[\w.%]/u.test(chars[split] ?? '')) split -= word.length
-  }
-  const second = chars.slice(split)
-  const visible = limit(second)
-  return chars.slice(0, split).join('').trim() + '\\N' + (visible < second.length
-    ? second.slice(0, Math.max(1, visible - 2)).join('').trim() + '…' : second.join('').trim())
+  return rows.filter(Boolean).join('\\N')
 }
 
 export function subtitleAss(cues: Line[], style: NonNullable<ExtractInput['burn']>, width = 1280, height = 720) {
@@ -78,7 +81,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   const events = cues.flatMap(({ startMs, endMs, text }) => {
     const safe = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replaceAll('\\', '＼').replaceAll('{', '｛').replaceAll('}', '｝').trim()
     if (!safe || endMs - startMs < 20) return []
-    return ['Dialogue: 0,' + assTime(startMs) + ',' + assTime(endMs) + ',中文字幕,,0,0,0,,' + layoutCaption(safe, budget)]
+    let size = font
+    let layout = layoutCaption(safe, budget)
+    const rowCount = () => layout.split('\\N').length
+    if (rowCount() > 2) {
+      size = Math.round(font * .86)
+      layout = layoutCaption(safe, budget * font / size)
+    }
+    while (rowCount() * size * 1.25 > 530 && size > 1) {
+      size = Math.max(1, Math.floor(size * .84))
+      layout = layoutCaption(safe, budget * font / size)
+    }
+    return ['Dialogue: 0,' + assTime(startMs) + ',' + assTime(endMs) + ',中文字幕,,0,0,0,,' +
+      (size === font ? '' : '{\\fs' + size + '}') + layout]
   })
   return header + events.join('\n') + '\n'
 }
@@ -106,7 +121,7 @@ export function musicFilters(track: number, seconds: number, mix: MusicMix, orig
     shape = `*(0.53+0.16*${bound(time + '/' + Math.max(.8, hit))}-(0.50*${bound('(' + time + '-' + (hit - before) + ')/' + before)})+${gain}*${bound('(' + time + '-' + tail + ')/0.32')})`
   }
   const filters = [`[${track}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=duration=${seconds},asetpts=PTS-STARTPTS,volume='${mix.volume}${edge}${shape}':eval=frame[${original ? 'music' : 'outa'}]`]
-  if (original && (mix.duck || mix.smart)) {
+  if (original && mix.duck) {
     filters.push('[a]asplit[original][side]',
       '[music][side]sidechaincompress=threshold=0.043:ratio=4:attack=30:release=420[duck]',
       '[original][duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=0:latency=1[outa]')
