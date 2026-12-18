@@ -23,7 +23,7 @@ type RenderSheet = (segments: Span[], signal: AbortSignal) => ReturnType<typeof 
 const overlaps = (a: Span, b: Span) => a.endMs > b.startMs && a.startMs < b.endMs
 const recallPrompt = '按时间顺序侦察录像。摘要记录独特名词、未回收铺垫、后来再次出现的话题和大致时间，以便跨窗查找。可提零条，优先提有具体反差、结果、笑点、意外或判断的片段；候选可尚缺上下文或回收，但写明缺的是什么。把能帮助搜索的原词与复现短语写在候选理由里，出现后续话题回访时哪怕不单独成片也要写进索引。普通叙述、未有结果的惊呼、歌词、礼物和纯峰值禁止作为看点。不要给未核实画面编造结果。' +
   '只返回 JSON {"summary":"事件索引兼中文摘要，至多300字","highlights":[{"segments":[{"startMs":60000,"endMs":90000}],"title":"事件主题","reason":"候选看点和待查证事项","score":80,"tags":["题材"]}]}。区间取自本窗字幕，候选 0–4 条。'
-export async function askHighlightJson(settings: AgentSettings, instruction: string, input: object, signal: AbortSignal,
+export async function askHighlightJson(settings: Pick<AgentSettings, 'agent'>, instruction: string, input: object, signal: AbortSignal,
   role: 'background' | 'chat' = 'background', images?: ImageContent[], trace?: HighlightTrace) {
   signal.throwIfAborted()
   const started = Date.now()

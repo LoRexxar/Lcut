@@ -9,7 +9,8 @@ import { MediaServer } from '../src/main/services/media-server'
 import { Extractor } from '../src/main/services/extractor'
 import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/extractor/subtitle-boundary'
 import { captionTimeline, captionWidth } from '../src/main/services/extractor/caption-timeline'
-import { applyCaptionReview } from '../src/main/services/extractor/caption-review'
+import { applyCaptionReview, applyTimedCaptionEdits, reviewCaptions } from '../src/main/services/extractor/caption-review'
+import type { AgentSettings } from '../src/main/services/agent/runtime'
 import { layoutCaption, musicFilters, subtitleAss } from '../src/main/services/extractor/effects'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
@@ -105,6 +106,57 @@ test('关掉原声闪避时保留智能配乐的情绪曲线', () => {
   assert.notEqual(off[0], musicFilters(2, 10, { ...mix, duck: false, smart: false }, true)[0])
   assert.ok(on.some((filter) => filter.includes('sidechaincompress')))
   assert.ok(off.every((filter) => !filter.includes('sidechaincompress')))
+})
+
+test('初审遗漏有听写分歧的关联词才合并复核，限原句已分屏文字', async () => {
+  const base = [{ span: { startMs: 0, endMs: 9000 }, offset: 0,
+    cues: [{ startMs: 100, endMs: 5000, text: '这个数据来自演炼场，继续等指挥。' },
+      { startMs: 6000, endMs: 8700, text: '附近都没收到通知。', edited: true }],
+    heard: [{ startMs: 100, endMs: 4900, text: '这个数据来自演练，继续等指挥。' }] }]
+  const known = { id: 1, from: '演炼场', to: '演练场' }
+  const primary = { edits: [], breaks: [{ id: 1, after: '演炼场，' }], music: { mood: 'suspense', payoff: 1 } }
+  const supplemental = { edits: [{ ...known, to: '演出场' }, { ...known, id: 2 }, known] }
+  const mock = (...answers: unknown[]) => {
+    const sent: object[] = []
+    const settings = { hasSubtitleReviewModel: async () => true,
+      agent: (async () => ({ abort() {}, state: { model: { provider: 'test', id: 'test' }, messages: [] },
+        async prompt(value: string) {
+          const reply = answers[sent.push(JSON.parse(value)) - 1]
+          if (reply instanceof Error) throw reply
+          this.state.messages.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify(reply) }] } as never)
+        } })) as unknown as AgentSettings['agent'],
+    }
+    return { sent, settings }
+  }
+  const parts = structuredClone(base), first = mock(primary, supplemental)
+  const result = await reviewCaptions(first.settings, parts, '', new AbortController().signal, ['演练场'])
+  assert.equal(first.sent.length, 2)
+  assert.deepEqual(result?.supplemental, [{ from: known.from, to: known.to, startMs: 100, endMs: 5000 }])
+  assert.equal(result?.music?.mood, 'suspense')
+  const lines = [{ startMs: 100, endMs: 2300, text: '这个数据来自演炼场，' },
+    { startMs: 2400, endMs: 5000, text: '继续等指挥。' }, { startMs: 6100, endMs: 8500, text: '再去演炼场。' }]
+  assert.equal(applyTimedCaptionEdits(lines, result!.supplemental!), 1)
+  assert.deepEqual(lines.map(({ startMs, endMs, text }) => [startMs, endMs, text]),
+    [[100, 2300, '这个数据来自演练场，'], [2400, 5000, '继续等指挥。'], [6100, 8500, '再去演炼场。']])
+  for (const [reply, heard, expectedCalls] of [[{ ...primary, edits: [known] }, base[0].heard[0].text, 1],
+    [primary, base[0].cues[0].text, 1], [primary, base[0].heard[0].text, 2]] as const) {
+    const trial = structuredClone(base), { sent, settings } = mock(reply, new Error('请求失败'))
+    trial[0].heard[0].text = heard
+    const review = await reviewCaptions(settings, trial, '', new AbortController().signal, ['演练场'])
+    assert.equal(sent.length, expectedCalls)
+    assert.equal(review?.music?.mood, 'suspense')
+    assert.equal(review?.supplemental, undefined)
+  }
+})
+
+test('字幕换行避开行首标点和术语内部分隔，能容纳时只用两行', () => {
+  const caption = '请先核实甲ABC，长度是7.25米。'
+  const rows = layoutCaption(caption, 8.6).split('\\N')
+  assert.equal(rows.join(''), caption)
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every((line) => !/^[，。]/u.test(line)))
+  assert.ok(rows.some((line) => line.includes('甲ABC')))
+  assert.ok(rows.some((line) => line.includes('7.25')))
 })
 
 test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出、伴随字幕和精剪回挂', async () => {

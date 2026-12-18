@@ -5,7 +5,7 @@ import { segmentJson, type Segment, type ClipCaptionDraft } from '../../../share
 import { correctText, type Line } from '../asr/subtitles'
 import { alignExportSubtitle, exportSubtitleText } from './subtitle-boundary'
 import { captionTimeline, captionWindows, cleanCaptionSpeech, type Caption, type CaptionPart } from './caption-timeline'
-import { relatedCaptionTerms, type reviewCaptions } from './caption-review'
+import { applyTimedCaptionEdits, relatedCaptionTerms, type reviewCaptions } from './caption-review'
 
 export type ReviewClipCaptions = (parts: CaptionPart[], terms: string, signal: AbortSignal, related?: string[]) => ReturnType<typeof reviewCaptions>
 type Stored = ClipCaptionDraft & { unaligned: number; music?: { mood: 'comic' | 'suspense' | 'jazzy' | 'action'; startMs: number; endMs: number } }
@@ -165,8 +165,9 @@ export class ClipCaptionStore {
     const within = proposed ? cues.filter(({ startMs, endMs }) => startMs < proposed.endMs && endMs > proposed.startMs) : []
     const nested = proposed?.quote ? within.find((cue) => cue.text.includes(proposed.quote!)) : within.at(-1)
     const music = proposed && nested ? { mood: proposed.mood, startMs: nested.startMs, endMs: nested.endMs } : proposed
+    const supplemental = review && review.supplemental ? applyTimedCaptionEdits(cues, review.supplemental) : 0
     const stored: Stored = { state: legacy?.state ?? (review ? 'reviewed' : online ? 'unavailable' : 'local'),
-      cues, original, unaligned: legacy?.unaligned ?? unaligned, corrections: legacy?.corrections ?? (review ? review.count : undefined),
+      cues, original, unaligned: legacy?.unaligned ?? unaligned, corrections: legacy?.corrections ?? (review ? review.count + supplemental : undefined),
       music: legacy?.music ?? music }
     signal.throwIfAborted()
     const spans = parts.map(({ span }) => span)

@@ -34,28 +34,44 @@ const assTime = (ms: number) => {
     pad(Math.floor(cs / 100) % 60) + '.' + pad(cs % 100)
 }
 
+const captionWords = new Intl.Segmenter('zh', { granularity: 'word' })
+const captionGlyphs = new Intl.Segmenter('zh', { granularity: 'grapheme' })
+const closingMarks = /^[，。！？、；：,.!?;:）》】〕」』〉”’…％%]/u
+const openingMarks = /[（(《【〔「『〈“‘]$/u
+
 export function layoutCaption(text: string, budget: number) {
-  const chars = [...text]
-  const rows: string[] = []
-  let from = 0
-  while (from < chars.length) {
-    let next = from, width = 0
-    while (next < chars.length && (next === from || width + captionWidth(chars[next]) <= budget)) {
-      width += captionWidth(chars[next])
-      next++
-    }
-    if (next < chars.length) {
-      const visible = chars.slice(from, next).join('')
-      const preferred = chars.slice(from, next).findLastIndex((char) => /[，。！？、；：\s]/u.test(char))
-      const word = visible.match(/[a-zA-Z0-9.%-]+$/u)?.[0]
-      const acronym = /\p{Script=Han}[A-Z]*$/u.test(visible) && /^[A-Z][A-Z0-9]{0,4}(?![A-Za-z0-9])/u.test(chars.slice(next).join(''))
-      if (preferred >= Math.floor((next - from) * .68)) next = from + preferred + 1
-      else if (acronym && next - (word?.length ?? 0) - 1 > from) next -= (word?.length ?? 0) + 1
-      else if (word && next - word.length > from && /[\w.%]/u.test(chars[next])) next -= word.length
-    }
-    rows.push(chars.slice(from, next).join('').trim())
-    from = next
+  text = text.trim()
+  if (captionWidth(text) <= budget) return text
+  const glyphs = [...captionGlyphs.segment(text)]
+  const edges = glyphs.map(({ index }) => index).concat(text.length)
+  const widths = [0]
+  for (const { segment } of glyphs) widths.push(widths.at(-1)! + captionWidth(segment))
+  const wordEnds = new Set([...captionWords.segment(text)].map(({ index }) => index))
+  const locked = new Set<number>()
+  for (const { 0: term, index } of text.matchAll(/\p{Script=Han}?[A-Z][A-Z0-9]{0,4}(?![A-Za-z0-9])|[A-Za-z０-９0-9]+(?:[.．+-][A-Za-z０-９0-9]+)*[%％]?/gu)) {
+    if (captionWidth(term) > budget && !/[0-9０-９][.．][0-9０-９]/u.test(term)) continue
+    for (let i = index + 1; i < index + term.length; i++) locked.add(i)
   }
+  const last = glyphs.length
+  const legal = edges.map((edge, i) => i === last || !locked.has(edge) &&
+    !closingMarks.test(text.slice(edge).trimStart()) && !openingMarks.test(text.slice(0, edge).trimEnd()))
+  const best: { next: number; rows: number; cost: number }[] = []
+  best[last] = { next: last, rows: 0, cost: 0 }
+  for (let from = last - 1; from >= 0; from--) {
+    for (let to = from + 1; to <= last; to++) {
+      if (!legal[to]) continue
+      const width = widths[to] - widths[from]
+      if (width > budget + .001 && best[from]) break
+      const rows = best[to].rows + 1
+      const cost = best[to].cost + width ** 2 + (to < last && !wordEnds.has(edges[to]) ? 24 : 0)
+      if (!best[from] || rows < best[from].rows || rows === best[from].rows && cost < best[from].cost)
+        best[from] = { next: to, rows, cost }
+      if (width > budget + .001) break
+    }
+  }
+  const rows: string[] = []
+  for (let from = 0; from < last; from = best[from].next)
+    rows.push(text.slice(edges[from], edges[best[from].next]).trim())
   return rows.filter(Boolean).join('\\N')
 }
 
@@ -86,6 +102,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const rowCount = () => layout.split('\\N').length
     if (rowCount() > 2) {
       size = Math.round(font * .86)
+      layout = layoutCaption(safe, budget * font / size)
+    }
+    const widest = Math.max(...layout.split('\\N').map(captionWidth))
+    if (widest > budget * font / size) {
+      size = Math.max(1, Math.floor(budget * font / widest))
       layout = layoutCaption(safe, budget * font / size)
     }
     while (rowCount() * size * 1.25 > 530 && size > 1) {
