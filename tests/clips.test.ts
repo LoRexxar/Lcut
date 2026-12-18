@@ -11,7 +11,8 @@ import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/ex
 import { captionTimeline, captionWidth } from '../src/main/services/extractor/caption-timeline'
 import { applyCaptionReview, applyTimedCaptionEdits, reviewCaptions } from '../src/main/services/extractor/caption-review'
 import type { AgentSettings } from '../src/main/services/agent/runtime'
-import { layoutCaption, musicFilters, subtitleAss } from '../src/main/services/extractor/effects'
+import { layoutCaption, musicFilters, musicOffset, subtitleAss } from '../src/main/services/extractor/effects'
+import { checkedArrangement } from '../src/main/services/extractor/music-library'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { Subtitles, parseSubtitles } from '../src/main/services/asr/subtitles'
 import { cuesInWaveRange, isRangeDrag, waveformRange } from '../src/renderer/src/media/waveRange'
@@ -106,6 +107,22 @@ test('关掉原声闪避时保留智能配乐的情绪曲线', () => {
   assert.notEqual(off[0], musicFilters(2, 10, { ...mix, duck: false, smart: false }, true)[0])
   assert.ok(on.some((filter) => filter.includes('sidechaincompress')))
   assert.ok(off.every((filter) => !filter.includes('sidechaincompress')))
+})
+
+test('模型只能选择候选 ID，试听和导出使用同一素材相位与情绪区间', () => {
+  const allowed = ['source:beat', 'source:quiet']
+  const draft = { trackId: allowed[0], sourceMs: 1700, enterMs: 3000, endMs: 13_000,
+    gain: .82, dip: { startMs: 7000, endMs: 8300 } }
+  assert.equal(checkedArrangement({ ...draft, trackId: 'https://example.invalid/audio' }, allowed, 15_000), undefined)
+  assert.equal(checkedArrangement({ ...draft, endMs: 17_000 }, allowed, 15_000), undefined)
+  const plan = checkedArrangement(draft, allowed, 15_000)!
+  const mix = { smart: true, duck: false, volume: .32, fade: true, trackMs: 4800, arrangement: plan }
+  assert.equal(musicOffset(mix, 0), 3.5)
+  assert.equal(musicOffset(mix, 7), .9)
+  const preview = musicFilters(1, 5, mix, true, 7, 15).join(';')
+  assert.match(preview, /atrim=start=0\.9:duration=5/)
+  assert.match(preview, /\(t\+7\)-7/)
+  assert.doesNotMatch(preview, /sidechaincompress/)
 })
 
 test('初审遗漏有听写分歧的关联词才合并复核，限原句已分屏文字', async () => {

@@ -2,16 +2,21 @@ import type { ExtractInput, Segment } from '../../../shared/ipc/clips'
 import type { Line } from '../asr/subtitles'
 import { captionWidth } from './caption-timeline'
 import type { MusicMood } from './caption-review'
+import type { Arrangement } from './music-library'
 
 export const soundtracks = {
-  comic: { title: 'Kiddie Thief · 喜剧反差', file: 'kiddie-thief.ogg' },
-  suspense: { title: 'Sneaky Detective · 低音悬念', file: 'sneaky-detective.ogg' },
-  jazzy: { title: 'Jazzy Detective · 轻松吐槽', file: 'jazzy-detective.ogg' },
-  action: { title: 'Last Light Charge · 紧张推进', file: 'last-light-charge.ogg' },
-} satisfies Record<MusicMood, { title: string; file: string }>
+  comic: { title: 'Kiddie Thief · 喜剧反差', file: 'kiddie-thief.ogg', artist: 'John Bartmann',
+    page: 'https://freemusicarchive.org/music/John_Bartmann/hide-and-sneak/kiddie-thief/', license: 'CC0 1.0' },
+  suspense: { title: 'Sneaky Detective · 低音悬念', file: 'sneaky-detective.ogg', artist: 'John Bartmann',
+    page: 'https://freemusicarchive.org/music/John_Bartmann/hide-and-sneak/sneaky-detective/', license: 'CC0 1.0' },
+  jazzy: { title: 'Jazzy Detective · 轻松吐槽', file: 'jazzy-detective.ogg', artist: 'John Bartmann',
+    page: 'https://freemusicarchive.org/music/John_Bartmann/Royalty-Free_Soundtrack_Music_Album_Two/jazzy-detective/', license: 'CC0 1.0' },
+  action: { title: 'Last Light Charge · 紧张推进', file: 'last-light-charge.ogg', artist: 'WSOS Live Studio',
+    page: 'https://wsos.app/media/music/LICENSES.json', license: 'CC0 1.0' },
+} satisfies Record<MusicMood, { title: string; file: string; artist: string; page: string; license: string }>
 export type MusicMoment = { mood: MusicMood; startMs: number; endMs: number }
 export type MusicMix = Omit<NonNullable<ExtractInput['music']>, 'track'> &
-  { path?: string; mood?: MusicMood; moment?: MusicMoment }
+  { path?: string; moment?: MusicMoment; arrangement?: Arrangement; trackMs?: number }
 
 export function pickMoment(lines: Line[], parts: Segment[], duration: number): MusicMoment {
   const candidates = lines.map((line, i) => ({ line, score:
@@ -129,19 +134,37 @@ export function audioConcat(parts: Segment[]) {
   return [...filters, parts.map((_, i) => '[a' + i + ']').join('') + 'concat=n=' + parts.length + ':v=0:a=1[a]']
 }
 
+export function musicOffset(mix: MusicMix, offset: number) {
+  const span = mix.trackMs ?? 0
+  const start = (mix.arrangement?.sourceMs ?? 0) + offset * 1000 - (mix.arrangement?.enterMs ?? 0)
+  return span ? ((start % span + span) % span) / 1000 : 0
+}
+
 export function musicFilters(track: number, seconds: number, mix: MusicMix, original: boolean, offset = 0, total = seconds) {
   const time = '(t+' + offset + ')'
   const fade = Math.min(1.1, total / 3)
   const bound = (value: string) => 'clip(' + value + ',0,1)'
   const edge = mix.fade ? `*min(${bound(time + '/' + fade)},${bound('(' + total + '-' + time + ')/' + fade)})` : ''
   let shape = ''
-  if (mix.smart && mix.moment) {
+  if (mix.arrangement) {
+    const { enterMs, endMs, dip, gain } = mix.arrangement
+    const enter = enterMs / 1000, end = endMs / 1000
+    const ramp = Math.min(mix.fade ? .72 : .035, (end - enter) / 3)
+    shape = '*' + gain + '*min(' + bound('(' + time + '-' + enter + ')/' + ramp) + ',' + bound('(' + end + '-' + time + ')/' + ramp) + ')'
+    if (dip) shape += '*(1-0.78*min(' + bound('(' + time + '-' + dip.startMs / 1000 + ')/0.22') + ',' +
+      bound('(' + dip.endMs / 1000 + '-' + time + ')/0.22') + '))'
+  } else if (mix.smart && mix.moment) {
     const hit = mix.moment.startMs / 1000, tail = Math.min(total, mix.moment.endMs / 1000)
     const before = mix.moment.mood === 'comic' ? .66 : .35
     const gain = mix.moment.mood === 'comic' ? .45 : .27
     shape = `*(0.53+0.16*${bound(time + '/' + Math.max(.8, hit))}-(0.50*${bound('(' + time + '-' + (hit - before) + ')/' + before)})+${gain}*${bound('(' + time + '-' + tail + ')/0.32')})`
   }
-  const filters = [`[${track}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=duration=${seconds},asetpts=PTS-STARTPTS,volume='${mix.volume}${edge}${shape}':eval=frame[${original ? 'music' : 'outa'}]`]
+  const source = musicOffset(mix, offset), loop = (mix.trackMs ?? 0) / 1000
+  if (loop > .35) {
+    const phase = 'mod(t+' + source + ',' + loop + ')'
+    shape += '*min(' + bound(phase + '/0.045') + ',' + bound('(' + loop + '-' + phase + ')/0.045') + ')'
+  }
+  const filters = [`[${track}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=start=${source}:duration=${seconds},asetpts=PTS-STARTPTS,volume='${mix.volume}${edge}${shape}':eval=frame[${original ? 'music' : 'outa'}]`]
   if (original && mix.duck) {
     filters.push('[a]asplit[original][side]',
       '[music][side]sidechaincompress=threshold=0.043:ratio=4:attack=30:release=420[duck]',

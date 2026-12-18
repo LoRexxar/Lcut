@@ -10,10 +10,11 @@ import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { Asset, ClipSettings, ExtractInput, Interval, Segment } from '../../../shared/ipc/clips'
 import { formatSubtitles, type Line } from '../asr/subtitles'
-import { audioConcat, audioInputs, musicFilters, pickMoment, soundtracks, subtitleAss, type MusicMix } from './effects'
+import { audioConcat, audioInputs, musicFilters, musicOffset, pickMoment, soundtracks, subtitleAss, type MusicMix } from './effects'
 import { exportSubtitleText } from './subtitle-boundary'
 import { ClipCaptionStore, type ReviewClipCaptions } from './clip-caption-store'
 import type { MusicMood } from './caption-review'
+import { audioDemuxers, MusicLibrary, musicCredit, type Selection } from './music-library'
 
 export type ClipJob = Interval & {
   recordingId: number
@@ -29,6 +30,7 @@ export class Extractor {
   private encoder?: Promise<string>
   private readonly music = new Map<number, string>()
   private readonly captions: ClipCaptionStore
+  readonly musicLibrary: MusicLibrary
   constructor(
     private db: Store['sqlite'],
     private dataDir: string,
@@ -37,7 +39,11 @@ export class Extractor {
     calibrate?: (source: Source, spans: Segment[], signal: AbortSignal) => Promise<Line[][]>,
     polish?: ReviewClipCaptions,
     hotwords?: () => string,
-  ) { this.captions = new ClipCaptionStore(db, calibrate, polish, hotwords) }
+    library?: MusicLibrary,
+  ) {
+    this.captions = new ClipCaptionStore(db, calibrate, polish, hotwords)
+    this.musicLibrary = library ?? new MusicLibrary(db, dataDir, tools, fetch)
+  }
 
   private overrides(): Partial<ClipSettings> {
     const row = this.db.prepare("SELECT value FROM media_settings WHERE key='clips'").pluck().get() as
@@ -130,11 +136,7 @@ export class Extractor {
   private soundtrack(mood: MusicMood) { return join(dirname(this.tools.directory), 'music', soundtracks[mood].file) }
   async selectMusic(file?: string, mood: MusicMood = 'comic') {
     if (!file) file = this.soundtrack(mood)
-    else {
-      const stream = await this.tools.run('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
-        '-show_entries', 'stream=index', '-of', 'csv=p=0', file])
-      if (!stream.trim()) throw new Error('请选择含有音轨的本地音频')
-    }
+    else await this.musicLibrary.duration(file)
     const id = [...this.music].find(([, path]) => path === file)?.[0] ?? this.music.size + 1
     this.music.set(id, file)
     return id
@@ -239,7 +241,9 @@ export class Extractor {
     let captions: Awaited<ReturnType<ClipCaptionStore['prepare']>> | undefined
     let videoMoved = false,
       subtitleMoved = false,
+      creditMoved = false,
       saved = false
+    let credit: ReturnType<Extractor['musicDetails']> | undefined
     const input = sourceInput(src)
     const sourceArgs = [...input.slice(0, -1), '-i', input.at(-1)!]
     const temporary: string[] = []
@@ -291,12 +295,15 @@ export class Extractor {
           outputVideo = '[outv]'
         }
         if (job.music) {
-          const mix = this.chooseMix(job.music, parts, seconds * 1000, captions)
-          inputs.push('-stream_loop', '-1', '-t', String(seconds), '-i', mix.path)
-          filters.push(...musicFilters(parts.length, seconds, mix, audio))
+          const resolved = await this.chooseMix(job.recordingId, job, job.music, captions, !!job.subtitleReview, signal)
+          credit = resolved
+          if (resolved.mix.path) {
+            inputs.push(...this.musicInput(resolved.mix, seconds))
+            filters.push(...musicFilters(parts.length, seconds, resolved.mix, audio))
+          }
         }
         await encode([...inputs, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
-          '-map', outputVideo, ...(job.music ? ['-map', '[outa]'] : audio ? ['-map', '[a]'] : []),
+          '-map', outputVideo, ...(credit?.mix.path ? ['-map', '[outa]'] : audio ? ['-map', '[a]'] : []),
           '-t', String(seconds), ...codec], temp, 0, dirname(job.file))
       } else {
         let offset = 0, concatSeconds = 0, firstVideoTime = 0
@@ -340,12 +347,22 @@ export class Extractor {
         srt = stem + '.srt'
         await writeFile(stem + '.partial.srt', cues.length ? formatSubtitles(cues, 'srt') : '', 'utf8')
       }
+      const creditFile = stem + '.用曲.md'
+      const creditTemp = stem + '.partial.用曲.md'
+      if (credit) {
+        temporary.push(creditTemp)
+        await writeFile(creditTemp, musicCredit(credit.selection, credit, seconds * 1000), 'utf8')
+      }
       signal.throwIfAborted()
       await rename(temp, job.file)
       videoMoved = true
       if (srt) {
         await rename(stem + '.partial.srt', srt)
         subtitleMoved = true
+      }
+      if (credit) {
+        await rename(creditTemp, creditFile)
+        creditMoved = true
       }
       signal.throwIfAborted()
       this.db.transaction(() => {
@@ -373,6 +390,7 @@ export class Extractor {
       const warnings = []
       if (captions?.unaligned) warnings.push(`有 ${captions.unaligned} 条字幕无法核实裁剪处的文字，导出已标注待校对，原字幕已保留。`)
       if (job.subtitleReview && captions?.state !== 'reviewed') warnings.push('模型精校未应用，已导出本地字幕。')
+      if (credit?.selection?.fallback) warnings.push(credit.selection.fallback)
       return warnings.join(' ') || undefined
     } finally {
       await Promise.all(temporary.map((file) => rm(file, { force: true })))
@@ -383,6 +401,7 @@ export class Extractor {
             stem + '.partial.srt',
             ...(videoMoved ? [job.file] : []),
             ...(subtitleMoved && srt ? [srt] : []),
+            ...(creditMoved ? [stem + '.用曲.md'] : []),
           ].map((f) => rm(f, { force: true })),
         )
     }
@@ -411,14 +430,40 @@ export class Extractor {
     return { ...options, path, smart }
   }
 
-  private chooseMix(mix: MusicMix, parts: Segment[], duration: number,
-    captions?: Awaited<ReturnType<ClipCaptionStore['prepare']>>) {
+  private musicDetails(mix: MusicMix, selection?: Selection) {
+    const bundled = (Object.keys(soundtracks) as MusicMood[]).find((mood) => this.soundtrack(mood) === mix.path)
+    const track = selection?.track
+    const reference = track ?? (bundled ? soundtracks[bundled] : undefined)
+    return { mix, selection, name: reference?.title ?? (mix.path ? basename(mix.path) : '无配乐'),
+      page: reference?.page, artist: reference?.artist, license: reference?.license }
+  }
+
+  private async chooseMix(recordingId: number, range: Interval, mix: MusicMix,
+    captions: Awaited<ReturnType<ClipCaptionStore['prepare']>> | undefined, explicit: boolean, signal: AbortSignal) {
+    const parts = segmentsOf(range), duration = activeDuration(range)
     const suggested = captions?.music
-    const moment = mix.smart ? suggested && suggested.startMs >= duration * .40 ? suggested :
-      { ...pickMoment(captions?.cues ?? [], parts, duration), ...(suggested && { mood: suggested.mood }) } : undefined
-    const path = mix.path ?? this.soundtrack(moment?.mood ?? 'comic')
-    const selected = (Object.keys(soundtracks) as MusicMood[]).find((mood) => this.soundtrack(mood) === path)
-    return { ...mix, path, moment: moment && { ...moment, mood: selected ?? moment.mood } }
+    const moment = suggested && suggested.startMs >= duration * .40 ? suggested :
+      { ...pickMoment(captions?.cues ?? [], parts, duration), ...(suggested && { mood: suggested.mood }) }
+    if (mix.path) {
+      const path = mix.path, trackMs = await this.musicLibrary.duration(path, signal).catch(() => undefined)
+      signal.throwIfAborted()
+      const mood = (Object.keys(soundtracks) as MusicMood[]).find((item) => this.soundtrack(item) === path)
+      if (trackMs) return this.musicDetails({ ...mix, trackMs, moment: mix.smart ? { ...moment, mood: mood ?? moment.mood } : undefined })
+      return this.musicDetails({ ...mix, path: undefined }, { plan: { trackId: 'none', sourceMs: 0, enterMs: 0, endMs: duration, gain: 0 },
+        fallback: '手选曲目无法读取，已保留原声。' })
+    }
+    const authorized = explicit || !!this.db.prepare(`SELECT 1 FROM highlights WHERE recording_id=? AND start_ms=? AND end_ms=? AND segments_json IS ?
+      AND source IN ('ai_auto','favorite') AND status<>'dismissed' LIMIT 1`)
+      .get(recordingId, range.startMs, range.endMs, segmentJson(range))
+    const selected = await this.musicLibrary.choose({ recordingId, cuts: JSON.stringify(parts), title: range.title, durationMs: duration,
+      cues: captions?.cues ?? [], moment, authorized }, signal)
+    return this.musicDetails({ ...mix, path: selected.path, moment,
+      arrangement: selected.plan, trackMs: selected.durationMs }, selected)
+  }
+
+  private musicInput(mix: MusicMix, seconds: number, offset = 0) {
+    return ['-stream_loop', '-1', '-protocol_whitelist', 'file,pipe', '-format_whitelist', audioDemuxers,
+      '-t', String(musicOffset(mix, offset) + seconds + .1), '-i', mix.path!]
   }
 
   private async hasAudio(src: Source, signal: AbortSignal) {
@@ -426,15 +471,16 @@ export class Extractor {
       '-show_entries', 'stream=index', '-of', 'csv=p=0', ...sourceInput(src)], 30_000, signal)).trim() !== ''
   }
 
-  async mixPreview(id: number, range: Interval, music: NonNullable<ExtractInput['music']>) {
+  async mixPreview(id: number, range: Interval, music: NonNullable<ExtractInput['music']>, subtitleReview = false) {
     const src = await this.source(id)
     if (!src || range.endMs > this.recording(id).durationMs) throw new Error('请先选择可以播放的片段')
     const signal = AbortSignal.timeout(75_000)
     const parts = segmentsOf(range), duration = activeDuration(range)
     const options = this.musicOptions(music)
-    const captions = options.smart ? await this.captions.prepare(id, src, parts, false, signal) : undefined
-    const mix = this.chooseMix(options, parts, duration, captions)
-    const startMs = Math.max(0, Math.min(duration - 12_000, (mix.moment?.startMs ?? 0) - 5500))
+    const captions = options.smart ? await this.captions.prepare(id, src, parts, subtitleReview && this.settings().autoPolish, signal) : undefined
+    const { mix, name } = await this.chooseMix(id, range, options, captions, subtitleReview, signal)
+    const focus = mix.arrangement?.dip?.startMs ?? (mix.arrangement?.enterMs || mix.moment?.startMs || 0)
+    const startMs = Math.max(0, Math.min(duration - 12_000, focus - 5500))
     const endMs = Math.min(duration, startMs + 12_000)
     let at = 0
     const sections = parts.flatMap((part) => {
@@ -446,19 +492,20 @@ export class Extractor {
     const input = sourceInput(src)
     const inputs = original ? audioInputs([...input.slice(0, -1), '-i', input.at(-1)!], sections) : []
     const seconds = (endMs - startMs) / 1000
-    const bundled = (Object.keys(soundtracks) as MusicMood[]).find((mood) => this.soundtrack(mood) === mix.path)
-    const filters = [...(original ? audioConcat(sections) : []),
-      ...musicFilters(original ? sections.length : 0, seconds, mix, original, startMs / 1000, duration / 1000)]
-    const task = this.tools.streamFFmpeg([...inputs, '-stream_loop', '-1',
-      ...(bundled && startMs ? ['-ss', String(startMs / 1000 % 32)] : []),
-      '-t', String(seconds), '-i', mix.path, '-filter_complex_threads', '1', '-filter_complex', filters.join(';'),
-      '-map', '[outa]', '-t', String(seconds), '-c:a', 'libmp3lame', '-b:a', '96k', '-f', 'mp3', 'pipe:1'], signal)
+    const filters = original ? audioConcat(sections) : []
+    if (mix.path) {
+      inputs.push(...this.musicInput(mix, seconds, startMs / 1000))
+      filters.push(...musicFilters(original ? sections.length : 0, seconds, mix, original, startMs / 1000, duration / 1000))
+    } else if (!original) inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo')
+    const task = this.tools.streamFFmpeg([...inputs,
+      ...(filters.length ? ['-filter_complex_threads', '1', '-filter_complex', filters.join(';')] : []),
+      '-map', mix.path ? '[outa]' : original ? '[a]' : '0:a:0', '-t', String(seconds), '-c:a', 'libmp3lame', '-b:a', '96k', '-f', 'mp3', 'pipe:1'], signal)
     const [bytes] = await Promise.all([(async () => {
       const chunks: Buffer[] = []
       for await (const chunk of task.stdout) chunks.push(chunk as Buffer)
       return Buffer.concat(chunks).toString('base64')
     })(), task.done])
-    return { audio: bytes, name: bundled ? soundtracks[bundled].title : basename(mix.path), startMs }
+    return { audio: bytes, name, startMs }
   }
 
   list(id: number): Asset[] {

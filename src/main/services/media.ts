@@ -50,6 +50,7 @@ import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
 import { reviewCaptions } from './extractor/caption-review'
 import { soundtracks } from './extractor/effects'
+import { arrangeMusic, audioExtensions, MusicLibrary } from './extractor/music-library'
 import type { Job } from '../../shared/ipc'
 
 type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
@@ -207,8 +208,9 @@ export function createMedia(
     queueAsrBatch(candidates, undefined, true, true)
   }
   const source = (id: number) => library.pick(id)
+  const musicLibrary = new MusicLibrary(db, dataDir, tools, request, arrangeMusic(aiSettings))
   const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal),
-    (parts, hotwords, signal, related) => reviewCaptions(aiSettings, parts, hotwords, signal, related), () => settings.read().hotwords)
+    (parts, hotwords, signal, related) => reviewCaptions(aiSettings, parts, hotwords, signal, related), () => settings.read().hotwords, musicLibrary)
   const readWaveform = (id: number, signal?: AbortSignal) => {
     const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
     if (!row) throw new Error('录像不存在')
@@ -747,13 +749,25 @@ export function createMedia(
     clipSettings: () => extractor.settings(),
     clipAutoPolish: (enabled) => extractor.autoPolish(enabled),
     clipSubtitleDraft: ({ recordingId, range, polish }) => extractor.captionDraft(recordingId, range, polish, AbortSignal.timeout(90_000)),
-    clipMixPreview: ({ recordingId, range, music }) => extractor.mixPreview(recordingId, range, music),
+    clipMixPreview: ({ recordingId, range, music, subtitleReview }) => extractor.mixPreview(recordingId, range, music, subtitleReview),
+    async clipMusicSources(change) {
+      if (!change) return musicLibrary.sources()
+      if (change.action === 'online') return musicLibrary.sources({ online: change.value })
+      if (change.action === 'refresh') return musicLibrary.sources({ refresh: true })
+      if (change.action === 'remove') return musicLibrary.sources({ remove: change.index })
+      const result = await dialog.showOpenDialog(window(), { title: '添加本地音乐目录', properties: ['openDirectory', 'multiSelections'] })
+      return musicLibrary.sources(result.canceled ? undefined : { add: result.filePaths })
+    },
+    async clipMusicReference(id) {
+      const page = musicLibrary.reference(id)
+      if (page) await shell.openExternal(page)
+    },
     async clipMusic(kind) {
       let file: string | undefined
       if (kind === 'file') {
         const result = await dialog.showOpenDialog(window(), {
           title: '选择本地配乐', properties: ['openFile'],
-          filters: [{ name: '音频文件', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus'] }],
+          filters: [{ name: '音频文件', extensions: audioExtensions }],
         })
         if (result.canceled) return null
         file = result.filePaths[0]

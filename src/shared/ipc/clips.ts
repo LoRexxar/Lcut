@@ -62,15 +62,20 @@ export const clipInputs = {
   assetAction: z.object({ id, action: z.enum(['reveal', 'open', 'copy', 'remove']) }),
   clipSettings: z.undefined(),
   clipMusic: z.enum(['builtin', 'file', 'comic', 'suspense', 'jazzy', 'action']),
+  clipMusicSources: z.discriminatedUnion('action', [z.object({ action: z.enum(['add', 'refresh']) }),
+    z.object({ action: z.literal('online'), value: z.boolean() }), z.object({ action: z.literal('remove'), index: z.number().int().nonnegative() })]).optional(),
+  clipMusicReference: z.string().max(48),
   clipAutoPolish: z.boolean(),
   clipSubtitleDraft: z.object({ recordingId: id, range: interval, polish: z.boolean().default(false) }),
-  clipMixPreview: z.object({ recordingId: id, range: interval, music: mix }),
+  clipMixPreview: z.object({ recordingId: id, range: interval, music: mix, subtitleReview: z.boolean().optional() }),
   clipPreference: z.object({ key: z.enum(['directory', 'editor']), reset: z.boolean() }),
 }
 export type Interval = z.infer<typeof interval>
 export type Favorite = Interval & { id: number; recordingId: number; recordingTitle: string }
 export type ExtractInput = z.infer<typeof clipInputs.extract>
 export type ClipMusic = { id: number; name: string; url: string }
+export type ClipMusicSources = { online: boolean; directories: string[]; localCount: number;
+  onlineCounts: { id: string; count: number }[]; references: { id: string; title: string; artist: string }[] }
 export type Asset = {
   id: number
   clipId: number | null
@@ -118,6 +123,8 @@ export interface ClipResults {
   assetAction: void
   clipSettings: ClipSettings
   clipMusic: ClipMusic | null
+  clipMusicSources: ClipMusicSources
+  clipMusicReference: void
   clipAutoPolish: ClipSettings
   clipSubtitleDraft: ClipCaptionDraft
   clipMixPreview: { audio: string; name: string; startMs: number }

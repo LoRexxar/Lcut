@@ -1161,4 +1161,10 @@ legend {
 .clip-effect-fields { display: grid; gap: .7rem; padding-top: .75rem; }
 .clip-effect-fields > label, .clip-music-options, .clip-music-preview { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; }
 .clip-effect-fields input[type='range'] { width: min(250px, 100%); }
+.clip-source-options { min-width: 0; }
+.clip-source-directory { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.clip-source-directory code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-source-directory button { flex: none; }
+.clip-source-references { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .45rem; }
+.clip-source-references button { white-space: normal; text-align: left; }
 .clip-music-preview audio { width: min(300px, 100%); height: 38px; }

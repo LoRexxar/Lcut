@@ -4,7 +4,8 @@ import { Segments, Pill } from '../ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Favorite, ClipCaptionDraft, ClipMusic, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
+import type { Favorite, ClipCaptionDraft, ClipMusic, ClipMusicSources, ClipSettings, ExtractInput, Interval, Playback, clipInputs } from '../../../shared/ipc/clips'
+import type { z } from 'zod'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { segmentsOf, type Segment } from '../../../shared/ipc/clips'
@@ -84,6 +85,7 @@ export function Clips({
     [srt, setSrt] = useState(false)
   const [burn, setBurn] = useState<ExtractInput['burn']>()
   const [track, setTrack] = useState<ClipMusic>()
+  const [musicSources, setMusicSources] = useState<ClipMusicSources>()
   const [musicChoice, setMusicChoice] = useState<'none' | 'auto' | 'comic' | 'suspense' | 'jazzy' | 'action' | 'file'>('none')
   const [mixPreview, setMixPreview] = useState<{ url: string; name: string; startMs: number }>()
   const [polish, setPolish] = useState(false)
@@ -172,8 +174,11 @@ export function Clips({
     )
     return () => { live = false }
   }, [active, recordingId, draft, validDraft, captionRevision, cues])
-  useEffect(() => { setMixPreview(undefined) }, [draft, ranges, musicChoice, track, volume, fade, duck])
+  useEffect(() => { setMixPreview(undefined) }, [draft, ranges, musicChoice, track, volume, fade, duck, musicSources, polish])
   useEffect(() => () => { if (mixPreview) URL.revokeObjectURL(mixPreview.url) }, [mixPreview])
+  function changeMusicSources(change?: z.input<typeof clipInputs.clipMusicSources>) {
+    void act(async () => setMusicSources(await media('clipMusicSources', change)))
+  }
   useEffect(() => {
     if (!active) return
     let live = true
@@ -536,11 +541,35 @@ export function Clips({
                   <option value="file">选择本地音频</option>
                 </select></label>
                 {music && <button disabled={busy || !exportRanges.length} onClick={() => void act(async () => {
-                  const result = await media('clipMixPreview', { recordingId, range: exportRanges[0], music })
+                  const result = await media('clipMixPreview', { recordingId, range: exportRanges[0], music, subtitleReview: effects.subtitleReview })
                   const bytes = Uint8Array.from(atob(result.audio), (char) => char.charCodeAt(0))
                   setMixPreview({ ...result, url: URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' })) })
                 })}>试听原声混音</button>}
               </div>
+              <details className="clip-source-options" onToggle={(event) => {
+                if (event.currentTarget.open && !musicSources) changeMusicSources()
+              }}>
+                <summary>智能配乐曲源</summary>
+                {musicSources && <div className="clip-effect-fields">
+                  <label><input type="checkbox" checked={musicSources.online} disabled={busy} onChange={(event) =>
+                    changeMusicSources({ action: 'online', value: event.target.checked })} /> 使用在线曲库</label>
+                  <small>{musicSources.onlineCounts.map(({ id, count }) => `${{ ncs: 'NCS', wsos: 'WSOS', wikimedia: '维基共享' }[id] ?? id} ${count} 首`).join(' · ')} · 内置 4 首</small>
+                  <div className="buttons">
+                    <button disabled={busy} onClick={() => changeMusicSources({ action: 'add' })}>添加音乐目录</button>
+                    <button disabled={busy} onClick={() => changeMusicSources({ action: 'refresh' })}>刷新曲库</button>
+                    <small>本地 {musicSources.localCount} 首</small>
+                  </div>
+                  {musicSources.directories.map((path, index) => <div key={path} className="clip-source-directory">
+                    <code title={path}>{path}</code><button disabled={busy} aria-label={`移除音乐目录 ${path}`}
+                      onClick={() => changeMusicSources({ action: 'remove', index })}>移除</button>
+                  </div>)}
+                  <details><summary>流行曲来源参考 · {musicSources.references.length} 首</summary>
+                    <small>仅打开原曲页面。已有音频可以通过本地目录或手选单曲使用。</small>
+                    <div className="clip-source-references">{musicSources.references.map(({ id, title, artist }) =>
+                      <button key={id} onClick={() => void act(async () => media('clipMusicReference', id))}>{title} · {artist}</button>)}</div>
+                  </details>
+                </div>}
+              </details>
               {mixPreview && <div className="clip-music-preview"><small>{mixPreview.name} · 片内 {time(mixPreview.startMs)} 起</small>
                 <audio controls src={mixPreview.url} preload="metadata" aria-label="试听原声混音" /></div>}
               {music && <>
@@ -552,7 +581,8 @@ export function Clips({
                   <label><input type="checkbox" checked={fade} onChange={(e) => setFade(e.target.checked)} /> 淡入淡出</label>
                   <label><input type="checkbox" checked={duck} onChange={(e) => setDuck(e.target.checked)} /> 原声响起时压低配乐</label>
                 </div>
-                <small>{music.smart ? '智能配乐在关键台词前减弱，结束后轻抬。' : '本地曲目循环至片尾。'} 闪避依据实际原声，含游戏声和已有音乐。</small>
+                <small>{musicChoice === 'auto' ? '高光和收藏可用已配置模型按片内字幕安排音乐，普通片段沿用本次精校开关。导出会附用曲清单。' :
+                  '闪避依据实际原声，含游戏声和已有音乐。'}</small>
               </>}
             </div>
           </details>
