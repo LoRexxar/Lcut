@@ -29,7 +29,12 @@ export const mediaInputs = {
     engine: asrEngine.optional(),
   }),
   pauseZspaceSubtitles: z.union([id, libraryScope]).optional(),
-  retryFailedAsr: z.union([id, libraryScope.extend({ zspaceOnly: z.boolean().optional() })]).optional(),
+  retryFailedAsr: z.union([id, libraryScope.extend({ zspaceOnly: z.boolean().optional(), jobId: id.optional(),
+    asOf: z.number().int().nonnegative().optional(), throughJobId: z.number().int().nonnegative().optional() })]).optional(),
+  asrQueue: libraryScope.extend({ tab: z.enum(['running','pending','waiting','failed','history']),
+    offset: z.number().int().nonnegative().default(0) }),
+  asrRecordingState: id,
+  ignoreAsrFailure: libraryScope.extend({ jobId: id.optional(), asOf: z.number().int().nonnegative(), throughJobId: z.number().int().nonnegative() }),
   waveform: id,
   fillSubtitles: libraryScope.pick({ groupId: true }).optional(),
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
@@ -95,7 +100,18 @@ export type WaitingFile = {
   bytes: number
   since: number
   changed: number
+  recordingId?: number
 }
+export type AsrQueueItem = {
+  jobId: number | null; recordingId: number | null; title: string; location: string | null
+  status: 'running' | 'pending' | 'waiting' | 'failed' | 'ignored' | 'succeeded' | 'cancelled'
+  error: string | null; progress: number; position: number | null; asOf: number | null; file?: WaitingFile
+}
+export type AsrQueuePage = {
+  counts: Record<'running' | 'pending' | 'waiting' | 'failed' | 'history', number>
+  items: AsrQueueItem[]; asOf: number; throughJobId: number; offset: number; limit: number
+}
+export type AsrRecordingState = { status: string; error: string | null }
 type SubtitleCounts = { total: number; ready: number; pending: number; queued: number; failed: number }
 export type ZspaceSubtitleState = SubtitleCounts & {
   pausable: number
@@ -162,6 +178,9 @@ export interface MediaResults
   initZspaceSubtitles: { queued: { id: number; title: string }[]; remaining: number; jobs: number[] }
   pauseZspaceSubtitles: number
   retryFailedAsr: number[]
+  asrQueue: AsrQueuePage
+  asrRecordingState: AsrRecordingState
+  ignoreAsrFailure: number
   waveform: Waveform
   fillSubtitles: void
   readWaiting: void

@@ -276,19 +276,22 @@ export const jobs = sqliteTable(
     type: text('type').notNull(),
     payloadJson: text('payload_json').notNull(),
     priority: integer('priority').notNull().default(0),
-    status: text('status', { enum: ['pending', 'running', 'succeeded', 'failed', 'cancelled'] })
+    status: text('status', { enum: ['pending', 'running', 'waiting', 'succeeded', 'failed', 'cancelled', 'ignored'] })
       .notNull()
       .default('pending'),
     progress: integer('progress').notNull().default(0),
     attempts: integer('attempts').notNull().default(0),
     maxAttempts: integer('max_attempts').notNull().default(3),
     lastError: text('last_error'),
+    resumeAt: integer('resume_at'),
     createdAt: timestamp('created_at'),
     updatedAt: timestamp('updated_at'),
   },
   (t) => [
     index('jobs_dispatch').on(t.type, t.status, t.priority, t.id),
     index('jobs_status_id').on(t.status, t.id),
+    index('jobs_asr_recording').on(sql`json_extract(CASE WHEN json_valid(${t.payloadJson}) THEN ${t.payloadJson} ELSE '{}' END,'$.id')`, t.id)
+      .where(sql`${t.type}='asr'`),
   ],
 )
 

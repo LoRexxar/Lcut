@@ -33,6 +33,7 @@ import type { Desktop, Job, Overview, Settings } from '../../shared/ipc'
 import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
+import { AsrQueue } from './media/AsrQueue'
 import type { Interval } from '../../shared/ipc/clips'
 import { Clips, ClipPreferences } from './media/Clips'
 import { notify, Pill, Segments, Toasts } from './ui'
@@ -82,6 +83,8 @@ const navGroups = [
 const labels = {
   pending: '等待中',
   running: '执行中',
+  waiting: '等待录制结束',
+  ignored: '已忽略',
   succeeded: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -215,13 +218,11 @@ function Status({ info }: { info: Overview }) {
 function Tasks({
   jobs,
   retry,
-  retryAsr,
   cancel,
   refresh,
   busy,
 }: {
   jobs: Job[]
-  retryAsr: () => void
   retry: (id: number) => void
   cancel: (id: number) => void
   refresh: () => void
@@ -252,14 +253,12 @@ function Tasks({
         <div className="buttons">
           <select aria-label="任务类型" value={kind} onChange={(e) => setKind(e.target.value)}>
             <option value="">全部类型</option>
-            {Object.entries(jobNames).map(([k, v]) => (
+            {Object.entries(jobNames).filter(([kind]) => kind !== 'asr').map(([k, v]) => (
               <option key={k} value={k}>
                 {v}
               </option>
             ))}
           </select>
-          {jobs.some((j) => j.type === 'asr' && j.status === 'failed') &&
-            <button disabled={busy} onClick={retryAsr}>重试失败转写</button>}
           <button type="button" onClick={refresh} disabled={busy}><RefreshCw size={15} />刷新任务</button>
         </div>
       </div>
@@ -315,6 +314,7 @@ function Tasks({
 }
 
 function App() {
+  const [taskTab, setTaskTab] = useState('asr')
   const [assetRecording, setAssetRecording] = useState<number>()
   const [publishAsset, setPublishAsset] = useState<number>()
   function viewAssets(id?: number) { setAssetRecording(id); setPage('成片与片段') }
@@ -519,17 +519,17 @@ function App() {
           {page === '系统状态概览' &&
             (info ? <Status info={info} /> : (busy || loadingOverview) && <LoaderCircle className="spin" />)}
           {page === '任务中心' && (
-            <Tasks
-              jobs={jobs}
+            <div className="media-stack">
+              <Segments label="任务中心视图" value={taskTab} change={setTaskTab}
+                choices={ [['asr','转写队列'], ['other','其他任务']] } />
+              {taskTab === 'asr' ? <AsrQueue /> : <Tasks
+              jobs={jobs.filter((job) => job.type !== 'asr')}
               busy={busy}
               refresh={() => void action(async () => setJobs(await api.listJobs()))}
-              retryAsr={() => void action(async () => {
-                const ids = await api.media('retryFailedAsr', undefined)
-                notify(ids.length ? '已重新安排 ' + ids.length + ' 场转写' : '当前录像没有待重试的失败转写')
-              })}
               retry={(id) => void action(() => api.retryJob(id))}
               cancel={(id) => void action(() => api.media('cancel', id))}
-            />
+              />}
+            </div>
           )}
           {page === '录像库' && (
             <LibraryPage
@@ -544,6 +544,7 @@ function App() {
                 setPage('AI 助手')
               }}
               viewClip={viewClip}
+              openAsrQueue={() => { setTaskTab('asr'); setPage('任务中心') }}
               openNas={() => {
                 setCategory('极空间与同步')
                 setPage('设置')

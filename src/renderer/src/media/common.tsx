@@ -6,8 +6,10 @@ export const statusName: Record<string, string> = {
   pending: '待转写',
   queued: '排队中',
   running: '转写中',
+  waiting: '等待录制结束',
   ready: '已生成',
   failed: '失败',
+  ignored: '已忽略失败',
 }
 export const time = (n: number) =>
   [Math.floor(n / 3600000), Math.floor(n / 60000) % 60, Math.floor(n / 1000) % 60]

@@ -28,7 +28,9 @@ import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
 import { Storage } from './sync/storage'
 import { Sync, type SyncTask } from './sync'
-import type { JobQueue } from './queue'
+import { WaitForRecording, type JobQueue } from './queue'
+import { asrRecording } from './queue/asr-order'
+import { AsrQueueView } from './queue/asr-view'
 import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
 import { spawn } from 'node:child_process'
 import { Accounts } from './publish/accounts'
@@ -83,27 +85,29 @@ export function createMedia(
   const waveforms = new Waveforms(dataDir, tools)
   const skills = new HighlightSkills(db, dataDir, join(tools.directory, '..', 'skills'))
   const zspaceSubtitles = new ZspaceSubtitles(db)
+  const transcriptionQueue = new AsrQueueView(db)
   const groupRecord = `(@group IS NULL OR EXISTS(
     SELECT 1 FROM recording_locations loc JOIN storage_directories dir ON dir.id=loc.directory_id
     WHERE loc.recording_id=r.id AND loc.state='present' AND dir.group_id=@group
   ))`
   type AsrInput = Params<'asr'> & { force?: boolean }
-  type AsrPayload = AsrInput & { automatic?: boolean; revision?: number | null; zspaceInit?: number }
+  type AsrPayload = AsrInput & { automatic?: boolean; revision?: number | null; zspaceInit?: number; partial?: boolean }
   type ActiveAsr = { id: number; status: string; payload_json: string }
   type AsrCandidate = { id: number; revision: number | null }
-  const activeAsr = "FROM jobs WHERE type='asr' AND status IN ('pending','running')"
+  const activeAsr = "FROM jobs WHERE type='asr' AND status IN ('pending','running','waiting')"
   const findActiveAsr = db.prepare(`SELECT id,status,payload_json ${activeAsr}
-    AND json_extract(payload_json,'$.id')=? ORDER BY status='pending' DESC,id LIMIT 1`)
+    AND ${asrRecording('jobs')}=? ORDER BY status='running',id LIMIT 1`)
   const findRevision = db.prepare('SELECT recorded_at FROM recordings WHERE id=?').pluck()
-  const setQueued = db.prepare("UPDATE recordings SET asr_status='queued' WHERE id=?")
   const updateAsrJob = db.prepare('UPDATE jobs SET priority=max(priority,?),payload_json=? WHERE id=?')
+  const wakeAsr = db.prepare("UPDATE jobs SET status='pending',resume_at=NULL WHERE id=? AND status='waiting'")
   function prepareAsr(payload: AsrPayload, active: ActiveAsr | undefined, priority: number) {
     const { denoise, force, automatic, engine, revision } = payload
     if (active) {
-      if (active.status === 'pending') {
+      if (active.status !== 'running') {
         const pending = JSON.parse(active.payload_json) as AsrPayload
         if ((force || !pending.force) && (priority || !automatic) && (!automatic || pending.automatic))
-          updateAsrJob.run(priority, JSON.stringify(payload), active.id)
+          updateAsrJob.run(priority, JSON.stringify({ ...payload, zspaceInit: payload.zspaceInit ?? pending.zspaceInit }), active.id)
+        if (payload.partial) wakeAsr.run(active.id)
         return active.id
       }
       const running = JSON.parse(active.payload_json) as AsrPayload
@@ -112,15 +116,15 @@ export function createMedia(
         throw new Error('此录像正在转写，请等待任务结束后再重跑去背景音转写')
       if (force) {
         if (running.force && running.engine === engine && running.revision === revision) return active.id
-      } else if (!priority || running.revision === revision) return active.id
+      } else if (!running.partial || payload.partial || running.revision === revision) return active.id
     }
-    if (!active) setQueued.run(payload.id)
     return payload
   }
-  const queueAsr = db.transaction((input: AsrInput, automatic = false, priority = 0, zspaceInit?: number) => {
+  const queueAsr = db.transaction((input: AsrInput & { partial?: boolean }, automatic = false, priority = 0, zspaceInit?: number) => {
     const revision = findRevision.get(input.id) as number | null | undefined
     if (revision === undefined) throw new Error('录像已移除')
     const result = prepareAsr({ ...input, automatic, revision, zspaceInit }, findActiveAsr.get(input.id) as ActiveAsr | undefined, priority)
+    recordingsChanged()
     if (typeof result !== 'number') return queue().enqueue('asr', result, 1, priority)
     queue().notify()
     return result
@@ -132,7 +136,7 @@ export function createMedia(
       ${activeAsr}`).all() as (ActiveAsr & { recordingId: number })[]
     for (const job of jobs) {
       const existing = active.get(job.recordingId)
-      if (!existing || (job.status === existing.status ? job.id < existing.id : job.status === 'pending'))
+      if (!existing || (job.status === existing.status ? job.id < existing.id : job.status !== 'running'))
         active.set(job.recordingId, job)
     }
 
@@ -140,6 +144,7 @@ export function createMedia(
       prepareAsr({ id, revision, automatic, ...(forceEngine && { engine: forceEngine, force: true }) }, active.get(id), 0))
     const pending = results.filter((result): result is AsrPayload => typeof result !== 'number')
     const inserted = queue().enqueueBatch('asr', pending, 1)
+    if (results.length) recordingsChanged()
     if (results.length && !inserted.length) queue().notify()
     let offset = 0
     return results.map((result) => typeof result === 'number' ? result : inserted[offset++])
@@ -168,10 +173,17 @@ export function createMedia(
     recordingsChanged()
     if (!state.partial && deferredSync.delete(id) && !state.reread) sync.trigger('after_asr', id)
 
+    const active = findActiveAsr.get(id) as ActiveAsr | undefined
+    if (!state.partial && active?.status === 'waiting') {
+      wakeAsr.run(active.id)
+      queue().notify()
+      return active.id
+    }
     if (!state.requested && (aiSettings.read().autoAsr === 'off' || !autoAsrDirectory.get(dir))) return
+    if (!state.requested && !state.reread && db.prepare("SELECT 1 FROM recordings WHERE id=? AND asr_status='ignored'").get(id)) return
     if (!state.reread && db.prepare('SELECT 1 FROM transcripts WHERE recording_id=? AND is_active').get(id))
       return
-    return queueAsr({ id }, !state.requested, state.priority)
+    return queueAsr({ id, partial: state.partial }, !state.requested, state.priority)
   }
   const library: Library = new Library(
     db,
@@ -180,6 +192,7 @@ export function createMedia(
     () => settings.read().quietSeconds * 1000,
     (id) => enqueue('scan', { id }, true),
     {
+      changed: recordingsChanged,
       ready: (id, dir, state) => {
         const job = onReady(id, dir, state)
         if (!state.partial) sync.trigger('after_ready', id, dir, job)
@@ -200,7 +213,7 @@ export function createMedia(
   function fill(dir: number) {
     const candidates = db
       .prepare(
-        `SELECT r.id,r.recorded_at revision FROM recordings r WHERE EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+        `SELECT r.id,r.recorded_at revision FROM recordings r WHERE r.asr_status<>'ignored' AND EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND d.auto_asr AND d.kind='local' AND NOT d.is_cache AND d.id=?)
       AND NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active) ORDER BY r.recorded_at DESC,r.id DESC`,
       )
@@ -295,12 +308,6 @@ export function createMedia(
     for (const skill of names) enqueue('ai_summary', { id, transcript, skill, automatic: true }, true)
   }
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
-  const restoreStatus = (id: number, fallback: string) =>
-    db
-      .prepare(
-        `UPDATE recordings SET asr_status=CASE WHEN EXISTS(SELECT 1 FROM transcripts WHERE recording_id=? AND is_active=1) THEN 'ready' ELSE ? END WHERE id=?`,
-      )
-      .run(id, fallback, id)
 
   const handlers: Record<string, { concurrency: number; run: Run }> = {
     library_manage: {
@@ -370,11 +377,12 @@ export function createMedia(
     asr: {
       concurrency: 1,
       async run(job, p, signal) {
-        const { id, engine, denoise, automatic, force } = JSON.parse(job.payloadJson) as AsrPayload
+        const { id, engine, denoise, automatic, force, partial } = JSON.parse(job.payloadJson) as AsrPayload
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
-        db.prepare("UPDATE recordings SET asr_status='running' WHERE id=?").run(id)
+        if (findRevision.get(id) === undefined) throw new Error('录像已移除')
+        let local: Awaited<ReturnType<Library['asrLocal']>>
         try {
-          const local = await library.pick(id, false, false, true)
+          local = await library.asrLocal(id, !!partial)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
           // 自动任务在执行时读取优先级，排队中的旧任务也随配置生效。
           const engines = engine && !automatic ? [engine] : aiSettings.asrPriority()
@@ -385,8 +393,8 @@ export function createMedia(
             return lines
           }, signal)
           const result =
-            typeof local === 'string'
-              ? await run(local, duration)
+            local
+              ? await run(local.path, duration)
               : await asr.withRemoteAudio(
                   await sync.asrRemote(id, signal),
                   signal,
@@ -398,6 +406,8 @@ export function createMedia(
           const configured = autoHighlightSkills(db, id, null)
           const names = configured ?? autoHighlightSkills(db, id, await skills.enabledNames())
           signal.throwIfAborted()
+          if (local && !partial) await library.verifyAsrSource(local)
+          signal.throwIfAborted()
           db.transaction(() => {
             const transcript = subs.save(id, result.engine === 'offline' ? 'sensevoice' : result.engine, result.lines, job.id)
             if (transcript !== undefined) subtitlesReady(id, transcript, names)
@@ -405,9 +415,7 @@ export function createMedia(
           recordingsChanged()
           return result.warning
         } catch (e) {
-          if (signal.aborted) restoreStatus(id, 'pending')
-          else db.prepare("UPDATE recordings SET asr_status='failed' WHERE id=?").run(id)
-          recordingsChanged()
+          if (!signal.aborted && local && !partial && !(e instanceof WaitForRecording)) await library.verifyAsrSource(local, e)
           throw e
         }
       },
@@ -423,27 +431,14 @@ export function createMedia(
     const pending = db
       .prepare(
         `SELECT id,json_extract(payload_json,'$.id') recordingId FROM jobs
-        WHERE type='asr' AND status='pending' AND json_extract(payload_json,'$.automatic')=1
+        WHERE type='asr' AND status IN ('pending','waiting') AND json_extract(payload_json,'$.automatic')=1
         AND (NOT ? OR NOT EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
           WHERE l.recording_id=json_extract(jobs.payload_json,'$.id') AND l.state='present'
             AND d.enabled AND d.auto_asr AND NOT d.is_cache))`,
       )
       .all(+checkDirectories) as { id: number; recordingId: number }[]
     queue().cancelPending(pending.map((job) => job.id))
-    if (!pending.length) return
-    db.prepare(`
-      WITH active AS MATERIALIZED (
-        SELECT json_extract(payload_json,'$.id') id,
-          CASE WHEN max(status='running') THEN 'running' ELSE 'queued' END status
-        ${activeAsr} GROUP BY 1
-      )
-      UPDATE recordings SET asr_status=coalesce(
-        (SELECT status FROM active WHERE active.id=recordings.id),
-        CASE WHEN EXISTS(SELECT 1 FROM transcripts WHERE recording_id=recordings.id AND is_active=1)
-          THEN 'ready' ELSE 'pending' END
-      ) WHERE id IN (SELECT value FROM json_each(?))
-    `).run(JSON.stringify(pending.map((job) => job.recordingId)))
-    recordingsChanged()
+    if (pending.length) recordingsChanged()
   })
   function cancelOutOfScopeHighlights() {
     const ids = db.prepare(`SELECT id FROM jobs WHERE type='ai_summary' AND status='pending'
@@ -834,21 +829,22 @@ export function createMedia(
       (ids) => queue().cancelPending(ids),
       typeof input === 'object' ? input.groupId : undefined,
     ),
-    retryFailedAsr(input) {
-      const id = typeof input === 'number' ? input : null
-      const group = typeof input === 'object' ? input.groupId ?? null : null
-      const scope = typeof input === 'object' ? input : {}
-      const candidates = db.prepare(`
-        SELECT r.id,r.recorded_at revision FROM recordings r WHERE r.asr_status='failed'
-          AND (@id IS NULL OR r.id=@id) AND ${groupRecord}
-          AND ((@dir IS NULL AND NOT @nas) OR EXISTS(
-            SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-            WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND (@dir IS NULL OR d.id=@dir)
-            AND (@group IS NULL OR d.group_id=@group) AND (NOT @nas OR d.kind='zspace')))
-          AND (NOT @nas OR NOT EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active))
-        ORDER BY r.recorded_at DESC,r.id DESC
-      `).all({ id, group, dir: scope.directoryId ?? null, nas: Number(!!scope.zspaceOnly) }) as AsrCandidate[]
-      return queueAsrBatch(candidates, undefined, true)
+    retryFailedAsr: db.transaction((input: Params<'retryFailedAsr'>) => queueAsrBatch(transcriptionQueue.failures(
+      typeof input === 'number' ? { recordingId: input } : input ?? {},
+    ), undefined, true)),
+    asrQueue: (filter) => transcriptionQueue.page(filter, [...library.waiting(), ...sync.waiting()]),
+    asrRecordingState: (id) => {
+      const status = db.prepare('SELECT asr_status FROM recordings WHERE id=?').pluck().get(id) as string | undefined
+      if (!status) throw new Error('录像已移除')
+      const error = status === 'failed' ? db.prepare(`SELECT last_error FROM jobs WHERE type='asr' AND ${asrRecording('jobs')}=?
+        ORDER BY id DESC LIMIT 1`).pluck().get(id) as string | null | undefined : null
+      return { status: (status === 'pending' || status === 'ready') && library.waiting().some((file) => file.recordingId === id) ? 'waiting' : status,
+        error: error ?? null }
+    },
+    ignoreAsrFailure: (filter) => {
+      const count = transcriptionQueue.ignore(filter)
+      if (count) { queue().notify(); recordingsChanged() }
+      return count
     },
     readWaiting: (x) =>
       storage.dirs().some((d) => d.id === x.dir)
@@ -998,17 +994,18 @@ export function createMedia(
         closeHeld(JSON.parse(row.payload_json).id)
         publisher.cancel(id)
       }
-      if (row?.type === 'asr' && row.status === 'pending')
-        restoreStatus(JSON.parse(row.payload_json).id, 'pending')
+      if (row?.type === 'asr') recordingsChanged()
     },
   }
   return {
     handlers,
     methods,
     retryJob: db.transaction((id: number) => {
-      publisher.retry(id)
-      db.prepare(`UPDATE recordings SET asr_status='queued' WHERE id=(
-        SELECT json_extract(payload_json,'$.id') FROM jobs WHERE id=? AND type='asr' AND status='pending')`).run(id)
+      if (!db.prepare("SELECT 1 FROM jobs WHERE id=? AND type='asr'").get(id)) { publisher.retry(id); return }
+      const current = transcriptionQueue.failures({ jobId: id })[0]
+      if (!current) return
+      const { engine, denoise, force, zspaceInit } = JSON.parse(current.payload) as AsrPayload
+      queueAsr({ id: current.id, engine, denoise, force }, false, 0, zspaceInit)
     }),
     recoverPublishing: () => publisher.recover(),
     start: async () => {

@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, getTableColumns, notInArray, sql } from 'drizzle-orm'
 import type { Store } from '../../db'
 import { jobs, recordings } from '../../db/schema'
+import { asrOrder, asrRecording } from './asr-order'
 
 type Job = typeof jobs.$inferSelect
 type Handler = {
@@ -9,6 +10,9 @@ type Handler = {
 }
 
 export class ManualJobError extends Error {}
+export class WaitForRecording extends Error {
+  constructor(readonly until: number) { super('等待录制结束') }
+}
 
 export class JobQueue {
   private readonly active = new Map<number, Promise<void>>()
@@ -18,6 +22,7 @@ export class JobQueue {
   private recovered = false
   private schedulePending = false
   private notice?: NodeJS.Timeout
+  private wake?: NodeJS.Timeout
 
   constructor(
     private db: Store['orm'],
@@ -34,6 +39,12 @@ export class JobQueue {
 
   recover() {
     if (this.recovered) return
+    // 中断的旧尝试若已有同一录像的后续请求，恢复后只执行后续请求。
+    this.db.run(sql`UPDATE jobs AS prior SET status='cancelled',resume_at=NULL,updated_at=${Date.now()}
+      WHERE prior.type='asr' AND prior.status IN ('pending','waiting','running') AND EXISTS (
+        SELECT 1 FROM jobs newer WHERE newer.type='asr' AND newer.id>prior.id
+          AND newer.status IN ('pending','waiting','running')
+          AND ${sql.raw(asrRecording('newer'))}=${sql.raw(asrRecording('prior'))})`)
     // 被进程中断的尝试不消耗失败重试预算。
     this.db
       .update(jobs)
@@ -41,6 +52,7 @@ export class JobQueue {
         status: 'pending',
         progress: 0,
         attempts: sql`max(0, attempts - 1)`,
+        resumeAt: null,
         updatedAt: Date.now(),
       })
       .where(eq(jobs.status, 'running'))
@@ -50,9 +62,9 @@ export class JobQueue {
 
   list() {
     const running = this.db.select().from(jobs).where(eq(jobs.status, 'running')).all()
-    const pending = this.db.select().from(jobs).where(eq(jobs.status, 'pending'))
+    const pending = this.db.select().from(jobs).where(sql`${jobs.status} IN ('pending','waiting')`)
       .orderBy(desc(jobs.id)).limit(Math.max(0, 300 - running.length)).all()
-    const history = this.db.select().from(jobs).where(notInArray(jobs.status, ['running', 'pending']))
+    const history = this.db.select().from(jobs).where(notInArray(jobs.status, ['running', 'pending', 'waiting']))
       .orderBy(desc(jobs.id)).limit(Math.max(0, 300 - running.length - pending.length)).all()
     return [...running, ...pending, ...history].sort((a, b) => b.id - a.id)
   }
@@ -82,6 +94,7 @@ export class JobQueue {
         attempts: 0,
         progress: 0,
         lastError: null,
+        resumeAt: null,
         updatedAt: Date.now(),
       })
       .where(and(eq(jobs.id, id), eq(jobs.status, 'failed')))
@@ -96,8 +109,8 @@ export class JobQueue {
     else {
       this.db
         .update(jobs)
-        .set({ status: 'cancelled', updatedAt: Date.now() })
-        .where(and(eq(jobs.id, id), eq(jobs.status, 'pending')))
+        .set({ status: 'cancelled', resumeAt: null, updatedAt: Date.now() })
+        .where(and(eq(jobs.id, id), sql`${jobs.status} IN ('pending','waiting')`))
         .run()
       this.notify()
     }
@@ -105,8 +118,8 @@ export class JobQueue {
 
   cancelPending(ids: number[]) {
     if (!ids.length) return []
-    const rows = this.db.update(jobs).set({ status: 'cancelled', updatedAt: Date.now() })
-      .where(and(eq(jobs.status, 'pending'), sql`${jobs.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
+    const rows = this.db.update(jobs).set({ status: 'cancelled', resumeAt: null, updatedAt: Date.now() })
+      .where(and(sql`${jobs.status} IN ('pending','waiting')`, sql`${jobs.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
       .returning({ id: jobs.id }).all()
     if (rows.length) this.notify()
     return rows.map(({ id }) => id)
@@ -135,45 +148,36 @@ export class JobQueue {
   }
 
   private dispatch() {
+    clearTimeout(this.wake)
+    const now = Date.now()
     for (const [type, handler] of Object.entries(this.handlers)) {
-      const filter = and(eq(jobs.type, type), eq(jobs.status, 'pending'))
+      const filter = and(eq(jobs.type, type), type === 'asr'
+        ? sql`(${jobs.status}='pending' OR (${jobs.status}='waiting' AND ${jobs.resumeAt}<=${now}))`
+        : eq(jobs.status, 'pending'))
       const running = this.db.select({ n: count() }).from(jobs)
         .where(and(eq(jobs.type, type), eq(jobs.status, 'running'))).get()!
       const free = handler.concurrency - running.n
       if (free <= 0 || !this.db.select({ id: jobs.id }).from(jobs).where(filter).get()) continue
       const query = this.db.select(getTableColumns(jobs)).from(jobs)
       const pending = (type === 'asr'
-        ? query.leftJoin(recordings, sql`${recordings.id}=json_extract(${jobs.payloadJson}, '$.id')`)
+        ? query.leftJoin(recordings, sql`${recordings.id}=${sql.raw(asrRecording('jobs'))}`)
         : query)
         .where(
           and(
             filter,
             type === 'sync'
-              ? sql`NOT EXISTS (SELECT 1 FROM jobs AS dependency WHERE dependency.id=json_extract(${jobs.payloadJson}, '$.afterAsrJob') AND dependency.status IN ('pending','running'))`
+              ? sql`NOT EXISTS (SELECT 1 FROM jobs AS dependency WHERE dependency.id=json_extract(${jobs.payloadJson}, '$.afterAsrJob') AND dependency.status IN ('pending','running','waiting'))`
               : undefined,
+            type === 'asr' ? sql`json_valid(${jobs.payloadJson})` : undefined,
           ),
         )
-        .orderBy(
-          ...(type === 'asr'
-            ? [
-                // 本批的手选顺序持久化为入队顺序，重启后同样适用。
-                sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN 1 ELSE 0 END DESC`,
-                sql`CASE WHEN json_type(${jobs.payloadJson}, '$.zspaceInit')='integer' THEN ${jobs.id} END ASC`,
-                sql`coalesce((SELECT max(d.priority) FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-                  WHERE l.recording_id=${recordings.id} AND l.state='present' AND d.enabled AND NOT d.is_cache),0) DESC`,
-                sql`CASE WHEN json_extract(${jobs.payloadJson}, '$.automatic')=1 THEN 0 ELSE ${jobs.priority} END DESC`,
-                desc(recordings.recordedAt),
-                sql`json_extract(${jobs.payloadJson}, '$.id') DESC`,
-              ]
-            : [desc(jobs.priority)]),
-          asc(jobs.id),
-        )
+        .orderBy(...(type === 'asr' ? [sql.raw(asrOrder('jobs', 'recordings'))] : [desc(jobs.priority), asc(jobs.id)]))
         .limit(free)
         .all()
       for (const job of pending) {
         const attempts = job.attempts + 1
         this.controllers.set(job.id, new AbortController())
-        this.update(job.id, { status: 'running', attempts, progress: 0 })
+        this.update(job.id, { status: 'running', attempts, progress: 0, ...(type === 'asr' && { resumeAt: null, lastError: null }) })
         const task = Promise.resolve()
           .then(() => this.execute({ ...job, attempts, status: 'running' }, handler))
           .finally(() => {
@@ -184,6 +188,8 @@ export class JobQueue {
         this.active.set(job.id, task)
       }
     }
+    const next = this.db.get<{ time: number | null }>(sql`SELECT min(resume_at) time FROM jobs WHERE type='asr' AND status='waiting' AND resume_at>${now}`)?.time
+    if (next) this.wake = setTimeout(() => this.schedule(), Math.max(10, next - Date.now()))
   }
 
   private update(id: number, fields: Partial<Job>) {
@@ -215,6 +221,9 @@ export class JobQueue {
         this.update(job.id, { status: 'cancelled', progress: 0, lastError: null })
       } else if (signal.aborted) {
         this.update(job.id, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
+      } else if (error instanceof WaitForRecording && job.type === 'asr') {
+        this.update(job.id, { status: 'waiting', attempts: job.attempts - 1, progress: 0,
+          lastError: null, resumeAt: Math.max(Date.now() + 250, error.until) })
       } else {
         this.update(job.id, {
           status: !(error instanceof ManualJobError) && job.attempts < job.maxAttempts ? 'pending' : 'failed',
@@ -239,6 +248,7 @@ export class JobQueue {
   async stop() {
     this.stopSignal.abort()
     clearTimeout(this.notice)
+    clearTimeout(this.wake)
     await Promise.all(this.active.values())
   }
 }

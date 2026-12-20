@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { join, resolve } = require('node:path')
 const { copyFile, mkdir } = require('node:fs/promises')
+const { appendFileSync, readFileSync, statSync, writeFileSync } = require('node:fs')
 const { setTimeout: delay } = require('node:timers/promises')
 const { app } = require('electron')
 require('tsx/cjs')
@@ -9,6 +10,7 @@ const { openDatabase } = require('../../src/main/db')
 const { createMedia } = require('../../src/main/services/media')
 const { Vault } = require('../../src/main/services/vault')
 const { JobQueue } = require('../../src/main/services/queue')
+const { fingerprint } = require('../../src/main/services/library')
 const { Subtitles } = require('../../src/main/services/asr/subtitles')
 const { SidecarManager } = require('../../src/main/sidecars/manager')
 
@@ -58,7 +60,7 @@ async function verify() {
     const existing = queue.enqueue('asr', { id: second, engine: 'offline' }, 1)
     const failed = db.sqlite.prepare("INSERT INTO jobs(type,status,payload_json,last_error) VALUES('asr','failed',?,?)")
     failed.run(JSON.stringify({ id: first }), '输入音轨不可读')
-    assert.equal(methods.subtitleInit().failed, 2)
+    assert.equal(methods.subtitleInit().failed, 1)
     assert.equal(methods.subtitleInit().failedItems.find((item) => item.recordingId === first).error, '输入音轨不可读')
     const [retried] = methods.retryFailedAsr()
     assert.notEqual(retried, existing)
@@ -83,6 +85,7 @@ async function verify() {
     const oldHigh = add('高目录旧录像', 400, 7000, [[high, 'present']])
     const newLow = add('低目录最新录像', 900, null, [[low, 'present']])
     const short = add('短片', 500, 500, [[low, 'present']], 'failed')
+    failed.run(JSON.stringify({ id: short }), '无可读音轨')
     const ready = add('已有字幕', 860, 2000, [[high, 'present']])
     new Subtitles(sql, () => {}).save(ready, 'imported', [{ startMs: 0, endMs: 500, text: '先跳过我' }])
     const queued = add('独立的 NAS 转写', 880, 2000, [[high, 'present']])
@@ -92,7 +95,7 @@ async function verify() {
     add('停用的视频', 999, 1, [[disabled, 'present']])
     assert.deepEqual(
       (({ total, ready, pending, queued, failed }) => [total, ready, pending, queued, failed])(methods.subtitleInit().zspace),
-      [6, 1, 4, 1, 1],
+      [6, 1, 3, 1, 1],
     )
 
     const firstBatch = methods.initZspaceSubtitles({ count: 2 })
@@ -129,6 +132,7 @@ async function verify() {
     sql.prepare('UPDATE storage_directories SET group_id=1 WHERE id IN (?,?)').run(low,local)
     const nasFailed = add('当前目录失败项', 600, 2000, [[low,'present']], 'failed')
     const localFailed = add('其他目录失败项', 600, 2000, [[local,'present']], 'failed')
+    failed.run(JSON.stringify({ id: nasFailed }), 'NAS 测试失败')
     assert.equal(methods.subtitleInit({ groupId: 1 }).zspace.directories.find((d) => d.id === low).failed, 1)
     assert.deepEqual(methods.retryFailedAsr({ groupId: 1, directoryId: local, zspaceOnly: true }), [])
     const precise = methods.retryFailedAsr({ groupId: 1, directoryId: low, zspaceOnly: true })
@@ -138,7 +142,8 @@ async function verify() {
     const manual = Number(failed.run(JSON.stringify({ id: localFailed }), '原片暂时离线').lastInsertRowid)
     services.retryJob(manual)
     assert.equal(state.get(localFailed), 'queued')
-    assert.equal(queue.list().find((j) => j.id === manual).status, 'pending')
+    assert.equal(queue.list().find((j) => j.id === manual).status, 'failed')
+    assert.ok(queue.list().some((j) => j.id > manual && j.status === 'pending' && JSON.parse(j.payloadJson).id === localFailed))
 
     const highlight = sql.prepare('INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,status,score) VALUES(?,?,?,100,500,?,?)')
     highlight.run(nasFailed,'ai_auto','赛场回顾','accepted',92)
@@ -246,10 +251,201 @@ async function verifyPriority() {
     db.close()
   }
 }
+async function waitFor(check) {
+  const signal = AbortSignal.timeout(28_000)
+  for (;;) {
+    const result = check()
+    if (result) return result
+    await delay(30, undefined, { signal })
+  }
+}
+
+async function verifyWaitingRecording() {
+  const root = join(app.getPath('userData'), 'recording-queue')
+  const directory = join(root, '节目')
+  await mkdir(directory, { recursive: true })
+  const file = join(directory, '仍在录制.ts'), stable = join(directory, '已结束.ts')
+  const source = join(root, '完整测试.ts')
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const store = openDatabase(join(root, '隔离.db'), resolve('resources/migrations'))
+  const db = store.sqlite
+  let service, queue, producer
+  try {
+    await tools.run('ffmpeg', ['-v','error','-f','lavfi','-i','color=s=160x96:r=10',
+      '-stream_loop','-1','-i',resolve('tests/fixtures/sensevoice-zh.wav'),'-t','28','-c:v','mpeg2video',
+      '-c:a','mp2','-f','mpegts',source])
+    const media = readFileSync(source)
+    const boundary = (portion) => Math.floor(media.length * portion / 188) * 188
+    let cursor = boundary(.24), injected = false
+    writeFileSync(file, media.subarray(0, cursor))
+    writeFileSync(stable, media.subarray(0, boundary(.28)))
+    const dir = Number(db.prepare("INSERT INTO storage_directories(kind,name,path,watch_enabled,auto_asr) VALUES('local','节目',?,0,0)").run(directory).lastInsertRowid)
+    const add = async (title, path) => {
+      const s = statSync(path)
+      const id = Number(db.prepare("INSERT INTO recordings(title,recorded_at,file_size,fast_fingerprint) VALUES(?,?,?,?)")
+        .run(title, Math.round(s.mtimeMs), s.size, await fingerprint(path, s.size)).lastInsertRowid)
+      db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path,observed_size,observed_mtime) VALUES(?,?,?,?,?)')
+        .run(id, dir, path === file ? '仍在录制.ts' : '已结束.ts', s.size, s.mtimeMs)
+      return id
+    }
+    const liveId = await add('仍在录制', file), nextId = await add('已结束', stable)
+    db.prepare("INSERT INTO jobs(type,payload_json,status,last_error) VALUES('asr',?,'failed','旧尝试失败')").run(JSON.stringify({ id: liveId }))
+    const setup = () => {
+      service = createMedia(store, root, tools, () => queue, () => null, fetch)
+      const handler = service.handlers.asr
+      queue = new JobQueue(store.orm, { ...service.handlers, asr: { ...handler, run(job, progress, signal) {
+        return handler.run(job, (n) => {
+          if (JSON.parse(job.payloadJson).id === liveId && !producer && !injected) {
+            injected = true
+            appendFileSync(file, media.subarray(cursor))
+            cursor = media.length
+          }
+          progress(n)
+        }, signal)
+      } } }, () => {})
+    }
+    setup()
+    await service.methods.saveConfig({ quietSeconds: 1 })
+    service.methods.automation({ autoAsr:'off', defaultAsr:'offline' })
+    const row = (id) => db.prepare('SELECT status,attempts,last_error error FROM jobs WHERE id=?').get(id)
+    const transcriptCount = () => Number(db.prepare('SELECT count(*) FROM transcripts WHERE recording_id=?').pluck().get(liveId))
+    assert.equal(service.methods.asrRecordingState(liveId).status,'failed')
+    const [retry] = service.methods.retryFailedAsr(liveId)
+    assert.equal(service.methods.asrRecordingState(liveId).status,'queued')
+    assert.deepEqual(service.methods.retryFailedAsr(liveId),[])
+    assert.equal(await service.methods.asr({ id:liveId }),retry)
+    const next = await service.methods.asr({ id:nextId, engine:'offline' })
+    const addBytes = () => {
+      const end = Math.min(cursor + 1880, boundary(.80))
+      if (end > cursor) appendFileSync(file, media.subarray(cursor,end))
+      cursor = end
+    }
+    addBytes()
+    producer = setInterval(addBytes,90)
+    queue.start()
+    await waitFor(() => row(retry).status === 'waiting')
+    assert.equal(row(retry).attempts,0)
+    assert.equal(db.prepare("SELECT state FROM recording_locations WHERE recording_id=?").pluck().get(liveId),'present')
+    assert.equal(service.methods.asrQueue({tab:'waiting',offset:0}).items.find((item) => item.jobId===retry).title,'仍在录制')
+    assert.equal(transcriptCount(),0)
+    await waitFor(() => row(next).status === 'succeeded' || row(next).status === 'failed')
+    assert.equal(row(next).status,'succeeded',row(next).error)
+    assert.equal(row(retry).status,'waiting')
+    await queue.stop()
+    await service.stop()
+    setup()
+    queue.start()
+    assert.equal(row(retry).status,'waiting')
+    clearInterval(producer); producer=undefined
+    if (cursor < boundary(.82)) {
+      appendFileSync(file,media.subarray(cursor,boundary(.82)))
+      cursor=boundary(.82)
+    }
+    await waitFor(() => injected && row(retry).status === 'waiting')
+    assert.equal(transcriptCount(),0)
+    assert.equal(row(retry).attempts,0)
+    await waitFor(() => ['succeeded','failed'].includes(row(retry).status))
+    assert.equal(row(retry).status,'succeeded',row(retry).error)
+    const cues=service.methods.transcript(liveId)
+    assert.equal(transcriptCount(),1)
+    assert.equal(db.prepare('SELECT count(*) FROM recordings').pluck().get(),2)
+    assert.ok(cues.at(-1).endMs>20_000)
+    assert.match(cues.map(({text})=>text).join(''), /早上.*下午/)
+    assert.equal(service.methods.asrRecordingState(liveId).status,'ready')
+    assert.equal(service.methods.asrQueue({tab:'failed',offset:0}).counts.failed,0)
+    console.log('持续追加与重新启动后完成', { cues:cues.length, end:cues.at(-1).endMs, attempts:row(retry).attempts })
+  } finally {
+    clearInterval(producer)
+    await queue?.stop()
+    await service?.stop()
+    await tools.stop()
+    db.close()
+  }
+}
+
+async function verifyQueueView() {
+  const root = join(app.getPath('userData'), 'queue-pages')
+  await mkdir(root, { recursive: true })
+  const database = join(root,'隔离.db')
+  let store = openDatabase(database, resolve('resources/migrations'))
+  const tools = new SidecarManager(resolve('resources/bin'))
+  let queue, service
+  const setup = () => {
+    service = createMedia(store, root, tools, () => queue, () => null, fetch)
+    queue = new JobQueue(store.orm, service.handlers, () => {})
+  }
+  setup()
+  try {
+    const sql=store.sqlite
+    const group=service.methods.saveLibraryGroup({ name:'另一个分组' })
+    const insertDir=sql.prepare("INSERT INTO storage_directories(kind,group_id,name,path,priority) VALUES(?,?,?,?,?)")
+    const high=Number(insertDir.run('local',1,'高优先',join(root,'优先'),100).lastInsertRowid)
+    const ordinary=Number(insertDir.run('local',1,'普通',join(root,'普通'),0).lastInsertRowid)
+    const other=Number(insertDir.run('local',group,'另一组',join(root,'另一组'),0).lastInsertRowid)
+    const remote=Number(insertDir.run('zspace',1,'指定批次','远端',0).lastInsertRowid)
+    const record=sql.prepare('INSERT INTO recordings(title,recorded_at) VALUES(?,?)')
+    const add=(title,dir,date)=>{
+      const id=Number(record.run(title,date).lastInsertRowid)
+      sql.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,?,?)').run(id,dir,title+'.ts')
+      return id
+    }
+    const failure=sql.prepare("INSERT INTO jobs(type,payload_json,status,last_error) VALUES('asr',?,'failed',?)")
+    const failed=(id,reason)=>Number(failure.run(JSON.stringify({id}),reason).lastInsertRowid)
+    const one=add('本组重复失败',high,30), two=add('跨组故障',other,20), after=add('稍后失败',ordinary,10)
+    const first=failed(one,'第一次'), latest=failed(one,'第二次')
+    failed(two,'另一组错误')
+    failure.run('{损坏的旧任务','无法读取旧任务')
+    sql.prepare("INSERT INTO jobs(type,payload_json,status,last_error) VALUES('scan','{}','failed','其他任务')").run()
+    const snapshot=service.methods.asrQueue({tab:'failed',groupId:1,offset:0})
+    assert.deepEqual(snapshot.items.map((item)=>[item.jobId,item.error]),[[latest,'第二次']])
+    await delay(5)
+    const future=failed(after,'新的尝试仍失败')
+    assert.equal(service.methods.ignoreAsrFailure({groupId:1,asOf:snapshot.asOf,throughJobId:snapshot.throughJobId}),1)
+    assert.equal(service.methods.asrRecordingState(one).status,'ignored')
+    assert.equal(service.methods.asrQueue({tab:'failed',groupId:1,offset:0}).items[0].jobId,future)
+    assert.equal(service.methods.asrQueue({tab:'failed',groupId:group,offset:0}).counts.failed,1)
+    assert.equal(sql.prepare('SELECT status FROM jobs WHERE id=?').pluck().get(first),'failed')
+    assert.equal(sql.prepare('SELECT count(*) FROM jobs WHERE type=? AND status=?').pluck().get('scan','failed'),1)
+    assert.equal(service.methods.asrQueue({tab:'history',groupId:1,offset:0}).items.find((job)=>job.jobId===latest).status,'ignored')
+    assert.deepEqual(service.methods.retryFailedAsr(one),[])
+    service.retryJob(latest)
+    assert.equal(service.methods.asrRecordingState(one).status,'ignored')
+    const highRecord=add('优先目录任务',high,1)
+    const prioritized=queue.enqueue('asr',{id:highRecord},1)
+    const batch=queue.enqueue('asr',{id:add('指定批次任务',remote,1),zspaceInit:remote},1)
+    for (let i=0;i<318;i++) queue.enqueue('asr',{id:add('录像 '+i,ordinary,100+i)},1)
+    assert.equal(queue.list().length,300)
+    const list=service.methods.asrQueue({tab:'pending',groupId:1,offset:0})
+    assert.equal(list.counts.pending,320)
+    assert.deepEqual(list.items.slice(0,2).map((row)=>row.jobId),[batch,prioritized])
+    const last=service.methods.asrQueue({tab:'pending',groupId:1,offset:300})
+    assert.equal(last.items.length,20)
+    assert.equal(last.items[0].position,301)
+    await queue.stop(); await service.stop(); sql.close()
+    store=openDatabase(database,resolve('resources/migrations'))
+    setup()
+    assert.equal(service.methods.asrRecordingState(one).status,'ignored')
+    const job=await service.methods.asr({id:one})
+    assert.equal(service.methods.asrRecordingState(one).status,'queued')
+    store.sqlite.prepare("UPDATE jobs SET status='failed',last_error='本次具体故障',updated_at=? WHERE id=?").run(Date.now(),job)
+    assert.equal(service.methods.asrRecordingState(one).error,'本次具体故障')
+    assert.ok(service.methods.asrQueue({tab:'failed',groupId:1,offset:0}).items.some((row)=>row.jobId===job))
+    console.log('分页及跨组忽略', {pending:list.counts.pending,last:last.items.length,ignored:latest,currentFailure:job})
+  } finally {
+    await queue.stop()
+    await service.stop()
+    await tools.stop()
+    if (store.sqlite.open) store.sqlite.close()
+  }
+}
+
+
 app
   .whenReady()
   .then(verify)
   .then(verifyPriority)
+  .then(verifyWaitingRecording)
+  .then(verifyQueueView)
   .then(
     () => app.exit(0),
     (error) => {

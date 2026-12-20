@@ -7,7 +7,7 @@ import { NasDirectories, ReplicaPanel } from './Nas'
 import { LibraryFolders, type FolderSelection } from './LibraryFolders'
 import { GroupField, GroupManager } from './LibraryGroups'
 import type { Connection, NasDir, SyncStatus } from '../../../shared/ipc/nas'
-import type { Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
+import type { AsrRecordingState, Cue, Directory, Params, Recording } from '../../../shared/ipc/media'
 import { asrEngine, type AsrEngine } from '../../../shared/ipc/agent'
 import type { Interval } from '../../../shared/ipc/clips'
 import type { Job } from '../../../shared/ipc'
@@ -193,12 +193,15 @@ function Detail({
   close,
   refresh,
   revision,
+  liveJob, openAsrQueue,
 }: {
   record: Recording
   viewClip: OpenClip
   close: () => void
   refresh: () => void
   revision: string
+  liveJob?: Job
+  openAsrQueue: () => void
 }) {
   const [engine, setEngine] = useState<AsrEngine>()
   const insights = useInsights(record.id, revision)
@@ -208,6 +211,15 @@ function Detail({
     [editing, edit] = useState<Cue>(),
     [rev, reload] = useState(0)
   const { act, setNotice, busy } = useActions()
+  const [asrState, setAsrState] = useState<AsrRecordingState>({ status: record.asrStatus, error: null })
+  useEffect(() => {
+    let live = true
+    const load = () => void media('asrRecordingState', record.id).then((state) => { if (live) setAsrState(state) }, () => {})
+    load()
+    const off = window.lcut.onRecordings(load)
+    return () => { live = false; off() }
+  }, [record.id, revision])
+  const asrStatus = liveJob?.status === 'pending' ? 'queued' : liveJob?.status ?? asrState.status
   useEffect(() => {
     let live = true
     void media('transcript', record.id).then(
@@ -238,6 +250,14 @@ function Detail({
           ['ai', '摘要与高光'],
         ]}
       />
+      <div className="inline">
+        <Pill tone={asrStatus === 'failed' ? 'bad' : asrStatus === 'running' ? 'info' : 'neutral'}>
+          {asrStatus === 'failed' ? '转写失败' : statusName[asrStatus] ?? asrStatus}
+          {liveJob?.status === 'running' && ' ' + liveJob.progress + '%'}
+        </Pill>
+        {['queued','waiting','running'].includes(asrStatus) && <button className="sm" onClick={openAsrQueue}>转写队列</button>}
+        {asrStatus === 'failed' && asrState.error && <small className="errorText">{asrState.error}</small>}
+      </div>
       {tab === 'info' && (
         <>
           {record.folder && <p className="inline record-folder">
@@ -407,12 +427,14 @@ export function LibraryPage({
   openNas,
   openAgent,
   openDedupeAgent,
+  openAsrQueue,
 }: {
   jobs: Job[]
   viewClip: OpenClip
   openNas: () => void
   openAgent: (rows: RecordingSelection[]) => void
   openDedupeAgent: (draft: string) => void
+  openAsrQueue: () => void
 }) {
   const [dirs, setDirs] = useState<Directory[]>([]),
     [connections, setConnections] = useState<Connection[]>([]),
@@ -451,6 +473,13 @@ export function LibraryPage({
   const groupId = group?.id
   const scopeReady = groups !== undefined
   const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
+  const liveAsr = new Map<number, Job>()
+  for (const job of jobs) if (job.type === 'asr' && ['pending','running','waiting'].includes(job.status)) {
+    try {
+      const id = Number(JSON.parse(job.payloadJson).id)
+      if (job.status === 'running' || !liveAsr.has(id)) liveAsr.set(id, job)
+    } catch { /* 损坏的旧任务没有对应录像。 */ }
+  }
   useEffect(() => {
     let live = true
     Promise.all([
@@ -749,6 +778,7 @@ export function LibraryPage({
         <Detail
           key={selected.id}
           record={selected} viewClip={viewClip}
+          liveJob={liveAsr.get(selected.id)} openAsrQueue={openAsrQueue}
           close={() => select(undefined)}
           revision={revision}
           refresh={() => bump((n) => n + 1)}
@@ -784,6 +814,7 @@ export function LibraryPage({
               <div className="tags">
                 <Pill tone={r.asrStatus === 'ready' ? 'good' : r.asrStatus === 'failed' ? 'bad' : 'neutral'}>
                   {r.asrStatus === 'failed' ? '转写失败' : statusName[r.asrStatus] || r.asrStatus}
+                  {r.asrStatus === 'running' && liveAsr.get(r.id)?.status === 'running' && ' ' + liveAsr.get(r.id)!.progress + '%'}
                 </Pill>
                 <Pill tone={r.syncStatus === 'local_only' ? 'neutral' : 'info'}>
                   {syncNames[r.syncStatus]}

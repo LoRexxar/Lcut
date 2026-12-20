@@ -334,6 +334,16 @@ legend {
   flex-direction: row;
   padding: 0 12px;
 }
+.search-form .library-search-scope { flex-direction: row; align-items: center; gap: .55rem; }
+.search-queue-actions { grid-column: 2/-1; justify-self: end; }
+.asr-queue h2 { display: flex; align-items: center; gap: .45rem; margin: 0; }
+.asr-queue-row { border-top: 1px solid var(--line); padding-top: .65rem; align-items: center; }
+.asr-queue-title { min-width: 0; overflow-wrap: anywhere; }
+.asr-queue-title > small { display: block; margin-top: .2rem; }
+.asr-queue-title progress { width: min(180px, 100%); }
+.asr-position { color: var(--muted); }
+.asr-empty { margin: .6rem 0; color: var(--muted); }
+.asr-queue-confirm { border: 1px solid var(--line); padding: .7rem; border-radius: .5rem; }
 .search-filters {
   grid-column: 1/-1;
   border-top: 1px solid var(--line);

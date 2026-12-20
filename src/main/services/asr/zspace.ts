@@ -7,12 +7,12 @@ const locations = `
   WHERE l.state='present' AND d.kind='zspace' AND d.enabled AND (@group IS NULL OR d.group_id=@group)
 `
 const transcript = "EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active=1)"
-const active = "type='asr' AND status IN ('pending','running')"
-const batchPending = "type='asr' AND status='pending' AND json_type(payload_json,'$.zspaceInit')='integer'"
+const active = "type='asr' AND status IN ('pending','running','waiting')"
+const batchPending = "type='asr' AND status IN ('pending','waiting') AND json_type(payload_json,'$.zspaceInit')='integer'"
 const counts = `
   count(s.id) total,
   coalesce(sum(s.ready),0) ready,
-  coalesce(sum(NOT s.ready AND NOT s.queued),0) pending,
+  coalesce(sum(NOT s.ready AND NOT s.queued AND NOT s.failed AND NOT s.ignored),0) pending,
   coalesce(sum(s.queued),0) queued,
   coalesce(sum(s.failed AND NOT s.ready AND NOT s.queued),0) failed
 `
@@ -31,7 +31,7 @@ export class ZspaceSubtitles {
       queued AS (
         SELECT DISTINCT json_extract(payload_json,'$.id') id FROM jobs WHERE ${active}
       ), state AS (
-        SELECT r.id,${transcript} ready,q.id IS NOT NULL queued,r.asr_status='failed' failed
+        SELECT r.id,${transcript} ready,q.id IS NOT NULL queued,r.asr_status='failed' failed,r.asr_status='ignored' ignored
         FROM (SELECT DISTINCT id FROM copies) c JOIN recordings r ON r.id=c.id LEFT JOIN queued q ON q.id=r.id
       ), pausable AS (
         SELECT json_extract(payload_json,'$.zspaceInit') directoryId,count(*) count
@@ -67,7 +67,7 @@ export class ZspaceSubtitles {
         )
         SELECT r.id,r.title,candidate.directoryId,count(*) OVER () eligible
         FROM candidate JOIN recordings r ON r.id=candidate.id LEFT JOIN queued q ON q.id=r.id
-        WHERE preference=1 AND q.id IS NULL AND NOT ${transcript}
+        WHERE preference=1 AND q.id IS NULL AND r.asr_status<>'ignored' AND NOT ${transcript}
         ORDER BY ${orders[order]} LIMIT @count
       `).all({ group: groupId ?? null, dir: directoryId ?? null, count }) as
         { id: number; title: string; directoryId: number; eligible: number }[]
@@ -82,17 +82,11 @@ export class ZspaceSubtitles {
   pause(directoryId: number | undefined, cancel: (ids: number[]) => number[], groupId?: number) {
     return this.db.transaction(() => {
       const pending = this.db.prepare(`
-        SELECT jobs.id,json_extract(payload_json,'$.id') recordingId FROM jobs
+        SELECT jobs.id FROM jobs
         LEFT JOIN storage_directories d ON d.id=json_extract(payload_json,'$.zspaceInit')
         WHERE ${batchPending} AND (@dir IS NULL OR d.id=@dir) AND (@group IS NULL OR d.group_id=@group)
-      `).all({ dir: directoryId ?? null, group: groupId ?? null }) as { id: number; recordingId: number }[]
-      const cancelled = new Set(cancel(pending.map((job) => job.id)))
-      const restore = this.db.prepare(`
-        UPDATE recordings AS r SET asr_status=CASE WHEN ${transcript} THEN 'ready' ELSE 'pending' END
-        WHERE r.id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE ${active} AND json_extract(payload_json,'$.id')=r.id)
-      `)
-      for (const job of pending) if (cancelled.has(job.id)) restore.run(job.recordingId)
-      return cancelled.size
+      `).all({ dir: directoryId ?? null, group: groupId ?? null }) as { id: number }[]
+      return cancel(pending.map((job) => job.id)).length
     })()
   }
 }

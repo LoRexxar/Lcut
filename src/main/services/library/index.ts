@@ -11,6 +11,7 @@ import { watch, type FSWatcher } from 'chokidar'
 import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { Directory, Params, Recording, WaitingFile } from '../../../shared/ipc/media'
+import { WaitForRecording } from '../queue'
 
 const video = /\.(mp4|flv|ts|mkv|mov)$/i
 const sample = 1024 * 1024
@@ -37,6 +38,11 @@ export async function fingerprint(file: string, size: number) {
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT'
 const busyFile = (e: unknown) =>
   ['EACCES', 'EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')
+type FileVersion = { size: number; mtimeMs: number; ino?: number; dev?: number }
+type LocalAsr = { path: string; directory: Directory; file: string; version: FileVersion }
+const changedVersion = (a: FileVersion, b: FileVersion) => a.size !== b.size || a.mtimeMs !== b.mtimeMs ||
+  (a.ino !== undefined && b.ino !== undefined && (a.ino !== b.ino || a.dev !== b.dev))
+const incompleteMedia = (e: unknown) => /moov atom not found|Invalid data found|End of file|being used by another process|文件在采样过程中发生变化/i.test(String(e))
 async function observeStat(path: string) {
   try {
     return await fileStat(path)
@@ -58,6 +64,7 @@ export class Library {
   private watchers = new Map<number, { watcher: FSWatcher; timer?: NodeJS.Timeout }>()
   private stopping = false
   private life = new AbortController()
+  private rejected = new Map<string, { version: FileVersion; error: unknown }>()
   private residents = new Map<
     string,
     WaitingFile & {
@@ -74,18 +81,19 @@ export class Library {
     return [...this.residents.values()].some((v) => v.partial === id)
   }
   waiting(): WaitingFile[] {
-    return [...this.residents.values()].map(({ dir, directory, file, bytes, since, changed }) => ({
+    return [...this.residents.values()].map(({ dir, directory, file, bytes, since, changed, recordingId }) => ({
       dir,
       directory,
       file,
       bytes,
       since,
       changed,
+      recordingId,
     }))
   }
   private forget(key: string) {
     clearTimeout(this.residents.get(key)?.timer)
-    this.residents.delete(key)
+    if (this.residents.delete(key)) this.nas?.changed?.()
   }
 
   constructor(
@@ -96,6 +104,7 @@ export class Library {
     private requestScan: (id: number) => void,
     private nas?: {
       ready: (recording: number, dir: number, state: AsrReadiness) => void
+      changed?: () => void
       match: (size: number, hash: string, signal: AbortSignal) => Promise<number | undefined>
       source: (id: number, hydrate: boolean, locationId?: number) => Promise<string | null>
       stream?: (id: number, locationId: number, hydrate: boolean) => Promise<RemoteSource | null>
@@ -290,7 +299,8 @@ export class Library {
     const errors: string[] = []
     for (const [rel, st] of observed) {
       this.observe(d, rel, st, false)
-      if (requested) this.residents.get(d.id + '/' + rel)!.requested = true
+      const resident = this.residents.get(d.id + '/' + rel)
+      if (requested && resident) resident.requested = true
     }
     for (let round = 0; round < 2 && observed.size; round++) {
       await delay(this.quietMs(), undefined, { signal })
@@ -314,7 +324,12 @@ export class Library {
       key = d.id + '/' + rel,
       v = this.residents.get(key),
       now = Date.now()
-    if (!v)
+    const failure = this.rejected.get(key)
+    if (failure && !changedVersion(failure.version, st)) return
+    this.rejected.delete(key)
+    if (!v) {
+      const recordingId = this.db.prepare(`SELECT recording_id FROM recording_locations
+        WHERE directory_id=? AND relative_path=?`).pluck().get(d.id, rel) as number | undefined
       this.residents.set(key, {
         path,
         dir: d.id,
@@ -325,25 +340,33 @@ export class Library {
         since: now,
         changed: now,
         priority: monitor ? 1 : 0,
+        recordingId,
       })
-    else if (v.bytes !== st.size || v.mtime !== st.mtimeMs) {
+      this.nas?.changed?.()
+    } else if (v.bytes !== st.size || v.mtime !== st.mtimeMs) {
       Object.assign(v, { bytes: st.size, mtime: st.mtimeMs, changed: now, priority: 1 })
     }
     if (monitor) this.arm(d, rel)
   }
+
+  private nextObservation() { return Date.now() + Math.max(500, Math.min(5000, this.quietMs())) }
+
+  private recent(version: FileVersion, observedAt = 0) {
+    return Date.now() - Math.max(version.mtimeMs, observedAt) < Math.max(45_000, this.quietMs() * 3)
+  }
   private arm(d: Directory, rel: string) {
     const v = this.residents.get(d.id + '/' + rel)
-    if (!v || this.stopping) return
-    clearTimeout(v.timer)
+    if (!v || v.timer || this.stopping) return
     v.timer = setTimeout(
       () => {
+        v.timer = undefined
         void this.check(d, rel, false, this.life.signal)
           .catch((e) => {
             if (!this.stopping) console.error('驻留监测', rel, e)
           })
           .finally(() => this.arm(d, rel))
       },
-      Math.min(5000, this.quietMs()),
+      Math.max(250, Math.min(5000, this.quietMs())),
     )
   }
   async readWaiting(id: number, rel: string) {
@@ -375,7 +398,13 @@ export class Library {
         const record = this.db
           .prepare('SELECT id,duration_ms duration FROM recordings WHERE fast_fingerprint=?')
           .get(hash) as { id: number; duration: number | null } | undefined
-        const existing = record?.id ?? (await this.nas?.match(s.size, hash, signal))
+        const prior = this.db.prepare(`SELECT r.id,r.fast_fingerprint hash,l.observed_size size
+          FROM recording_locations l JOIN recordings r ON r.id=l.recording_id WHERE l.directory_id=? AND l.relative_path=?`)
+          .get(id, rel) as { id: number; hash: string | null; size: number | null } | undefined
+        // 只有原字节前缀与已入库版本一致，才把同一路径的增长归回原录像。
+        const continued = !record && !v.partial && prior?.hash && prior.size && s.size > prior.size &&
+          await fingerprint(path, prior.size) === prior.hash ? prior.id : undefined
+        const existing = record?.id ?? v.partial ?? continued ?? (await this.nas?.match(s.size, hash, signal))
         const meta = record?.duration ? null : await this.probe(path, hash, signal)
         const end = await fileStat(path)
         if (!end || this.stopping || this.residents.get(key) !== v) return
@@ -412,11 +441,12 @@ export class Library {
                 meta!.thumb,
               ).lastInsertRowid
           if ((existing || v.partial) && meta) this.saveProbe(Number(recordingId), hash, meta)
-          if (v.partial === recordingId)
+          if (v.partial === recordingId || continued === recordingId)
             this.db
               .prepare('UPDATE recordings SET file_size=?,recorded_at=? WHERE id=?')
               .run(s.size, Math.round(s.mtimeMs), recordingId)
-          if (manual && !existing) v.partial = Number(recordingId)
+          if (manual) v.partial = Number(recordingId)
+          v.recordingId = Number(recordingId)
           this.db
             .prepare(
               `INSERT INTO recording_locations(recording_id,directory_id,relative_path,state,verified_at,observed_size,observed_mtime) VALUES(?,?,?,'present',?,?,?)
@@ -426,7 +456,7 @@ export class Library {
           this.nas?.ready(Number(recordingId), id, {
             priority: manual || v.priority ? 2 : 0,
             requested: manual || !!v.requested,
-            reread: manual || (!!v.partial && !record),
+            reread: manual || (!!v.partial && !record) || !!continued,
             partial: manual,
           })
         })()
@@ -434,16 +464,12 @@ export class Library {
         if (!manual) this.forget(key)
       } catch (e) {
         signal.throwIfAborted()
-        if (
-          busyFile(e) ||
-          /moov atom not found|Invalid data found|End of file|Permission denied|being used by another process|文件在采样过程中发生变化/i.test(
-            String(e),
-          )
-        ) {
+        if ((busyFile(e) || incompleteMedia(e)) && this.recent({ size: v.bytes, mtimeMs: v.mtime }, v.changed)) {
           v.priority = 1
           if (manual) throw new Error('文件仍被占用或尚无可读媒体头，已继续驻留')
           return
         }
+        this.rejected.set(key, { version: { size: v.bytes, mtimeMs: v.mtime }, error: e })
         this.forget(key)
         throw e
       }
@@ -519,10 +545,12 @@ export class Library {
       title: 'title COLLATE NOCASE,r.id DESC',
     }[f.sort ?? 'newest']
     const path = locationPath('loc')
+    const status = `CASE WHEN r.asr_status IN ('pending','ready') AND r.id IN (SELECT value FROM json_each(@residentIds))
+      THEN 'waiting' ELSE r.asr_status END`
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
-      sync_status syncStatus,duration_ms durationMs,file_size size,asr_status asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
+      sync_status syncStatus,duration_ms durationMs,file_size size,${status} asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
       shown.relative_path path,d.id directoryId,d.name directoryName
       FROM recordings r LEFT JOIN recording_locations shown ON shown.id=(
         SELECT loc.id FROM recording_locations loc JOIN storage_directories dirs ON dirs.id=loc.directory_id
@@ -534,7 +562,7 @@ export class Library {
         ORDER BY loc.state='present' DESC,dirs.is_cache,loc.id LIMIT 1
       ) LEFT JOIN storage_directories d ON d.id=shown.directory_id
       WHERE ((@dir IS NULL AND @group IS NULL) OR shown.id IS NOT NULL)
-      AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR asr_status=@status)
+      AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR (${status})=@status)
       AND (@q='' OR instr(lower(title||' '||coalesce(tags_json,'')||' '||coalesce(category,'')||' '||coalesce(streamer_name,'')),lower(@q))>0)
       AND (@category='' OR category=@category) AND (@from IS NULL OR recorded_at>=@from) AND (@until IS NULL OR recorded_at<@until)
       ORDER BY ${order} LIMIT @limit OFFSET @offset`,
@@ -547,6 +575,7 @@ export class Library {
         storage: f.storage ?? '',
         stream: f.streamer ?? '',
         status: f.status ?? '',
+        residentIds: JSON.stringify(this.waiting().flatMap((file) => file.recordingId ?? [])),
         q: f.keyword ?? '',
         category: f.category ?? '',
         from: f.from ?? null,
@@ -590,12 +619,69 @@ export class Library {
     const result = await this.pick(id, hydrate, false)
     return typeof result === 'string' ? result : null
   }
+  async asrLocal(id: number, partial: boolean): Promise<LocalAsr | undefined> {
+    const directories = new Map(this.directories().filter((d) => d.enabled).map((d) => [d.id, d]))
+    const rows = this.db.prepare(`SELECT l.id,l.directory_id dir,l.relative_path file,l.observed_size size,l.observed_mtime mtime
+      FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+      WHERE l.recording_id=? AND l.state='present' AND d.kind='local' AND d.enabled
+      ORDER BY d.is_cache,d.priority DESC,l.verified_at IS NOT NULL DESC,l.id`)
+      .all(id) as { id: number; dir: number; file: string; size: number | null; mtime: number | null }[]
+    for (const row of rows) {
+      const directory = directories.get(row.dir)
+      if (!directory) continue
+      const key = row.dir + '/' + row.file
+      let version: FileVersion | undefined
+      try {
+        const path = await localPath(directory.path, row.file)
+        const s = await stat(path)
+        if (!s.isFile()) throw new Error('录像位置不再是文件')
+        version = s
+        if (!partial) {
+          const rejected = this.rejected.get(key)
+          if (rejected && !changedVersion(rejected.version, version)) throw rejected.error
+          if (this.residents.has(key) || row.size !== null && (row.size !== s.size || row.mtime !== s.mtimeMs)) {
+            this.observe(directory, row.file, version, true)
+            throw new WaitForRecording(this.nextObservation())
+          }
+        }
+        const readable = await open(path, 'r')
+        await readable.close()
+        return { path, directory, file: row.file, version }
+      } catch (error) {
+        if (missing(error)) {
+          this.db.prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?").run(row.id)
+          this.forget(key)
+          continue
+        }
+        const observed = version ?? { size: row.size ?? 0, mtimeMs: row.mtime ?? 0 }
+        if (this.rejected.get(key)?.error !== error && busyFile(error) &&
+          (this.recent(observed) || (error as NodeJS.ErrnoException).code === 'EBUSY' &&
+          this.recent(observed, this.residents.get(key)?.since ?? Date.now()))) {
+          this.observe(directory, row.file, observed, true)
+          throw new WaitForRecording(this.nextObservation())
+        }
+        throw error
+      }
+    }
+  }
+
+  async verifyAsrSource(local: LocalAsr, error?: unknown) {
+    const current = await stat(local.path).catch((cause) => {
+      if (missing(cause)) this.db.prepare(`UPDATE recording_locations SET state='missing',verified_at=NULL
+        WHERE directory_id=? AND relative_path=?`).run(local.directory.id, local.file)
+      throw cause
+    })
+    if (!changedVersion(local.version, current) && !(error && incompleteMedia(error) && this.recent(current))) return
+    this.observe(local.directory, local.file, current, true)
+    throw new WaitForRecording(this.nextObservation())
+  }
+
   async pick(id: number, hydrate = true, stream = true, localOnly = false): Promise<Source | null> {
     for (const v of this.residents.values()) if (v.partial === id) return v.path
     const { readPolicy } = libraryPolicies(this.db)
     const rows = this.db
       .prepare(
-        `SELECT l.id,d.path,d.kind,l.relative_path file,l.observed_size size,l.observed_mtime mtime
+        `SELECT l.id,l.directory_id dir,d.path,d.kind,l.relative_path file,l.observed_size size,l.observed_mtime mtime
       FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.recording_id=? AND l.state='present' AND d.enabled
       ORDER BY d.is_cache,
@@ -604,6 +690,7 @@ export class Library {
       )
       .all(id, readPolicy, readPolicy) as {
       id: number
+      dir: number
       path: string
       kind: string
       file: string
@@ -625,6 +712,9 @@ export class Library {
         try {
           const st = await handle.stat()
           if (st.isFile() && (r.size === null || (st.size === r.size && st.mtimeMs === r.mtime))) return path
+          const directory = this.directories().find((d) => d.id === r.dir)
+          if (st.isFile() && directory) this.observe(directory, r.file, st, true)
+          continue
         } finally {
           await handle.close()
         }
