@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { openDatabase } from '../src/main/db'
-import { Library } from '../src/main/services/library'
+import { fingerprint, Library } from '../src/main/services/library'
+import { WaitForRecording } from '../src/main/services/queue'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { MediaSettings } from '../src/main/services/asr/config'
 import { Subtitles, correctText, parseSubtitles, formatSubtitles } from '../src/main/services/asr/subtitles'
@@ -287,6 +288,72 @@ test('持续写入单文件驻留、手动读取与结束后优先转写', async
     await service.stop()
     await manager.stop()
     db.sqlite.close()
+  }
+})
+
+test('升级后只恢复同一录像的缺失位置，并校验只读缓存版本', async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'lcut-legacy-asr-'))
+  const folders = ['录像', '缓存', '停用'].map((name) => join(root, name))
+  await Promise.all(folders.map((folder) => fs.mkdir(folder)))
+  const { sqlite } = openDatabase(':memory:', migrations)
+  const manager = tools()
+  const service = new Library(sqlite, root, manager, () => 180, () => {})
+  try {
+    const dir = sqlite.prepare("INSERT INTO storage_directories(id,name,kind,path,enabled,is_cache) VALUES(?,?,'local',?,?,?)")
+    folders.forEach((folder, index) => dir.run(index + 1, folder, folder, +(index !== 2), +(index === 1)))
+    const source = join(folders[0], '直播.ts')
+    const cache = join(folders[1], '缓存.ts')
+    await manager.run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x120:d=3', '-c:v', 'mpeg2video', '-f', 'mpegts', cache])
+    const bytes = await fs.readFile(cache)
+    const original = bytes.subarray(0, bytes.length - 1880)
+    await fs.writeFile(source, original)
+    const replaced = Buffer.from(original)
+    replaced[400] ^= 1
+    await fs.writeFile(join(folders[0], '同名.ts'), replaced)
+    await fs.writeFile(join(folders[2], '停用.ts'), original)
+    const originalHash = await fingerprint(source, original.length)
+    const cacheHash = await fingerprint(cache, bytes.length)
+    const record = sqlite.prepare("INSERT INTO recordings(id,title,file_size,fast_fingerprint) VALUES(?,'升级前录像',?,?)")
+    const location = sqlite.prepare('INSERT INTO recording_locations(id,recording_id,directory_id,relative_path,state,observed_size) VALUES(?,?,?,?,?,?)')
+    const add = (id: number, directory: number, filename: string, readable = false) => {
+      const size = readable ? bytes.length : original.length
+      record.run(id, size, readable ? cacheHash : originalHash)
+      location.run(id, id, directory, filename, readable ? 'present' : 'missing', size)
+    }
+    add(1, 1, '直播.ts')
+    add(2, 1, '同名.ts')
+    add(3, 1, '已删除.ts')
+    add(4, 3, '停用.ts')
+    add(5, 2, '缓存.ts', true)
+    for (const id of [2, 3, 4]) assert.equal(await service.asrLocal(id, false), undefined)
+    const stored = sqlite.prepare('SELECT state FROM recording_locations WHERE id=?').pluck()
+    assert.deepEqual([2, 3, 4].map((id) => stored.get(id)), ['missing', 'missing', 'missing'])
+    assert.deepEqual(service.directories().map((directory) => directory.id), [1, 3])
+    const readCache = await service.asrLocal(5, false)
+    assert.equal(readCache?.path, cache)
+    assert.deepEqual(service.waiting(), [])
+    await fs.appendFile(cache, bytes.subarray(-188))
+    await assert.rejects(service.verifyAsrSource(readCache!), /本地缓存副本在转写期间发生变化/)
+    assert.equal(await service.asrLocal(5, false), undefined)
+    assert.deepEqual(service.waiting(), [])
+
+    await fs.appendFile(source, bytes.subarray(original.length))
+    // 扫描先进入驻留，同一个位置的重试复用这次观察。
+    const scan = service.scan(1, () => {}, signal)
+    try {
+      await assert.rejects(service.asrLocal(1, false), WaitForRecording)
+      assert.equal(service.waiting().filter((file) => file.recordingId === 1).length, 1)
+    } finally {
+      await scan
+    }
+    assert.equal(stored.get(1), 'present')
+    assert.equal(await service.asrLocal(1, false).then((file) => file?.path), source)
+    assert.equal(sqlite.prepare('SELECT file_size FROM recordings WHERE id=1').pluck().get(), bytes.length)
+    assert.equal(sqlite.prepare('SELECT count(*) FROM recording_locations WHERE recording_id=1').pluck().get(), 1)
+  } finally {
+    await service.stop()
+    await manager.stop()
+    sqlite.close()
   }
 })
 

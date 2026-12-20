@@ -39,9 +39,15 @@ const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT'
 const busyFile = (e: unknown) =>
   ['EACCES', 'EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')
 type FileVersion = { size: number; mtimeMs: number; ino?: number; dev?: number }
-type LocalAsr = { path: string; directory: Directory; file: string; version: FileVersion }
+type KnownRecording = { hash: string | null; originalSize: number | null }
+type LocalAsr = { path: string; root: string; directory?: Directory; file: string; version: FileVersion; locationId: number; recordingId: number }
 const changedVersion = (a: FileVersion, b: FileVersion) => a.size !== b.size || a.mtimeMs !== b.mtimeMs ||
   (a.ino !== undefined && b.ino !== undefined && (a.ino !== b.ino || a.dev !== b.dev))
+async function matchesOriginal(path: string, size: number, original: KnownRecording, fullHash?: string) {
+  const { hash, originalSize } = original
+  return !!hash && !!originalSize && size >= originalSize &&
+    (size === originalSize && fullHash !== undefined ? fullHash : await fingerprint(path, originalSize)) === hash
+}
 const incompleteMedia = (e: unknown) => /moov atom not found|Invalid data found|End of file|being used by another process|文件在采样过程中发生变化/i.test(String(e))
 async function observeStat(path: string) {
   try {
@@ -75,6 +81,7 @@ export class Library {
       path: string
       priority: number
       requested?: boolean
+      repair?: { locationId: number; recordingId: number }
     }
   >()
   isPartial(id: number) {
@@ -375,8 +382,7 @@ export class Library {
     await this.check(d, rel, true, this.life.signal)
   }
   private async check(d: Directory, rel: string, manual: boolean, signal: AbortSignal) {
-    const path = join(d.path, rel),
-      key = d.id + '/' + rel,
+    const key = d.id + '/' + rel,
       v = this.residents.get(key)
     if (!v) return
     if (v.work) {
@@ -384,8 +390,14 @@ export class Library {
       if (manual && this.residents.has(key)) await this.check(d, rel, true, signal)
       return
     }
+    const repair = v.repair
     v.work = (async () => {
       try {
+        if (repair && !this.enabledLocation(repair.locationId, repair.recordingId, d.path, rel)) {
+          this.forget(key)
+          return
+        }
+        const path = repair ? await localPath(d.path, rel) : join(d.path, rel)
         const s = await fileStat(path),
           id = d.id
         if (!s) {
@@ -398,22 +410,33 @@ export class Library {
         const record = this.db
           .prepare('SELECT id,duration_ms duration FROM recordings WHERE fast_fingerprint=?')
           .get(hash) as { id: number; duration: number | null } | undefined
-        const prior = this.db.prepare(`SELECT r.id,r.fast_fingerprint hash,l.observed_size size
+        const prior = this.db.prepare(`SELECT r.id,l.id locationId,r.fast_fingerprint hash,
+          coalesce(r.file_size,l.observed_size) originalSize
           FROM recording_locations l JOIN recordings r ON r.id=l.recording_id WHERE l.directory_id=? AND l.relative_path=?`)
-          .get(id, rel) as { id: number; hash: string | null; size: number | null } | undefined
+          .get(id, rel) as (KnownRecording & { id: number; locationId: number }) | undefined
+        if (repair && (!prior || prior.id !== repair.recordingId || prior.locationId !== repair.locationId ||
+          !await matchesOriginal(path, s.size, prior, hash))) {
+          this.forget(key)
+          return
+        }
         // 只有原字节前缀与已入库版本一致，才把同一路径的增长归回原录像。
-        const continued = !record && !v.partial && prior?.hash && prior.size && s.size > prior.size &&
-          await fingerprint(path, prior.size) === prior.hash ? prior.id : undefined
-        const existing = record?.id ?? v.partial ?? continued ?? (await this.nas?.match(s.size, hash, signal))
-        const meta = record?.duration ? null : await this.probe(path, hash, signal)
+        const continued = !repair && !record && !v.partial && prior?.originalSize && s.size > prior.originalSize &&
+          await matchesOriginal(path, s.size, prior) ? prior.id : undefined
+        const existing = repair?.recordingId ?? record?.id ?? v.partial ?? continued ?? (await this.nas?.match(s.size, hash, signal))
+        const meta = !repair && record?.duration ? null : await this.probe(path, hash, signal)
         const end = await fileStat(path)
-        if (!end || this.stopping || this.residents.get(key) !== v) return
+        if (!end || this.stopping || this.residents.get(key) !== v || v.repair !== repair) return
+        if (repair && !this.enabledLocation(repair.locationId, repair.recordingId, d.path, rel)) {
+          this.forget(key)
+          return
+        }
         if (excluded(rel, excludedPaths(this.directories(), d))) {
           this.forget(key)
           return
         }
-        if (!manual && (end.size !== s.size || end.mtimeMs !== s.mtimeMs)) {
+        if ((repair || !manual) && changedVersion(s, end)) {
           this.observe(d, rel, end, false)
+          if (repair && manual) throw new Error('文件在采样过程中发生变化')
           return
         }
         this.db.transaction(() => {
@@ -441,7 +464,7 @@ export class Library {
                 meta!.thumb,
               ).lastInsertRowid
           if ((existing || v.partial) && meta) this.saveProbe(Number(recordingId), hash, meta)
-          if (v.partial === recordingId || continued === recordingId)
+          if (repair || v.partial === recordingId || continued === recordingId)
             this.db
               .prepare('UPDATE recordings SET file_size=?,recorded_at=? WHERE id=?')
               .run(s.size, Math.round(s.mtimeMs), recordingId)
@@ -456,12 +479,13 @@ export class Library {
           this.nas?.ready(Number(recordingId), id, {
             priority: manual || v.priority ? 2 : 0,
             requested: manual || !!v.requested,
-            reread: manual || (!!v.partial && !record) || !!continued,
+            reread: manual || (!!v.partial && !record) || !!continued || !!repair,
             partial: manual,
           })
         })()
 
         if (!manual) this.forget(key)
+        else v.repair = undefined
       } catch (e) {
         signal.throwIfAborted()
         if ((busyFile(e) || incompleteMedia(e)) && this.recent({ size: v.bytes, mtimeMs: v.mtime }, v.changed)) {
@@ -619,45 +643,82 @@ export class Library {
     const result = await this.pick(id, hydrate, false)
     return typeof result === 'string' ? result : null
   }
+  private enabledLocation(locationId: number, recordingId: number, root: string, file: string) {
+    return !!this.db.prepare(`SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+      WHERE l.id=? AND l.recording_id=? AND d.path=? AND l.relative_path=? AND d.kind='local' AND d.enabled`)
+      .get(locationId, recordingId, root, file)
+  }
+
   async asrLocal(id: number, partial: boolean): Promise<LocalAsr | undefined> {
     const directories = new Map(this.directories().filter((d) => d.enabled).map((d) => [d.id, d]))
-    const rows = this.db.prepare(`SELECT l.id,l.directory_id dir,l.relative_path file,l.observed_size size,l.observed_mtime mtime
-      FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.recording_id=? AND l.state='present' AND d.kind='local' AND d.enabled
-      ORDER BY d.is_cache,d.priority DESC,l.verified_at IS NOT NULL DESC,l.id`)
-      .all(id) as { id: number; dir: number; file: string; size: number | null; mtime: number | null }[]
+    const rows = this.db.prepare(`SELECT l.id,l.directory_id dir,l.relative_path file,l.observed_size size,l.observed_mtime mtime,
+        l.state,d.path root,d.is_cache cache,r.fast_fingerprint hash,coalesce(r.file_size,l.observed_size) originalSize
+      FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id JOIN recordings r ON r.id=l.recording_id
+      WHERE l.recording_id=? AND d.kind='local' AND d.enabled
+        AND (l.state='present' OR (NOT d.is_cache AND l.state='missing'))
+      ORDER BY d.is_cache,l.state='present' DESC,d.priority DESC,l.verified_at IS NOT NULL DESC,l.id`)
+      .all(id) as (KnownRecording & { id: number; dir: number; file: string; root: string; state: string; cache: number;
+        size: number | null; mtime: number | null })[]
     for (const row of rows) {
       const directory = directories.get(row.dir)
-      if (!directory) continue
+      if (!row.cache && (!directory || excluded(row.file, excludedPaths([...directories.values()], directory)))) continue
       const key = row.dir + '/' + row.file
       let version: FileVersion | undefined
       try {
-        const path = await localPath(directory.path, row.file)
+        const path = await localPath(row.root, row.file)
         const s = await stat(path)
         if (!s.isFile()) throw new Error('录像位置不再是文件')
         version = s
-        if (!partial) {
+        if (row.cache) {
+          // 缓存仅作为已登记的只读副本，不进入录像驻留，也不接受增长后的文件。
+          if (row.hash ? s.size !== row.originalSize || !await matchesOriginal(path, s.size, row)
+            : s.size !== row.size || s.mtimeMs !== row.mtime) continue
+        } else if (row.state === 'missing') {
+          const rejected = this.rejected.get(key)
+          if (rejected && !changedVersion(rejected.version, s)) throw rejected.error
+          if (this.residents.get(key)?.repair?.locationId === row.id) throw new WaitForRecording(this.nextObservation())
+          if (!await matchesOriginal(path, s.size, row) || !this.enabledLocation(row.id, id, row.root, row.file)) continue
+          const current = this.db.prepare('SELECT state FROM recording_locations WHERE id=?').pluck().get(row.id)
+          if (current === 'missing') {
+            this.observe(directory!, row.file, s, true)
+            const resident = this.residents.get(key)
+            if (resident) resident.repair = { locationId: row.id, recordingId: id }
+          }
+          // 若扫描恰好先完成，则下一次从已核验的登记版本读取。
+          throw new WaitForRecording(this.nextObservation())
+        } else if (!partial) {
           const rejected = this.rejected.get(key)
           if (rejected && !changedVersion(rejected.version, version)) throw rejected.error
           if (this.residents.has(key) || row.size !== null && (row.size !== s.size || row.mtime !== s.mtimeMs)) {
-            this.observe(directory, row.file, version, true)
+            this.observe(directory!, row.file, version, true)
             throw new WaitForRecording(this.nextObservation())
           }
         }
         const readable = await open(path, 'r')
-        await readable.close()
-        return { path, directory, file: row.file, version }
+        const end = await readable.stat().finally(() => readable.close())
+        if (!this.enabledLocation(row.id, id, row.root, row.file)) continue
+        if (changedVersion(s, end) && !partial) {
+          if (!directory) continue
+          this.observe(directory, row.file, end, true)
+          throw new WaitForRecording(this.nextObservation())
+        }
+        if (row.cache && changedVersion(s, end)) continue
+        return { path, root: row.root, directory, file: row.file, version, locationId: row.id, recordingId: id }
       } catch (error) {
         if (missing(error)) {
-          this.db.prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?").run(row.id)
+          this.db.prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=? AND recording_id=?").run(row.id, id)
           this.forget(key)
           continue
         }
         const observed = version ?? { size: row.size ?? 0, mtimeMs: row.mtime ?? 0 }
-        if (this.rejected.get(key)?.error !== error && busyFile(error) &&
+        if (row.cache && busyFile(error)) continue
+        if (directory && this.rejected.get(key)?.error !== error && busyFile(error) &&
           (this.recent(observed) || (error as NodeJS.ErrnoException).code === 'EBUSY' &&
           this.recent(observed, this.residents.get(key)?.since ?? Date.now()))) {
+          if (row.state === 'missing' && (!row.hash || !row.originalSize || !this.enabledLocation(row.id, id, row.root, row.file))) continue
           this.observe(directory, row.file, observed, true)
+          const resident = this.residents.get(key)
+          if (row.state === 'missing' && resident) resident.repair = { locationId: row.id, recordingId: id }
           throw new WaitForRecording(this.nextObservation())
         }
         throw error
@@ -666,11 +727,16 @@ export class Library {
   }
 
   async verifyAsrSource(local: LocalAsr, error?: unknown) {
+    if (!this.enabledLocation(local.locationId, local.recordingId, local.root, local.file)) throw new Error('录像副本位置已停用或变化')
     const current = await stat(local.path).catch((cause) => {
       if (missing(cause)) this.db.prepare(`UPDATE recording_locations SET state='missing',verified_at=NULL
-        WHERE directory_id=? AND relative_path=?`).run(local.directory.id, local.file)
+        WHERE id=? AND recording_id=?`).run(local.locationId, local.recordingId)
       throw cause
     })
+    if (!local.directory) {
+      if (changedVersion(local.version, current)) throw new Error('本地缓存副本在转写期间发生变化')
+      return
+    }
     if (!changedVersion(local.version, current) && !(error && incompleteMedia(error) && this.recent(current))) return
     this.observe(local.directory, local.file, current, true)
     throw new WaitForRecording(this.nextObservation())

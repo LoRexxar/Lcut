@@ -406,7 +406,7 @@ export function createMedia(
           const configured = autoHighlightSkills(db, id, null)
           const names = configured ?? autoHighlightSkills(db, id, await skills.enabledNames())
           signal.throwIfAborted()
-          if (local && !partial) await library.verifyAsrSource(local)
+          if (local && (!partial || !local.directory)) await library.verifyAsrSource(local)
           signal.throwIfAborted()
           db.transaction(() => {
             const transcript = subs.save(id, result.engine === 'offline' ? 'sensevoice' : result.engine, result.lines, job.id)
@@ -415,7 +415,7 @@ export function createMedia(
           recordingsChanged()
           return result.warning
         } catch (e) {
-          if (!signal.aborted && local && !partial && !(e instanceof WaitForRecording)) await library.verifyAsrSource(local, e)
+          if (!signal.aborted && local && (!partial || !local.directory) && !(e instanceof WaitForRecording)) await library.verifyAsrSource(local, e)
           throw e
         }
       },
