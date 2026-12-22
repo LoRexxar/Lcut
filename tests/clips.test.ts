@@ -373,6 +373,8 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     ])
     const review = new ClipReview(db, service, async () => mp4)
     const draft = await review.create({ recordingId: 1, range: combined })
+    const fresh = await review.create({ recordingId: 1, range: { title: '首次审阅', startMs: 0, endMs: 3900 } })
+    assert.ok((await review.captions(fresh.id)).baseline.length > 0)
     const edited = { cues: [{ startMs: 1200, endMs: 1700, text: '片段审阅稿' }], srt: true, burn: false, style: 'box' as const }
     review.saveCaptions(draft.id, edited)
     const choice = await review.pickMusic(draft.id, 'builtin:comic')

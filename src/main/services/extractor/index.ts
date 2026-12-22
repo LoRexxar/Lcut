@@ -121,9 +121,9 @@ export class Extractor {
     return this.settings()
   }
 
-  async captionDraft(id: number, range: Interval, polish: boolean, signal: AbortSignal) {
+  async captionDraft(id: number, range: Interval, polish: boolean, signal: AbortSignal, prepareLocal = false) {
     const parts = segmentsOf(range)
-    if (!polish && !this.captions.needsRetime(id, parts)) return this.captions.peek(id, parts)
+    if (!polish && !prepareLocal && !this.captions.needsRetime(id, parts)) return this.captions.peek(id, parts)
     const src = await this.source(id)
     if (!src) return this.captions.peek(id, parts)
     return this.captions.prepare(id, src, parts, polish && this.settings().autoPolish, signal)

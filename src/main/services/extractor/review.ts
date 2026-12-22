@@ -99,7 +99,7 @@ export class ClipReview {
       }
       return { baseline, original: baseline, saved: row.captions, state: 'original' as const }
     }
-    const result = await this.extractor.captionDraft(row.recordingId!, row.range, polish, AbortSignal.timeout(90_000))
+    const result = await this.extractor.captionDraft(row.recordingId!, row.range, polish, AbortSignal.timeout(90_000), true)
     return { original: result.original, baseline: result.cues, state: result.state, saved: row.captions }
   }
 

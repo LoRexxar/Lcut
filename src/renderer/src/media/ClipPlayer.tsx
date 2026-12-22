@@ -209,8 +209,8 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
             <small> / {focus ? focusTime(duration) : time(duration)}</small></span>
           {focus && <small>原片 {time(drag === undefined ? now : virtualToSource(focus, drag).ms)}</small>}
           {focusSegments?.length && <div className="transport-focus">
-            {focus && <small>仅看高光区间（共 {focusSegments.length} 段）</small>}
-            <button type="button" onClick={toggleFocus}>{focus ? '切回完整时间轴' : '聚焦高光区间'}</button>
+            {focus && <small>{toggleFocus ? '聚焦区间' : '成片时间轴'}（共 {focusSegments.length} 段）</small>}
+            {toggleFocus && <button type="button" onClick={toggleFocus}>{focus ? '切回完整时间轴' : '聚焦片段区间'}</button>}
           </div>}
         </div>
         <div className="clip-track">
