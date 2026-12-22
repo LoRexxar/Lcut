@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { openDatabase } from '../src/main/db'
 import { JobQueue } from '../src/main/services/queue'
+import { JobReader } from '../src/main/services/queue/reader'
+import { Diagnostics } from '../src/main/services/diagnostics'
 import { reconcileMounts } from '../src/main/services/library/mounts'
 import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
@@ -25,6 +27,44 @@ test('旧工作台偏好默认自动播放，关闭后重新打开仍生效', as
 
 const migrations = resolve('resources/migrations')
 const filename = () => join(mkdtempSync(join(tmpdir(), 'lcut-core-')), 'lcut.db')
+
+test('任务视图独立分页并投影真实目标，本地诊断只记录受控字段', async () => {
+  const { sqlite, orm } = openDatabase(':memory:', migrations)
+  const log = new Diagnostics(mkdtempSync(join(tmpdir(), 'lcut-diag-')), '测试')
+  log.install()
+  const queue = new JobQueue(orm, { ai_summary: { concurrency: 1, async run(_job, _progress, _signal, stage) {
+    stage?.('候选审阅 · 等待模型')
+    throw new Error('模型超时 https://example.test/?token=worker-sensitive C:\\Private\\录制.mp4 Cookie: worker-sensitive')
+  } } }, () => {})
+  try {
+    sqlite.exec("INSERT INTO recordings(id,title) VALUES(1,'测试录像')")
+    const jobId = queue.enqueue('ai_summary', { id: 1, skill: 'one', key: 'worker-sensitive' }, 1)
+    const insert = sqlite.prepare("INSERT INTO jobs(type,payload_json,status) VALUES(?,?,'failed')")
+    sqlite.transaction(() => {
+      for (let i = 0; i < 360; i++) insert.run('asr', '{"id":1}')
+      for (let i = 0; i < 38; i++) insert.run('scan', '{"id":1}')
+    })()
+    queue.start()
+    for (let i = 0; i < 60 && !sqlite.prepare("SELECT 1 FROM jobs WHERE id=? AND status='failed'").get(jobId); i++) await delay(10)
+    await log.flush()
+    const text = await readFile(join(log.directory, '诊断.jsonl'), 'utf8')
+    assert.doesNotMatch(text, /worker-sensitive|录制\.mp4|example\.test/)
+    const events = text.trim().split('\n').map((line) => JSON.parse(line))
+    assert.ok(events.some((event) => event.jobId === jobId && event.recordingId === 1 && event.result === '超时'))
+    const reader = new JobReader(sqlite), names = new Map([['one','中文策略']])
+    const first = reader.page({ offset: 0 }, names), second = reader.page({ offset: 35 }, names)
+    assert.equal(first.total, 39)
+    const shown = second.rows.find((row) => row.id === jobId)!
+    assert.equal(shown.target, '测试录像 · 中文策略')
+    assert.equal(shown.status, 'failed')
+    assert.equal(shown.stage, '候选审阅 · 等待模型')
+    assert.equal('payloadJson' in shown, false)
+    assert.doesNotMatch(shown.lastError ?? '', /worker-sensitive/)
+  } finally {
+    await queue.stop()
+    sqlite.close()
+  }
+})
 
 test('0013 旧库升级保留字幕、收藏和外键，新增音频事件为空', async () => {
   const path = filename(), previous = join(path, '..', '旧迁移')

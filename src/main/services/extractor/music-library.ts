@@ -90,7 +90,25 @@ export class MusicLibrary {
       onlineCounts: Object.keys(providers).map((id) => ({ id, count: online.filter((track) => sourceOf(track.id) === id).length })),
       references: catalog.references }
   }
-  reference(id: string) { return catalog.references.find((item) => item.id === id)?.page }
+  reference(id: string) { return [...catalog.references, ...online, ...this.bundled()].find((item) => item.id === id)?.page }
+
+  private async reviewTracks() {
+    const settings = this.settings()
+    return [...this.bundled(), ...(settings.online ? online : []), ...await this.local(settings)]
+  }
+
+  async tracks(query: string) {
+    const term = query.toLocaleLowerCase()
+    return (await this.reviewTracks()).filter(({ title, artist }) => (title + ' ' + artist).toLocaleLowerCase().includes(term))
+      .slice(0, 120).map(({ id, title, artist, page, seconds }) => ({ id, title, artist, page, seconds }))
+  }
+
+  async select(id: string, durationMs: number, signal: AbortSignal): Promise<Selection> {
+    const track = (await this.reviewTracks()).find((item) => item.id === id)
+    if (!track) throw new Error('此曲目已不在可选曲库中')
+    const audio = track.path ? { path: track.path, durationMs: await this.duration(track.path, signal) } : await this.getOnline(track, signal)
+    return { ...audio, track, plan: { trackId: id, sourceMs: 0, enterMs: 0, endMs: durationMs, gain: 1 } }
+  }
 
   private local(settings: LibrarySettings) {
     if (!this.files) this.files = (async () => {

@@ -29,7 +29,9 @@ import {
   Scissors,
   Upload,
 } from 'lucide-react'
-import type { Desktop, Job, Overview, Settings } from '../../shared/ipc'
+import type { Desktop, Job, JobPage, Overview, Settings } from '../../shared/ipc'
+import { coalescedRefresh } from './media/refresh'
+import { JobPhase } from './media/FeedControls'
 import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
@@ -38,6 +40,7 @@ import type { Interval } from '../../shared/ipc/clips'
 import { Clips, ClipPreferences } from './media/Clips'
 import { notify, Pill, Segments, Toasts } from './ui'
 import { ClipsLibrary } from './media/ClipsLibrary'
+import { ClipReviewPage, type ReviewPanel } from './media/ClipReviewPage'
 import { HighlightsPage } from './media/HighlightsPage'
 import { PublishPage } from './media/Publish'
 import { AgentPage, AgentPreferences } from './media/Agent'
@@ -69,7 +72,7 @@ const nav = [
   ['字幕搜索', Search],
   ['AI 高光', Sparkles],
   ['片段提取', Scissors],
-  ['成片与片段', FolderOpen],
+  ['片段管理', FolderOpen],
   ['多平台发布', Upload],
   ['AI 助手', Sparkles],
   ['任务中心', ListChecks],
@@ -216,42 +219,50 @@ function Status({ info }: { info: Overview }) {
 }
 
 function Tasks({
-  jobs,
   retry,
   cancel,
-  refresh,
   busy,
 }: {
-  jobs: Job[]
   retry: (id: number) => void
   cancel: (id: number) => void
-  refresh: () => void
   busy: boolean
 }) {
-  const [filter, setFilter] = useState('all'),
+  const [filter, setFilter] = useState<Job['status'] | 'all'>('all'),
     [kind, setKind] = useState('')
-  const shown = jobs.filter((j) => (filter === 'all' || j.status === filter) && (!kind || kind === j.type))
+  const [offset, setOffset] = useState(0)
+  const [data, setData] = useState<JobPage>()
+  const refresh = useRef(() => {})
+  useEffect(() => {
+    let live = true
+    const load = coalescedRefresh(() => api.listJobs({ type: kind || undefined, status: filter === 'all' ? undefined : filter, offset })
+      .then((value) => { if (live) setData(value) }, (error) => { if (live) notify(String(error), 'bad') }))
+    refresh.current = () => load.request(true)
+    refresh.current()
+    const off = api.onJobs((types) => { if (types.some((type) => type !== 'asr')) load.request() })
+    return () => { live = false; load.stop(); off() }
+  }, [filter, kind, offset])
+  const shown = data?.rows ?? []
   return (
     <section className="panel">
       <header>
         <ListChecks size={18} />
         <h2>任务记录</h2>
-        <span className="count">{jobs.length}</span>
+        <span className="count">{data?.total ?? 0}</span>
       </header>
       <div className="filter-strip">
         <Segments
           label="任务状态"
           value={filter}
-          change={setFilter}
+          change={(next) => { setFilter(next); setOffset(0) }}
           choices={[
-            ['all', '全部 ' + jobs.length],
-            ...Object.entries(labels).map(
-              ([k, v]) => [k, v + ' ' + jobs.filter((j) => j.status === k).length] as const,
+            ['all', '全部 ' + (data?.total ?? 0)],
+            ...(Object.keys(labels) as Job['status'][]).map(
+              (key) => [key, labels[key] + ' ' + (data?.counts[key] ?? 0)] as const,
             ),
           ]}
         />
         <div className="buttons">
-          <select aria-label="任务类型" value={kind} onChange={(e) => setKind(e.target.value)}>
+          <select aria-label="任务类型" value={kind} onChange={(e) => { setKind(e.target.value); setOffset(0) }}>
             <option value="">全部类型</option>
             {Object.entries(jobNames).filter(([kind]) => kind !== 'asr').map(([k, v]) => (
               <option key={k} value={k}>
@@ -259,14 +270,13 @@ function Tasks({
               </option>
             ))}
           </select>
-          <button type="button" onClick={refresh} disabled={busy}><RefreshCw size={15} />刷新任务</button>
+          <button type="button" onClick={() => refresh.current()} disabled={busy}><RefreshCw size={15} />刷新任务</button>
         </div>
       </div>
       {!shown.length ? (
         <div className="empty">
           <ListChecks />
-          <h3>暂无任务</h3>
-          <p>运行健康检查后，可在这里查看进度和结果。</p>
+          <h3>{data ? '暂无符合条件的任务' : '正在读取任务'}</h3>
         </div>
       ) : (
         <div className="tasks">
@@ -277,12 +287,12 @@ function Tasks({
                   #{job.id} · {new Date(job.createdAt).toLocaleString('zh-CN')}
                 </small>
                 <b>{jobNames[job.type] ?? job.type}</b>
+                {job.target && <small>{job.target}</small>}
                 {job.lastError && <p className="errorText">{job.lastError}</p>}
               </div>
               <div className="task-meter">
-                <small>
-                  尝试 {job.attempts} / {job.maxAttempts}
-                </small>
+                <JobPhase job={job} />
+                <small>尝试 {job.attempts} / {job.maxAttempts}</small>
                 <progress max="100" aria-label="任务进度" value={job.progress} />
                 <small>{job.progress}%</small>
               </div>
@@ -309,6 +319,11 @@ function Tasks({
           ))}
         </div>
       )}
+      {data && data.matched > data.limit && <div className="buttons">
+        <button disabled={!data.offset} onClick={() => setOffset(data.offset - data.limit)}>上一页</button>
+        <small>{data.offset + 1}–{data.offset + shown.length} / {data.matched}</small>
+        <button disabled={data.offset + shown.length >= data.matched} onClick={() => setOffset(data.offset + data.limit)}>下一页</button>
+      </div>}
     </section>
   )
 }
@@ -316,8 +331,12 @@ function Tasks({
 function App() {
   const [taskTab, setTaskTab] = useState('asr')
   const [assetRecording, setAssetRecording] = useState<number>()
+  const [review, setReview] = useState<{ id: number; panel: ReviewPanel }>()
   const [publishAsset, setPublishAsset] = useState<number>()
-  function viewAssets(id?: number) { setAssetRecording(id); setPage('成片与片段') }
+  function viewAssets(id?: number) { setAssetRecording(id); setReview(undefined); setPage('片段管理') }
+  function openReview(id: number, panel: ReviewPanel) {
+    setReview({ id, panel }); setPage('片段管理'); content.current?.scrollTo(0,0)
+  }
   const [publishDraft, setPublishDraft] = useState<number>()
   const [agentSelection, setAgentSelection] = useState<RecordingSelection[]>([])
   const [agentDraft, setAgentDraft] = useState<string>()
@@ -386,19 +405,17 @@ function App() {
     setInfo(await api.overview())
   }
   useEffect(() => {
-    let liveUpdate = false
-    const off = api.onJobs((rows) => {
-      liveUpdate = true
-      setJobs(rows)
-    })
+    let live = true
+    const activity = coalescedRefresh(() => api.jobActivity().then((rows) => {
+      if (live) setJobs(rows)
+    }, (error) => { if (live) notify(String(error), 'bad') }))
+    const off = api.onJobs(() => activity.request())
+    activity.request(true)
     void Promise.all([
       refresh().finally(() => setLoadingOverview(false)),
       api.settings().then(setSettings),
-      api.listJobs().then((rows) => {
-        if (!liveUpdate) setJobs(rows)
-      }),
     ]).catch((error: Error) => notify(error.message, 'bad'))
-    return off
+    return () => { live = false; off(); activity.stop() }
   }, [])
   function preference(key: 'autoCheck' | 'tray' | 'autoPlayOnSelect') {
     if (settings)
@@ -431,7 +448,7 @@ function App() {
                   key={name}
                   aria-label={name}
                   aria-current={name === page ? 'page' : undefined}
-                  onClick={() => { setAssetRecording(undefined); setPublishDraft(undefined); setPublishAsset(undefined); setPage(name) }}
+                  onClick={() => { setAssetRecording(undefined); setReview(undefined); setPublishDraft(undefined); setPublishAsset(undefined); setPage(name) }}
                 >
                   <Icon size={17} />
                   {name}
@@ -523,9 +540,7 @@ function App() {
               <Segments label="任务中心视图" value={taskTab} change={setTaskTab}
                 choices={ [['asr','转写队列'], ['other','其他任务']] } />
               {taskTab === 'asr' ? <AsrQueue /> : <Tasks
-              jobs={jobs.filter((job) => job.type !== 'asr')}
               busy={busy}
-              refresh={() => void action(async () => setJobs(await api.listJobs()))}
               retry={(id) => void action(() => api.retryJob(id))}
               cancel={(id) => void action(() => api.media('cancel', id))}
               />}
@@ -649,6 +664,10 @@ function App() {
                       </div>
                     ))}
                     <div className="row">
+                      <div><b>本地诊断记录</b><small>记录任务阶段、耗时与异常。日志保存在本机。</small></div>
+                      <button onClick={() => void action(() => api.openDiagnostics())}><FolderOpen size={15} />打开日志目录</button>
+                    </div>
+                    <div className="row">
                       <b>Sidecar 与硬件编码器</b>
                       <button
                         disabled={busy}
@@ -691,9 +710,14 @@ function App() {
               clip={viewClip}
             />
           )}
-          {page === 'AI 高光' && <HighlightsPage jobs={jobs} playClip={(id, range) => viewClip(id, range.startMs, range.endMs, range)} editClip={(id, range) => viewClip(id, range.startMs, range.endMs, range, true)} viewAssets={() => viewAssets()} />}
-          {page === '成片与片段' && <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording}
-            publish={(id) => { setPublishDraft(undefined); setPublishAsset(id); setPage('多平台发布') }} />}
+          {page === 'AI 高光' && <HighlightsPage jobs={jobs} playClip={(id, range) => viewClip(id, range.startMs, range.endMs, range)}
+            editClip={(id, range) => void action(async () => openReview((await api.media('clipDraftSave', { recordingId: id, range })).id, 'captions'))}
+            viewAssets={() => viewAssets()} />}
+          {page === '片段管理' && (review ? <ClipReviewPage key={review.id} id={review.id} panel={review.panel}
+            navigate={(panel) => openReview(review.id, panel)} close={() => setReview(undefined)} />
+            : <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording} review={openReview}
+              choose={() => setPage(clip ? '片段提取' : '录像库')}
+              publish={(id) => { setPublishDraft(undefined); setPublishAsset(id); setPage('多平台发布') }} />)}
           {page === '多平台发布' && <PublishPage selectedAssetId={publishAsset} jobs={jobs} viewClip={viewClip} openDraft={publishDraft} />}
         </div>
       </main>

@@ -1,6 +1,6 @@
 import { access } from 'node:fs/promises'
 import type { Store } from '../../db'
-import type { Job } from '../../../shared/ipc'
+import type { StoredJob as Job } from '../queue'
 import type { Params } from '../../../shared/ipc/media'
 import { defaultDelivery, type BiliOptions, type Delivery, type Ledger, type Platform } from '../../../shared/ipc/publish'
 import type { PublishAssets } from './assets'

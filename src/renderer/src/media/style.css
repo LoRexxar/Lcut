@@ -582,6 +582,34 @@ legend {
   padding: 14px;
   color: var(--muted);
 }
+.clip-cue-scroll { overflow-anchor: none; }
+.clip-cue-window { position: relative; }
+.clip-cue-window > .clip-cue { position: absolute; inset-inline: 0; }
+.clip-review-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(360px, 1fr); align-items: start; gap: 15px; }
+.review-toolbar h2 { overflow-wrap: anywhere; }
+.review-picture { position: sticky; top: 0; min-width: 0; }
+.review-picture .screen { aspect-ratio: 16 / 9; height: auto; }
+.review-overlay { position: absolute; inset-inline: 8%; bottom: 8%; z-index: 1; display: grid; justify-items: center;
+  text-align: center; color: white; font-weight: 700; font-size: clamp(13px, 1.5vw, 23px); line-height: 1.35; pointer-events: none;
+  text-shadow: -1px -1px 2px #000, 1px 1px 2px #000, 0 1px 5px #000; overflow-wrap: anywhere; }
+.review-overlay.box span { background: #000b; padding: .15em .5em; border-radius: .15em; }
+.review-editor { min-width: 0; }
+.review-editor header { justify-content: space-between; }
+.review-editor h3 { margin: 0; }
+.review-cues { max-height: min(47vh, 560px); overflow: auto; }
+.review-cues article { padding: 8px; border-block-end: 1px solid var(--line); }
+.review-cues article.current { background: var(--accent-bg); }
+.review-cues textarea { box-sizing: border-box; resize: vertical; width: 100%; margin-top: 6px; }
+.review-cues input[type="number"] { width: 72px; }
+.review-reference { display: grid; max-height: 180px; overflow: auto; }
+.review-reference button { text-align: start; white-space: normal; justify-content: start; }
+.review-parameters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.review-music input:not([type="checkbox"]), .review-music select, .review-sample audio { width: 100%; }
+.draft-export { margin-top: 8px; max-width: 330px; }
+@media (max-width: 960px) {
+  .clip-review-grid { grid-template-columns: minmax(0, 1fr); }
+  .review-picture { position: static; }
+}
 .clip-cue {
   display: flex;
   align-items: center;
@@ -1128,7 +1156,8 @@ legend {
 .feed-card code { white-space: normal; overflow-wrap: anywhere; }
 .feed-card video { display: block; width: 100%; max-height: 340px; background: #090a0c; }
 
-.feed-progress { display: flex; gap: 12px; align-items: center; }
+.feed-progress { display: grid; gap: 8px; }
+.feed-progress .media-stack { gap: 6px; }
 .feed-progress progress { flex: 1; min-width: 40px; }
 .retry-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
 

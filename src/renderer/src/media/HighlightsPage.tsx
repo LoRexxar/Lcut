@@ -20,8 +20,9 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
   const [data, setData] = useState<AgentResults['allHighlights']>({ items: [], total: 0, autoCount: 0, acceptedCount: 0 })
   const [version, refresh] = useState(0)
   const [selected, setSelected] = useState<number[]>([])
+  const [copy, setCopy] = useState(false)
   const { busy, act, setNotice } = useActions()
-  const revision = changedJobs(jobs, ['ai_summary'])
+  const revision = changedJobs(jobs.filter(({ status }) => status === 'succeeded'), ['ai_summary'])
   const offset = filter.offset ?? 0
   const size = 50
   useEffect(() => {
@@ -53,10 +54,10 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
             else groups.set(item.recordingId, [item])
           }
           for (const [recordingId, ranges] of groups) {
-            await media('extract', { recordingId, ranges, mode: 'accurate', subtitles: false })
+            await media('extract', { recordingId, ranges, mode: copy ? 'lossless' : 'accurate', subtitles: false })
             setSelected((ids) => ids.filter((id) => !ranges.some((h) => h.id === id)))
           }
-          setNotice('已安排 ' + items.length + ' 个精确提取任务，可前往「成片与片段」查看')
+          setNotice('已安排 ' + items.length + ' 个提取任务，可前往片段管理查看')
         } else {
           for (const item of items) {
             await media('markHighlight', { id: item.id, status: action })
@@ -72,7 +73,9 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
   return <div className="media-stack">
     <div className="media-row"><div className="tags"><Pill>总高光数 {data.total}</Pill>
       <Pill tone="info">自动生成 {data.autoCount}</Pill></div>
-      <button onClick={viewAssets}>查看成片与片段 →</button></div>
+      <div className="buttons"><label title="复制视频流时入点可能向前到关键帧">
+        <input type="checkbox" checked={copy} onChange={(event) => setCopy(event.target.checked)} /> 无损剪辑</label>
+        <button onClick={viewAssets}>片段管理</button></div></div>
     <FeedProgress jobs={jobs} type="ai_summary" />
     <div className="panel media-box feed-toolbar">
       <label className="search-input"><Search size={15} /><input aria-label="搜索高光" placeholder="搜索高光、录像或标签" value={filter.keyword ?? ''} onChange={(e) => change({ keyword: e.target.value })} /></label>
@@ -89,7 +92,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
         <option value="newest">最新生成</option><option value="score">评分最高</option><option value="recording">录像时间</option></select>
     </div>
     {!!picked.length && <div className="feed-actions">
-      <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量精确提取所选高光（{picked.length}）</button>
+      <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量导出所选高光（{picked.length}）</button>
       <button className="danger" disabled={busy} onClick={() => apply(picked,'dismissed')}>批量删除</button></div>}
     {!data.items.length && <div className="panel"><Empty icon={<Sparkles />} title="暂无符合条件的 AI 高光" /></div>}
     {data.items.map((h) => <article key={h.id} className="panel media-box feed-card highlight-card" onClick={(e) => {
@@ -107,7 +110,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
       {h.reason && <p>{h.reason}</p>}{!!h.tags.length && <div className="tags">{h.tags.map((t,i) => <Pill key={i}>{t}</Pill>)}</div>}
       <div className="feed-card-actions">
         <button className="sm" onClick={() => playClip(h.recordingId, h)}>播放区间</button>
-        <button className="sm" onClick={() => editClip(h.recordingId, h)}>转到字幕编辑</button>
+        <button className="sm" onClick={() => editClip(h.recordingId, h)}>存为待编辑并审阅字幕</button>
         <button className="sm" disabled={busy} onClick={() => void act(async () => {
           await media('favoriteSave', { recordingId: h.recordingId, range: h })
           setNotice('已收藏高光片段')

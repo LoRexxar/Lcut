@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Pause, Play, RotateCcw, RotateCw, Star } from 'lucide-react'
 import { segmentsOf, type Segment, type Interval, type Playback } from '../../../shared/ipc/clips'
 import { time } from './common'
@@ -24,10 +24,11 @@ type Props = {
   focusSegments?: Segment[]
   focused?: boolean
   toggleFocus?: () => void
+  overlay?: ReactNode
 }
 
 export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, highlights, mark, spacePlayback, onFavorite,
-  focusSegments, focused, toggleFocus }: Props) {
+  focusSegments, focused, toggleFocus, overlay }: Props) {
   const ref = useRef<HTMLVideoElement>(null),
     resume = useRef(false)
   const [playing, setPlaying] = useState(false),
@@ -199,6 +200,7 @@ export function ClipPlayer({ info, target, now, setTime, seek, clip, ranges, hig
           <p>原片离线 · 恢复本地副本后即可播放与提取</p>
         )}
         {info.url && !playing && <span className="screen-play" aria-hidden="true"><Play size={24} fill="currentColor" /></span>}
+        {overlay}
       </div>
       {error && <p role="alert">{error}</p>}
       <div className="transport">

@@ -9,7 +9,7 @@ import { JobQueue } from '../src/main/services/queue'
 import { createMedia } from '../src/main/services/media'
 import { SidecarManager } from '../src/main/sidecars/manager'
 import { formatSubtitles, Subtitles } from '../src/main/services/asr/subtitles'
-import { RecordingInsights } from '../src/main/services/agent/insights'
+import { askHighlightJson, boundedOrdered, RecordingInsights } from '../src/main/services/agent/insights'
 import { findSpokenQuote, storyGrounded } from '../src/main/services/agent/highlight-editor'
 import { selectHighlights } from '../src/main/services/agent/highlight-selection'
 import { reviewAudience, type ReviewedCut } from '../src/main/services/agent/highlight-audience'
@@ -23,6 +23,31 @@ import { HighlightSkills } from '../src/main/services/agent/skills'
 import { AgentSettings, audioFormat } from '../src/main/services/agent/runtime'
 import { analysisWindows, energyPeaks, extractProsodySignals, refineHighlights, snapHighlight } from '../src/main/services/agent/highlight-analysis'
 import { contactSheetTimes, makeContactSheet } from '../src/main/services/agent/contact-sheet'
+
+test('高光窗口有空槽就继续，取消脱离无响应的模型', async () => {
+  let release!: () => void
+  const slow = new Promise<void>((resolve) => { release = resolve })
+  const callbacks: number[] = []
+  const result = boundedOrdered([0,1,2,3], async (item) => {
+    callbacks.push(item)
+    if (!item) await slow
+    return item
+  })
+  await delay(5)
+  assert.deepEqual(callbacks, [0,1,2,3])
+  release()
+  assert.deepEqual(await result, [0,1,2,3])
+  let aborts = 0
+  const stuck = { prompt: () => new Promise(() => {}), abort: () => { aborts++ } }
+  const model = { agent: async () => stuck } as unknown as AgentSettings
+  const controller = new AbortController()
+  const request = askHighlightJson(model, '测试输出', {}, controller.signal)
+  const checked = assert.rejects(request, { name: 'AbortError' })
+  await delay(10)
+  controller.abort()
+  await checked
+  assert.equal(aborts, 1)
+})
 
 test('观众盲审仅使用本片局部证据，删句留在原审过的段内', async () => {
   const cue = (text: string, startMs: number, endMs: number) =>

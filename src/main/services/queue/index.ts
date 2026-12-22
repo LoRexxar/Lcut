@@ -2,11 +2,13 @@ import { and, asc, count, desc, eq, getTableColumns, notInArray, sql } from 'dri
 import type { Store } from '../../db'
 import { jobs, recordings } from '../../db/schema'
 import { asrOrder, asrRecording } from './asr-order'
+import { diagnostic, errorKind } from '../diagnostics'
 
-type Job = typeof jobs.$inferSelect
-type Handler = {
+export type StoredJob = typeof jobs.$inferSelect
+type Job = StoredJob
+export type Handler = {
   concurrency: number
-  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal) => Promise<void | string>
+  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal, stage?: (label: string) => void) => Promise<void | string>
 }
 
 export class ManualJobError extends Error {}
@@ -22,12 +24,13 @@ export class JobQueue {
   private recovered = false
   private schedulePending = false
   private notice?: NodeJS.Timeout
+  private changedTypes = new Set<string>()
   private wake?: NodeJS.Timeout
 
   constructor(
     private db: Store['orm'],
     private handlers: Record<string, Handler>,
-    private changed: () => void,
+    private changed: (types: string[]) => void,
   ) {}
 
   start() {
@@ -82,7 +85,7 @@ export class JobQueue {
       SELECT ${type},value,${maxAttempts},${priority} FROM json_each(${encoded})
       RETURNING id
     `)
-    this.notify()
+    this.notify(type)
     return rows.map((row) => row.id).sort((a, b) => a - b)
   }
 
@@ -95,24 +98,30 @@ export class JobQueue {
         progress: 0,
         lastError: null,
         resumeAt: null,
+        stage: null,
+        startedAt: null,
         updatedAt: Date.now(),
       })
       .where(and(eq(jobs.id, id), eq(jobs.status, 'failed')))
-      .run()
-    if (!result.changes) throw new Error('只能重试失败的任务')
-    this.notify()
+      .returning({ type: jobs.type }).get()
+    if (!result) throw new Error('只能重试失败的任务')
+    diagnostic('任务重试', { jobId: id, type: result.type })
+    this.notify(result.type)
   }
 
   cancel(id: number) {
     const controller = this.controllers.get(id)
     if (controller) controller.abort()
     else {
-      this.db
+      const cancelled = this.db
         .update(jobs)
         .set({ status: 'cancelled', resumeAt: null, updatedAt: Date.now() })
         .where(and(eq(jobs.id, id), sql`${jobs.status} IN ('pending','waiting')`))
-        .run()
-      this.notify()
+        .returning({ type: jobs.type }).get()
+      if (cancelled) {
+        diagnostic('任务取消', { jobId: id, type: cancelled.type })
+        this.notify(cancelled.type)
+      }
     }
   }
 
@@ -125,16 +134,19 @@ export class JobQueue {
     return rows.map(({ id }) => id)
   }
 
-  notify() {
-    this.broadcast()
+  notify(type = '*') {
+    this.broadcast(type)
     this.schedule()
   }
 
-  private broadcast() {
+  private broadcast(type: string) {
     if (this.stopSignal.signal.aborted) return
+    this.changedTypes.add(type)
     this.notice ??= setTimeout(() => {
       this.notice = undefined
-      this.changed()
+      const types = [...this.changedTypes]
+      this.changedTypes.clear()
+      this.changed(types)
     }, 120)
   }
 
@@ -177,9 +189,10 @@ export class JobQueue {
       for (const job of pending) {
         const attempts = job.attempts + 1
         this.controllers.set(job.id, new AbortController())
-        this.update(job.id, { status: 'running', attempts, progress: 0, ...(type === 'asr' && { resumeAt: null, lastError: null }) })
+        const startedAt = Date.now()
+        this.update(job, { status: 'running', attempts, progress: 0, stage: null, startedAt, ...(type === 'asr' && { resumeAt: null, lastError: null }) })
         const task = Promise.resolve()
-          .then(() => this.execute({ ...job, attempts, status: 'running' }, handler))
+          .then(() => this.execute({ ...job, attempts, startedAt, status: 'running' }, handler))
           .finally(() => {
             this.active.delete(job.id)
             this.controllers.delete(job.id)
@@ -192,13 +205,13 @@ export class JobQueue {
     if (next) this.wake = setTimeout(() => this.schedule(), Math.max(10, next - Date.now()))
   }
 
-  private update(id: number, fields: Partial<Job>) {
+  private update(job: Pick<Job, 'id' | 'type'>, fields: Partial<Omit<Job, 'asrRecordingId'>>) {
     this.db
       .update(jobs)
       .set({ ...fields, updatedAt: Date.now() })
-      .where(eq(jobs.id, id))
+      .where(eq(jobs.id, job.id))
       .run()
-    this.broadcast()
+    this.broadcast(job.type)
   }
 
   private async execute(job: Job, handler: Handler) {
@@ -206,34 +219,51 @@ export class JobQueue {
     const signal = AbortSignal.any([controller.signal, this.stopSignal.signal])
     let percent = 0
     let warning: void | string
+    let phase: string | undefined
+    const ids = { jobId: job.id, type: job.type, attempt: job.attempts, ...jobTargets(job) }
+    const elapsed = () => Date.now() - (job.startedAt ?? Date.now())
+    diagnostic('任务开始', ids)
     try {
       signal.throwIfAborted()
       warning = await handler.run(job, (progress) => {
         const next = Math.floor(progress)
         if (next === percent) return
         percent = next
-        this.update(job.id, { progress: percent })
-      }, signal)
+        if (!signal.aborted) this.update(job, { progress: percent })
+      }, signal, (label) => {
+        if (signal.aborted || label === phase) return
+        phase = label
+        this.update(job, { stage: phase })
+        diagnostic('任务阶段', { ...ids, phase, elapsedMs: elapsed() })
+      })
       // 平台回执已持久化后，迟到的取消不能覆盖成功状态。
       if (job.type !== 'publish') signal.throwIfAborted()
     } catch (error) {
+      let result: string
       if (controller.signal.aborted) {
-        this.update(job.id, { status: 'cancelled', progress: 0, lastError: null })
+        result = '取消'
+        this.update(job, { status: 'cancelled', progress: 0, lastError: null })
       } else if (signal.aborted) {
-        this.update(job.id, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
+        result = '中断后重新排队'
+        this.update(job, { status: 'pending', attempts: job.attempts - 1, progress: 0 })
       } else if (error instanceof WaitForRecording && job.type === 'asr') {
-        this.update(job.id, { status: 'waiting', attempts: job.attempts - 1, progress: 0,
+        result = '等待录制结束'
+        this.update(job, { status: 'waiting', attempts: job.attempts - 1, progress: 0,
           lastError: null, resumeAt: Math.max(Date.now() + 250, error.until) })
       } else {
-        this.update(job.id, {
-          status: !(error instanceof ManualJobError) && job.attempts < job.maxAttempts ? 'pending' : 'failed',
+        const retry = !(error instanceof ManualJobError) && job.attempts < job.maxAttempts
+        result = (retry ? '自动重试 · ' : '') + errorKind(error)
+        this.update(job, {
+          status: retry ? 'pending' : 'failed',
           lastError: error instanceof Error ? error.message : String(error),
           progress: 0,
         })
       }
+      diagnostic('任务结束', { ...ids, phase, elapsedMs: elapsed(), result })
       return
     }
-    this.update(job.id, { status: 'succeeded', progress: 100, lastError: warning || null })
+    this.update(job, { status: 'succeeded', progress: 100, lastError: warning || null })
+    diagnostic('任务结束', { ...ids, phase, elapsedMs: elapsed(), result: warning ? '完成，有提示' : '完成' })
   }
 
   completeReviewed(id: number) {
@@ -251,4 +281,17 @@ export class JobQueue {
     clearTimeout(this.wake)
     await Promise.all(this.active.values())
   }
+}
+
+function jobTargets(job: Job) {
+  try {
+    const data = JSON.parse(job.payloadJson)
+    const int = (id: unknown) => typeof id === 'number' && Number.isSafeInteger(id) ? id : undefined
+    return {
+      recordingId: int(job.type === 'extract' ? data.recordingId : ['ai_summary','asr','pull'].includes(job.type) ||
+        job.type === 'sync' && ['backup','evict'].includes(data.action) ? data.id : undefined),
+      clipId: int(data.clipId),
+      targetId: ['scan','sync','publish'].includes(job.type) ? int(data.id) : undefined,
+    }
+  } catch { return {} }
 }

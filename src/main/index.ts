@@ -4,6 +4,9 @@ import { mediaInputs, type MediaChannel, type Params } from '../shared/ipc/media
 import { join } from 'node:path'
 import { openDatabase } from './db'
 import { JobQueue } from './services/queue'
+import { JobReader } from './services/queue/reader'
+import { diagnostic, Diagnostics } from './services/diagnostics'
+import { mkdir } from 'node:fs/promises'
 import { SettingsStore } from './services/settings'
 import { applyProxy, testUpdateConnection } from './services/network'
 import { Updates, releasesUrl } from './services/updates'
@@ -42,6 +45,8 @@ function handle<C extends Channel>(channel: C, fn: (input: Input<C>) => Results[
 
 async function start() {
   const settings = new SettingsStore(app.getPath('userData'))
+  const logs = new Diagnostics(join(settings.dataDir, 'diagnostics'), app.getVersion())
+  logs.install()
   await applyProxy(settings.read())
   const resources = resourceDirectory(app.isPackaged, app.getAppPath(), process.resourcesPath)
   const dbPath = join(settings.dataDir, 'lcut.db')
@@ -98,8 +103,8 @@ async function start() {
       },
       ...media.handlers,
     },
-    () => {
-      window?.webContents.send('jobs-changed', queue.list())
+    (types) => {
+      window?.webContents.send('jobs-changed', types)
     },
   )
   media.recoverPublishing()
@@ -110,6 +115,7 @@ async function start() {
     await serviceStartup?.catch(() => {})
     await Promise.all([media.stop(), sidecars.stop()])
     sqlite.close()
+    await logs.flush()
     tray?.destroy()
   }
 
@@ -163,7 +169,33 @@ async function start() {
   handle('download-update', () => updates.download())
   handle('install-update', () => updates.install())
   handle('open-releases', () => shell.openExternal(releasesUrl))
-  handle('list-jobs', () => queue.list())
+  const reader = new JobReader(sqlite)
+  let skillLabels: { readAt: number; value: Promise<ReadonlyMap<string, string>> } | undefined
+  const labels = () => {
+    if (!skillLabels || Date.now() - skillLabels.readAt > 10_000)
+      skillLabels = { readAt: Date.now(), value: media.jobSkillLabels().catch(() => new Map<string, string>()) }
+    return skillLabels.value
+  }
+  function timed<T>(phase: string, query: () => T) {
+    const started = performance.now()
+    try { return query() } finally {
+      const elapsedMs = Math.round(performance.now() - started)
+      if (elapsedMs >= 80) diagnostic('慢查询', { phase, elapsedMs })
+    }
+  }
+  handle('list-jobs', async (input) => {
+    const names = await labels()
+    return timed('其他任务', () => reader.page(input, names))
+  })
+  handle('job-activity', async () => {
+    const names = await labels()
+    return timed('活动任务', () => reader.activity(names))
+  })
+  handle('open-diagnostics', async () => {
+    await mkdir(logs.directory, { recursive: true })
+    if (await shell.openPath(logs.directory)) throw new Error('无法打开本地诊断目录')
+  })
+  handle('renderer-fault', (phase) => { diagnostic('渲染异常', { phase }) })
   handle('enqueue-health', () => queue.enqueue('health'))
   handle('retry-job', (id) => media.retryJob(id))
   function registerMedia<K extends MediaChannel>(channel: K) {
@@ -174,7 +206,10 @@ async function start() {
         event.senderFrame !== window.webContents.mainFrame
       )
         throw new Error('无权访问工作台')
-      return media.methods[channel](mediaInputs[channel].parse(raw) as Params<K>)
+      const parsed = mediaInputs[channel].parse(raw) as Params<K>
+      return channel === 'asrQueue' || channel === 'subtitleInit'
+        ? timed(channel === 'asrQueue' ? '转写队列' : '字幕管理', () => media.methods[channel](parsed))
+        : media.methods[channel](parsed)
     })
   }
   for (const channel of Object.keys(mediaInputs) as MediaChannel[]) registerMedia(channel)
@@ -197,6 +232,10 @@ async function start() {
     },
   })
   window.once('ready-to-show', () => window?.show())
+  window.on('unresponsive', () => diagnostic('界面无响应'))
+  window.on('responsive', () => diagnostic('界面恢复响应'))
+  window.webContents.on('render-process-gone', (_event, details) =>
+    diagnostic('渲染进程退出', { result: details.reason }))
   window.webContents.on('did-change-theme-color', (_event, color) => {
     if (color) window?.setBackgroundColor(color)
   })

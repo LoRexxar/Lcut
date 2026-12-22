@@ -4,6 +4,7 @@ import type { AsrQueuePage, Params } from '../../../shared/ipc/media'
 import type { LibraryGroup } from '../../../shared/ipc/management'
 import { Pill, Segments } from '../ui'
 import { media, useActions } from './common'
+import { coalescedRefresh } from './refresh'
 
 const tabs = [
   ['running','转写中'], ['pending','排队中'], ['waiting','等待录制结束'], ['failed','失败待处理'], ['history','转写历史'],
@@ -28,23 +29,18 @@ export function AsrQueue({ fixed, close }: { fixed?: { id?: number; name?: strin
     if (!fixed) void media('libraryGroups', undefined).then(setGroups, (reason) => setError(String(reason)))
   }, [!!fixed])
   useEffect(() => {
-    let live = true, sequence = 0
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const refresh = () => {
-      const next = ++sequence
-      void media('asrQueue', { groupId, tab, offset }).then((page) => {
-        if (live && sequence === next) { setData(page); setError('') }
+    let live = true
+    const refresh = coalescedRefresh(() => media('asrQueue', { groupId, tab, offset }).then((page) => {
+        if (live) { setData(page); setError('') }
       }, (reason) => {
-        if (live && sequence === next) setError(String(reason))
-      })
-    }
-    const changes = () => {
-      timer ??= setTimeout(() => { timer = undefined; refresh() }, 140)
-    }
-    update.current = refresh
-    refresh()
-    const offJobs = window.lcut.onJobs(changes), offRecordings = window.lcut.onRecordings(changes)
-    return () => { live = false; clearTimeout(timer); offJobs(); offRecordings() }
+        if (live) setError(String(reason))
+      }))
+    update.current = () => refresh.request(true)
+    refresh.request(true)
+    const offJobs = window.lcut.onJobs((types) => {
+      if (types.includes('asr') || types.includes('*')) refresh.request()
+    }), offRecordings = window.lcut.onRecordings(() => refresh.request())
+    return () => { live = false; refresh.stop(); offJobs(); offRecordings() }
   }, [groupId, tab, offset])
 
   function retry(jobId?: number) {
@@ -78,7 +74,7 @@ export function AsrQueue({ fixed, close }: { fixed?: { id?: number; name?: strin
     <Segments label="转写队列状态" value={tab} change={(value) => {
       if (value === tab) return
       setTab(value); setOffset(0); setConfirm(undefined); setData(undefined)
-    }} choices={tabs.map(([key, label]) => [key, label + (data && (key !== 'history' || tab === 'history') ? ' ' + data.counts[key] : '')])} />
+    }} choices={tabs.map(([key, label]) => [key, label + (data ? ' ' + data.counts[key] : '')])} />
     {tab === 'pending' && <small>顺位按实际调度计算。尚未排入队列的录像可通过字幕管理扫描补齐。</small>}
     {tab === 'waiting' && <small>等待文件可读且稳定后自动继续。手动立即识别会读取当前内容。</small>}
     {tab === 'failed' && total > 0 && <div className="buttons">

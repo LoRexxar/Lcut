@@ -474,12 +474,8 @@ export function LibraryPage({
   const scopeReady = groups !== undefined
   const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
   const liveAsr = new Map<number, Job>()
-  for (const job of jobs) if (job.type === 'asr' && ['pending','running','waiting'].includes(job.status)) {
-    try {
-      const id = Number(JSON.parse(job.payloadJson).id)
-      if (job.status === 'running' || !liveAsr.has(id)) liveAsr.set(id, job)
-    } catch { /* 损坏的旧任务没有对应录像。 */ }
-  }
+  for (const job of jobs) if (job.type === 'asr' && job.recordingId !== null && job.status === 'running')
+    liveAsr.set(job.recordingId, job)
   useEffect(() => {
     let live = true
     Promise.all([

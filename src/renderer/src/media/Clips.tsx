@@ -4,8 +4,7 @@ import { Segments, Pill } from '../ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
-import type { Favorite, ClipCaptionDraft, ClipMusic, ClipMusicSources, ClipSettings, ExtractInput, Interval, Playback, clipInputs } from '../../../shared/ipc/clips'
-import type { z } from 'zod'
+import type { Favorite, ClipMusicSources, ClipSettings, ExtractInput, Interval, Playback } from '../../../shared/ipc/clips'
 import { changedJobs, media, time, useActions } from './common'
 import { Highlights, useInsights } from './Insights'
 import { segmentsOf, type Segment } from '../../../shared/ipc/clips'
@@ -13,6 +12,7 @@ import { sourceToVirtual, virtualToSource } from './focusTimeline'
 import { RangeSummary } from './RangeSummary'
 import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { cuesInWaveRange, type WaveRange } from './waveRange'
+import { FeedProgress } from './FeedControls'
 
 export function ClipPreferences() {
   const [prefs, show] = useState<ClipSettings>(),
@@ -45,8 +45,42 @@ export function ClipPreferences() {
             </div>
           </div>
         ))}
+      {prefs && <div className="row">
+        <div><b>高光字幕精校</b><small>只向已配置的模型提交片内字幕、本机听写文本和热词。</small></div>
+        <label><input type="checkbox" checked={prefs.autoPolish} disabled={busy} onChange={(e) => {
+          const enabled = e.target.checked
+          void act(async () => show(await media('clipAutoPolish', enabled)))
+        }} /> 自动精校</label>
+      </div>}
+      <MusicSources />
     </section>
   )
+}
+
+function MusicSources() {
+  const [sources, show] = useState<ClipMusicSources>()
+  const { act, busy } = useActions()
+  return <details className="media-box" onToggle={(event) => {
+    if (event.currentTarget.open && !sources) void act(async () => show(await media('clipMusicSources', undefined)))
+  }}>
+    <summary>智能配乐曲源</summary>
+    {sources && <div className="media-stack">
+      <label><input type="checkbox" checked={sources.online} disabled={busy} onChange={(event) => {
+        const value = event.target.checked
+        void act(async () => show(await media('clipMusicSources', { action: 'online', value })))
+      }} /> 使用在线曲库</label>
+      <small>{sources.onlineCounts.map(({ id, count }) => `${id} ${count} 首`).join(' · ')} · 本地 {sources.localCount} 首 · 内置 4 首</small>
+      <div className="buttons">{(['add','refresh'] as const).map((action) => <button key={action} disabled={busy}
+        onClick={() => void act(async () => show(await media('clipMusicSources', { action })))}>{action === 'add' ? '添加音乐目录' : '刷新曲库'}</button>)}</div>
+      {sources.directories.map((path, index) => <div className="clip-source-directory" key={path}><code>{path}</code>
+        <button disabled={busy} onClick={() => void act(async () => show(await media('clipMusicSources', { action: 'remove', index })))}>移除</button>
+      </div>)}
+      <details><summary>流行曲来源参考 · {sources.references.length} 首</summary>
+        <div className="clip-source-references">{sources.references.map(({ id, title, artist }) =>
+          <button key={id} onClick={() => void act(() => media('clipMusicReference', id))}>{title} · {artist}</button>)}</div>
+      </details>
+    </div>}
+  </details>
 }
 
 export function Clips({
@@ -83,37 +117,21 @@ export function Clips({
   const [ranges, setRanges] = useState<Interval[]>([]),
     [mode, setMode] = useState<ExtractInput['mode']>(initialRange && ('source' in initialRange && String(initialRange.source) !== 'favorite' || segmentsOf(initialRange).length > 1) ? 'accurate' : 'lossless'),
     [srt, setSrt] = useState(false)
-  const [burn, setBurn] = useState<ExtractInput['burn']>()
-  const [track, setTrack] = useState<ClipMusic>()
-  const [musicSources, setMusicSources] = useState<ClipMusicSources>()
-  const [musicChoice, setMusicChoice] = useState<'none' | 'auto' | 'comic' | 'suspense' | 'jazzy' | 'action' | 'file'>('none')
-  const [mixPreview, setMixPreview] = useState<{ url: string; name: string; startMs: number }>()
-  const [polish, setPolish] = useState(false)
-  const [autoPolish, setAutoPolish] = useState(true)
-  const [draftCaptions, setDraftCaptions] = useState<ClipCaptionDraft>()
-  const [showOriginal, setShowOriginal] = useState(false)
-  const [volume, setVolume] = useState(.27)
-  const [fade, setFade] = useState(true)
-  const [duck, setDuck] = useState(true)
-  const [effectsOpen, setEffectsOpen] = useState(false)
-  const music: ExtractInput['music'] = musicChoice === 'auto' || track ?
-    { track: musicChoice === 'auto' ? 'auto' : track!.id, smart: musicChoice !== 'file', volume, fade, duck } : undefined
-  const hasEffects = !!(burn || music || polish && srt)
-  const effects = { burn, music, subtitleReview: autoPolish && polish && !!(burn || srt) }
   const [directory, setDirectory] = useState(''),
     { act, setNotice, busy } = useActions()
   const [preselect, setPreselect] = useState(edit ? initialRange : undefined)
+  const [selectionEpoch, resetSelection] = useState(0)
   const [side, setSide] = useState('字幕')
 
   const [favorites, setFavorites] = useState<Favorite[]>([])
   const [favoriteEdit, setFavoriteEdit] = useState<{ id: number; title: string }>()
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
-  const insights = useInsights(recordingId, changedJobs(jobs, ['ai_summary']) + active)
+  const recordingJobs = jobs.filter((job) => job.recordingId === recordingId)
+  const insights = useInsights(recordingId, changedJobs(recordingJobs.filter(({ status }) => status === 'succeeded'), ['ai_summary']) + active)
   const exportPanel = useRef<HTMLElement>(null)
   const validDraft = !!(info && draft.title.trim() && draft.startMs >= 0 && draft.endMs > draft.startMs && draft.endMs <= info.durationMs)
   const exportRanges = ranges.length ? ranges : validDraft ? [draft] : []
-  const precise = hasEffects || exportRanges.some((range) => segmentsOf(range).length > 1)
   const columns = useRef<HTMLDivElement>(null)
   const [ratio, setRatio] = useState(() => {
     const saved = Number(localStorage.getItem('lcut.clipSplitRatio'))
@@ -123,8 +141,8 @@ export function Clips({
   const saveRatio = (value: number) => localStorage.setItem('lcut.clipSplitRatio', String(value))
   const queuedRanges = useMemo(() => jobs
     .filter((job) => job.type === 'extract' && (job.status === 'pending' || job.status === 'running'))
-    .map((job) => JSON.parse(job.payloadJson) as Interval & { recordingId: number })
-    .filter((range) => range.recordingId === recordingId), [jobs, recordingId])
+    .flatMap((job) => job.recordingId === recordingId && job.startMs !== null && job.endMs !== null
+      ? [{ startMs: job.startMs, endMs: job.endMs }] : []), [jobs, recordingId])
   const replicaRevision = changedJobs(jobs, ['pull', 'sync'])
   useEffect(() => {
     if (!active) seek({ ms: now, segments: target.segments, autoplay: false })
@@ -142,7 +160,6 @@ export function Clips({
           setInfo(p)
           setFavorites(saved)
           setDefault(s.directory)
-          setAutoPolish(s.autoPolish)
           if (!initialized.current) {
             setDraft(initialRange ?? {
               startMs,
@@ -161,24 +178,7 @@ export function Clips({
       live = false
     }
   }, [recordingId, startMs, endMs, active, replicaRevision])
-  const subtitleRevision = changedJobs(jobs, ['asr'])
-  const captionRevision = changedJobs(jobs, ['ai_summary'])
-  useEffect(() => {
-    setDraftCaptions(undefined)
-    setShowOriginal(false)
-    if (!active || !validDraft) return
-    let live = true
-    media('clipSubtitleDraft', { recordingId, range: draft, polish: false }).then(
-      (captions) => { if (live) setDraftCaptions(captions) },
-      () => {},
-    )
-    return () => { live = false }
-  }, [active, recordingId, draft, validDraft, captionRevision, cues])
-  useEffect(() => { setMixPreview(undefined) }, [draft, ranges, musicChoice, track, volume, fade, duck, musicSources, polish])
-  useEffect(() => () => { if (mixPreview) URL.revokeObjectURL(mixPreview.url) }, [mixPreview])
-  function changeMusicSources(change?: z.input<typeof clipInputs.clipMusicSources>) {
-    void act(async () => setMusicSources(await media('clipMusicSources', change)))
-  }
+  const subtitleRevision = changedJobs(recordingJobs.filter(({ status }) => status === 'succeeded'), ['asr'])
   useEffect(() => {
     if (!active) return
     let live = true
@@ -231,14 +231,27 @@ export function Clips({
   const refreshFavorites = async () => setFavorites(await media('favorites', undefined))
   const favorite = (range: Interval) => void act(async () => {
     await media('favoriteSave', { recordingId, range })
+    setFocusSegments(undefined)
+    setFocused(false)
+    setWaveRange(null)
+    setPreselect(undefined)
+    setDraft({ title: '', startMs: nowRef.current, endMs: nowRef.current })
+    resetSelection((value) => value + 1)
+    seek({ ms: nowRef.current })
     await refreshFavorites()
     setNotice('已收藏片段')
   })
-  const exportOne = (range: Interval, id = recordingId, highlight = false) => void act(async () => {
-    const extraction = highlight || hasEffects || segmentsOf(range).length > 1 ? 'accurate' : mode
+  const nowRef = useRef(now)
+  nowRef.current = now
+  const exportOne = (range: Interval, id = recordingId) => void act(async () => {
     const [job] = await media('extract', { recordingId: id, ranges: [range],
-      mode: extraction, subtitles: srt, directory, ...effects })
-    setNotice('已加入' + (extraction === 'accurate' ? '精确提取' : '无损快剪') + '任务 #' + job)
+      mode, subtitles: srt, directory })
+    setNotice('已加入' + (mode === 'accurate' ? '精确高画质' : '无损剪辑') + '任务 #' + job)
+  })
+  const manage = (intervals: Interval[], id = recordingId) => void act(async () => {
+    for (const range of intervals) await media('clipDraftSave', { recordingId: id, range })
+    setNotice('已存为待编辑片段')
+    viewAssets()
   })
   const favoriteCurrent = () => {
     const cue = cues.findLast((c) => c.startMs <= now && c.endMs > now)
@@ -269,9 +282,10 @@ export function Clips({
             </div>
           )}
           <button onClick={() => exportPanel.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>区间与导出{ranges.length > 0 && '（' + ranges.length + '）'}</button>
-          <button onClick={viewAssets}>查看成片与片段 →</button>
+          <button onClick={viewAssets}>片段管理</button>
           <button onClick={choose}>选择其他录像</button>
         </div>
+        <FeedProgress jobs={recordingJobs} type="ai_summary" />
         {info && (
           <>
             <div className="clip-columns" ref={columns} style={{ gridTemplateColumns:
@@ -330,32 +344,14 @@ export function Clips({
                   ]}
                 />
                 {side === '字幕' ? (<>
-                  {validDraft && <details className="clip-caption-draft">
-                    <summary>成片字幕 · {draftCaptions?.state === 'reviewed' ? '模型已精校' :
-                      draftCaptions?.state === 'unavailable' ? '模型不可用，使用本地字幕' :
-                      draftCaptions?.state === 'local' ? '已本地断句' : '沿用原字幕'}</summary>
-                    <div className="buttons">
-                      <button disabled={busy} onClick={() => void act(async () => {
-                        const result = await media('clipSubtitleDraft', { recordingId, range: draft, polish: true })
-                        setDraftCaptions(result)
-                        setNotice(result.state === 'reviewed' ? '精校稿将用于同切点导出。' : '已保留本地成片字幕。')
-                      })}>{autoPolish ? '补精校当前片段' : '生成本地成片字幕'}</button>
-                      {draftCaptions?.cues.length ? <button onClick={() => setShowOriginal(!showOriginal)}>
-                        {showOriginal ? '查看成片稿' : '对照原字幕'}</button> : null}
-                    </div>
-                    <small>精校稿独立保存。仅向已配置的模型提交片内台词、本机听写文本和热词。</small>
-                    <div className="clip-caption-lines">
-                      {(showOriginal || !draftCaptions?.cues.length ? draftCaptions?.original : draftCaptions.cues)?.map((line, index) =>
-                        <div key={index}><small>{time(line.startMs)} </small>{line.text}</div>)}
-                    </div>
-                  </details>}
                   <Transcript
-                    key={waveRange ? `${waveRange.startMs}:${waveRange.endMs}` : 'all'}
+                    key={selectionEpoch + ':' + (waveRange ? `${waveRange.startMs}:${waveRange.endMs}` : 'all')}
                     cues={visibleCues} preselect={preselect} play={(range) => playRange(range, true)}
                     waveRange={waveRange}
                     clearWaveRange={() => setWaveRange(null)}
                     favorite={favorite}
                     exportOne={exportOne}
+                    manage={(range) => manage([range])}
                     apply={apply}
                     busy={busy}
                     now={now}
@@ -411,7 +407,7 @@ export function Clips({
                     id={recordingId}
                     state={insights}
                     active={active}
-                    jump={selectHighlight} favorite={favorite} exportOne={(h) => exportOne(h, recordingId, true)}
+                    jump={selectHighlight} favorite={favorite} exportOne={exportOne} manage={(h) => manage([h])}
                     edit={(h) => {
                       selectHighlight(h)
                       setPreselect(h)
@@ -487,111 +483,19 @@ export function Clips({
             </div>
           ))}
           <div className="clip-options">
-            <Segments
-              label="提取模式"
-              value={precise ? 'accurate' : mode}
-              change={(value) => { if (!precise) setMode(value) }}
-              choices={[
-                ...(precise ? [] : [['lossless', '无损快剪'] as const]),
-                ['accurate', '精确提取'],
-              ]}
-            />
-            <label>
-              <input type="checkbox" checked={srt} onChange={(e) => setSrt(e.target.checked)} /> 导出对应
-              .srt
-            </label>
-            <small>
-              {hasEffects ? '字幕或配乐已启用，使用精确提取。' : precise ? '多段按当前预览切点精确提取。' : mode === 'lossless'
-                ? '原始编码与音轨，起点可能提前至关键帧。'
-                : '重新编码此区间，按视频帧对齐。'}
-            </small>
+            <label><input type="checkbox" checked={mode === 'lossless'}
+              onChange={(event) => setMode(event.target.checked ? 'lossless' : 'accurate')} /> 无损剪辑（复制视频流）</label>
+            <label><input type="checkbox" checked={srt} onChange={(event) => setSrt(event.target.checked)} /> 导出 SRT</label>
+            <small>{mode === 'lossless' ? '入点可能提前到关键帧。需要按原切点导出时请选择精确高画质。' :
+              '精确高画质，按视频帧剪辑。字幕烧录与配乐可在片段管理中审阅。'}</small>
           </div>
-          <details className="clip-effects" open={effectsOpen} onToggle={(event) => setEffectsOpen(event.currentTarget.open)}>
-            <summary>字幕烧录与配乐{hasEffects && ' · 已启用'}</summary>
-            <div className="clip-effect-fields">
-              <label>中文字幕烧录
-                <select value={burn ?? ''} onChange={(event) => setBurn((event.target.value || undefined) as ExtractInput['burn'])}>
-                  <option value="">关闭</option>
-                  <option value="outline">白字黑边</option>
-                  <option value="box">白字半透明底</option>
-                </select>
-              </label>
-              <label><input type="checkbox" checked={autoPolish} disabled={busy} onChange={(event) => {
-                const enabled = event.target.checked
-                void act(async () => setAutoPolish((await media('clipAutoPolish', enabled)).autoPolish))
-              }} /> AI 高光生成后自动精校字幕</label>
-              <label><input type="checkbox" checked={polish && autoPolish} disabled={!autoPolish || !(srt || burn)}
-                onChange={(event) => setPolish(event.target.checked)} /> 本次导出也精校普通片段</label>
-              <small>仅向已配置的高光模型发送片内字幕、本机听写文本和热词。普通导出需手动开启。</small>
-              <div className="buttons">
-                <label>配乐 <select aria-label="配乐风格" value={musicChoice} disabled={busy} onChange={(event) => {
-                  const choice = event.target.value as typeof musicChoice
-                  if (choice === 'none' || choice === 'auto') { setTrack(undefined); setMusicChoice(choice); return }
-                  void act(async () => {
-                    const selected = await media('clipMusic', choice)
-                    if (selected) { setTrack(selected); setMusicChoice(choice) }
-                  })
-                }}>
-                  <option value="none">无配乐</option>
-                  <option value="auto">智能配乐 · 自动选曲</option>
-                  <option value="comic">喜剧反差</option>
-                  <option value="suspense">低音悬念</option>
-                  <option value="jazzy">轻松吐槽</option>
-                  <option value="action">紧张推进</option>
-                  <option value="file">选择本地音频</option>
-                </select></label>
-                {music && <button disabled={busy || !exportRanges.length} onClick={() => void act(async () => {
-                  const result = await media('clipMixPreview', { recordingId, range: exportRanges[0], music, subtitleReview: effects.subtitleReview })
-                  const bytes = Uint8Array.from(atob(result.audio), (char) => char.charCodeAt(0))
-                  setMixPreview({ ...result, url: URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' })) })
-                })}>试听原声混音</button>}
-              </div>
-              <details className="clip-source-options" onToggle={(event) => {
-                if (event.currentTarget.open && !musicSources) changeMusicSources()
-              }}>
-                <summary>智能配乐曲源</summary>
-                {musicSources && <div className="clip-effect-fields">
-                  <label><input type="checkbox" checked={musicSources.online} disabled={busy} onChange={(event) =>
-                    changeMusicSources({ action: 'online', value: event.target.checked })} /> 使用在线曲库</label>
-                  <small>{musicSources.onlineCounts.map(({ id, count }) => `${{ ncs: 'NCS', wsos: 'WSOS', wikimedia: '维基共享' }[id] ?? id} ${count} 首`).join(' · ')} · 内置 4 首</small>
-                  <div className="buttons">
-                    <button disabled={busy} onClick={() => changeMusicSources({ action: 'add' })}>添加音乐目录</button>
-                    <button disabled={busy} onClick={() => changeMusicSources({ action: 'refresh' })}>刷新曲库</button>
-                    <small>本地 {musicSources.localCount} 首</small>
-                  </div>
-                  {musicSources.directories.map((path, index) => <div key={path} className="clip-source-directory">
-                    <code title={path}>{path}</code><button disabled={busy} aria-label={`移除音乐目录 ${path}`}
-                      onClick={() => changeMusicSources({ action: 'remove', index })}>移除</button>
-                  </div>)}
-                  <details><summary>流行曲来源参考 · {musicSources.references.length} 首</summary>
-                    <small>仅打开原曲页面。已有音频可以通过本地目录或手选单曲使用。</small>
-                    <div className="clip-source-references">{musicSources.references.map(({ id, title, artist }) =>
-                      <button key={id} onClick={() => void act(async () => media('clipMusicReference', id))}>{title} · {artist}</button>)}</div>
-                  </details>
-                </div>}
-              </details>
-              {mixPreview && <div className="clip-music-preview"><small>{mixPreview.name} · 片内 {time(mixPreview.startMs)} 起</small>
-                <audio controls src={mixPreview.url} preload="metadata" aria-label="试听原声混音" /></div>}
-              {music && <>
-                {track && <div className="clip-music-preview"><b>{track.name}</b><audio key={track.id} controls src={track.url} preload="metadata" aria-label="试听曲目" /></div>}
-                <label>配乐音量 {Math.round(volume * 100)}%
-                  <input type="range" min="0" max="1" step=".01" value={volume} onChange={(e) => setVolume(Number(e.target.value))} />
-                </label>
-                <div className="clip-music-options">
-                  <label><input type="checkbox" checked={fade} onChange={(e) => setFade(e.target.checked)} /> 淡入淡出</label>
-                  <label><input type="checkbox" checked={duck} onChange={(e) => setDuck(e.target.checked)} /> 原声响起时压低配乐</label>
-                </div>
-                <small>{musicChoice === 'auto' ? '高光和收藏可用已配置模型按片内字幕安排音乐，普通片段沿用本次精校开关。导出会附用曲清单。' :
-                  '闪避依据实际原声，含游戏声和已有音乐。'}</small>
-              </>}
-            </div>
-          </details>
           <div className="media-row">
             <div>
               <small>本次导出目录</small>
               <code>{directory || defaultDir}</code>
             </div>
             <div className="buttons">
+              <button disabled={busy || !exportRanges.length} onClick={() => manage(exportRanges)}>存为待编辑片段</button>
               <button
                 onClick={() =>
                   void act(async () => {
@@ -611,9 +515,8 @@ export function Clips({
                     const ids = await media('extract', {
                       recordingId,
                       ranges: exportRanges,
-                      mode: precise ? 'accurate' : mode,
+                      mode,
                       subtitles: srt,
-                      ...effects,
                       directory,
                     })
                     setRanges([])

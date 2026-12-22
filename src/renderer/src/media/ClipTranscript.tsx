@@ -6,6 +6,7 @@ import { activeDuration, segmentsOf, type Segment, type Interval } from '../../.
 import { preciseTime } from './ClipPlayer'
 import { waveRangeLabel } from './Waveform'
 import type { WaveRange } from './waveRange'
+import { useCueWindow } from './useCueWindow'
 
 export function cueRange(cues: Cue[]): Interval {
   let startMs = Infinity, endMs = 0
@@ -25,6 +26,7 @@ export function Transcript({
   select,
   favorite,
   exportOne,
+  manage,
   apply,
   busy,
 }: {
@@ -38,6 +40,7 @@ export function Transcript({
   select: (c: Cue, edge: 'startMs' | 'endMs') => void
   favorite: (range: Interval) => void
   exportOne: (range: Interval) => void
+  manage: (range: Interval) => void
   apply: (range: Interval) => void
   busy: boolean
 }) {
@@ -49,8 +52,8 @@ export function Transcript({
     else hi = mid
   }
   const active = lo && now < cues[lo - 1].endMs ? lo - 1 : -1
-  const [page, setPage] = useState(0),
-    list = useRef<HTMLDivElement>(null)
+  const windowed = useCueWindow(cues)
+  const [follow, setFollow] = useState(true)
   const [selected, setSelected] = useState(new Set<number>())
   const anchor = useRef<number>(null)
   const [menu, setMenu] = useState<{ x: number; y: number; range: Interval }>()
@@ -70,7 +73,6 @@ export function Transcript({
     return { ...cueRange(picked), segments }
   }, [cues, selected, picked])
   const applied = useRef<Interval>(undefined)
-  const scrollIndex = useRef<number>(null)
   useEffect(() => {
     if (!preselect || !cues.length || preselect === applied.current) return
     applied.current = preselect
@@ -79,16 +81,10 @@ export function Transcript({
     setSelected(new Set(matches.map((c) => c.id)))
     if (matches.length) {
       const index = cues.indexOf(matches[0])
-      scrollIndex.current = index
-      setPage(Math.floor(index / 60))
+      setFollow(false)
+      windowed.jump(index)
     }
   }, [preselect, cues])
-  useEffect(() => {
-    const index = scrollIndex.current
-    if (index === null || Math.floor(index / 60) !== page || !selected.size) return
-    list.current?.querySelectorAll('.clip-cue')[index % 60]?.scrollIntoView({ block: 'nearest' })
-    scrollIndex.current = null
-  }, [page, selected])
   const interval = useMemo(() => waveRange && {
     ...waveRange,
     title: cues.length ? cueRange(cues).title : '波形片段',
@@ -121,15 +117,8 @@ export function Transcript({
     }
   }, [menu])
   useEffect(() => {
-    if (!waveRange && active >= 0 && !selected.size) setPage(Math.floor(active / 60))
-  }, [active, waveRange])
-  useEffect(() => {
-    const box = list.current,
-      row = box?.querySelector<HTMLElement>('[aria-current=true]')
-    if (!waveRange && box && row && !selected.size)
-      box.scrollTop +=
-        row.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
-  }, [page, active, waveRange])
+    if (!waveRange && follow && !selected.size) windowed.jump(active, false)
+  }, [active, waveRange, follow, selected.size])
   return (
     <section className="panel clip-cues">
       {interval ? <div className="cue-selection wave-cue-selection">
@@ -141,11 +130,17 @@ export function Transcript({
           <button className="sm" onClick={() => apply(interval)}>设为剪辑区间</button>
           <button className="sm" disabled={busy} onClick={() => favorite(interval)}>收藏此区间</button>
           <button className="sm" disabled={busy} onClick={() => exportOne(interval)}>直接导出</button>
+          <button className="sm" disabled={busy} onClick={() => manage(interval)}>存为待编辑</button>
           <button className="sm ghost" onClick={clearWaveRange}>显示全部字幕</button>
         </div>
       </div> : <header>
         <span>按时间排列</span>
-        <small>{cues.length} 句</small>
+        <div className="buttons"><small>{cues.length} 句</small>
+          {cues.length > 0 && <button className="sm ghost" onClick={() => {
+            setFollow(true)
+            windowed.jump(active >= 0 ? active : Math.max(0, lo - 1))
+          }}>{follow ? '当前句' : '回到当前句'}</button>}
+        </div>
       </header>}
       {range && <div className="cue-selection">
         <small title={range.title}>已选 {picked.length} 句 · 共 {range.segments.length} 段 · 有效时长 {(activeDuration(range) / 1000).toFixed(1)} 秒{range.segments.length > 12 && "（单个片段最多支持 12 段）"}</small>
@@ -153,13 +148,24 @@ export function Transcript({
           <button className="sm" onClick={() => play(range)}>播放所选</button>
           <button className="sm" disabled={busy || range.segments.length > 12} onClick={() => favorite(range)}>收藏所选片段</button>
           <button className="sm" disabled={busy || range.segments.length > 12} onClick={() => exportOne(range)}>直接导出所选</button>
+          <button className="sm" disabled={busy || range.segments.length > 12} onClick={() => manage(range)}>存为待编辑</button>
           <button className="sm" disabled={range.segments.length > 12} onClick={() => apply(range)}>设为剪辑区间</button>
           <button className="sm ghost" onClick={clear}>清空</button>
         </div>
       </div>}
-      <div ref={list} className="clip-cue-scroll">
-        {cues.slice(page * 60, page * 60 + 60).map((c, i) => (
-          <div className="clip-cue" key={c.id} aria-current={page * 60 + i === active} data-selected={selected.has(c.id)}
+      <div ref={windowed.scroller} className="clip-cue-scroll" tabIndex={0}
+        onScroll={windowed.sync} onWheel={() => setFollow(false)} onTouchMove={() => setFollow(false)}
+        onPointerDown={(event) => {
+          if (event.target === event.currentTarget) setFollow(false)
+        }}
+        onKeyDown={(event) => {
+          if (['PageUp','PageDown','Home','End','ArrowUp','ArrowDown'].includes(event.key)) setFollow(false)
+        }}>
+        <div className="clip-cue-window" style={{ height: windowed.offsets.at(-1) }}>
+        {cues.slice(windowed.start, windowed.end).map((c, i) => {
+          const index = windowed.start + i
+          return <div ref={windowed.track} data-cue-id={c.id} className="clip-cue" key={c.id} aria-current={index === active}
+            style={{ top: windowed.offsets[index] }} data-selected={selected.has(c.id)}
             onContextMenu={(e) => {
               e.preventDefault()
               setMenu({
@@ -168,9 +174,9 @@ export function Transcript({
                 range: selected.has(c.id) && range ? range : cueRange([c]),
               })
             }}>
-            <input type="checkbox" aria-label={'选择字幕 ' + (page * 60 + i + 1)}
+            <input type="checkbox" aria-label={'选择字幕 ' + (index + 1)}
               checked={selected.has(c.id)}
-              onChange={(e) => toggle(page * 60 + i, e.target.checked, (e.nativeEvent as MouseEvent).shiftKey)}
+              onChange={(e) => toggle(index, e.target.checked, (e.nativeEvent as MouseEvent).shiftKey)}
             />
             <button className="cue-jump" onClick={() => seek(c.startMs)}>
               <time>{preciseTime(c.startMs)}</time>
@@ -186,25 +192,16 @@ export function Transcript({
               </button>
             </div>
           </div>
-        ))}
+        })}
+        </div>
         {!cues.length && <p>{waveRange ? '该框选区间内暂无字幕' : '此录像暂无字幕，可在录像库导入或转写。'}</p>}
       </div>
-      {cues.length > 60 && (
-        <div className="buttons cue-pagination">
-          <button disabled={!page} onClick={() => setPage(page - 1)}>
-            上一页
-          </button>
-          {page + 1} / {Math.ceil(cues.length / 60)}
-          <button disabled={(page + 1) * 60 >= cues.length} onClick={() => setPage(page + 1)}>
-            下一页
-          </button>
-        </div>
-      )}
       {menu && createPortal(
         <div className="cue-menu" role="menu" ref={menuRef} style={{ left: menu.x, top: menu.y }}>
           {([
             ['收藏该片段', () => favorite(menu.range)],
             ['直接导出该片段', () => exportOne(menu.range)],
+            ['存为待编辑片段', () => manage(menu.range)],
             ['设为剪辑起止区间', () => apply(menu.range)],
             ['取消选择', clear],
           ] as const).map(([label, action], i) =>

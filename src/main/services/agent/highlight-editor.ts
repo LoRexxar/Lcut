@@ -94,16 +94,17 @@ export function storyGrounded(proof: z.infer<typeof storyProof>, lines: Evidence
 }
 
 export async function editHighlight({ candidate, seeds, links, lines, endMs, index, peaks, preferenceMemory, ask, trace,
-  visual, sheet, readLocal, signal }: {
+  visual, sheet, readLocal, signal, incomplete }: {
   candidate: Finding; seeds: Finding[]; links: SelectionAnchor[]; lines: Evidence[]; endMs: number; index: object[]; peaks: AudioPeak[]; preferenceMemory: unknown
   ask: Ask; trace?: HighlightTrace; visual?: 'background' | 'chat'
   sheet?: ((segments: Segment[], signal: AbortSignal) => ReturnType<typeof makeContactSheet>) | null
-  readLocal?: ReadLocal; signal: AbortSignal
+  readLocal?: ReadLocal; signal: AbortSignal; incomplete?: () => void
 }): Promise<ReviewedCut[]> {
   const evidence = new Map<number, Evidence>()
   const calibrated = new Map<number, Evidence[]>()
   const triedEdges = new Set<number>()
   const queries = new Set<string>()
+  const normalizedText = new Map<number, string>()
   let nextId = lines.length + 1
   let calibrationBudget = 110_000
   let searchBudget = 24_000
@@ -268,6 +269,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
           continue
         }
         trace?.('淘汰', { title: candidate.title, reason: '剪辑输出结构无效' })
+        incomplete?.()
         return []
       }
       proposal = answer.data
@@ -293,10 +295,15 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
             .sort((a, b) => Math.abs(a.startMs - item.atMs) - Math.abs(b.startMs - item.atMs)).slice(0, 18)) found.set(cue.id, cue)
         } else {
           const terms = item.terms.map(normalize).filter((term) => term.length >= 2).slice(0, 8)
-          const matches = lines.filter((cue) => cue.endMs >= (item.afterMs ?? 0) &&
-            terms.some((term) => normalize(cue.text).includes(term)))
-          for (const cue of matches.slice(0, 18))
+          let matches = 0
+          for (const cue of lines) {
+            if (cue.endMs < (item.afterMs ?? 0)) continue
+            let text = normalizedText.get(cue.id)
+            if (text === undefined) { text = normalize(cue.text); normalizedText.set(cue.id, text) }
+            if (!terms.some((term) => text.includes(term))) continue
             for (const neighbor of lines.slice(Math.max(0, cue.id - 2), cue.id + 1)) found.set(neighbor.id, neighbor)
+            if (++matches === 18) break
+          }
         }
       }
       const sourceRows = [...found.values()].slice(0, 40)
@@ -413,6 +420,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
         tags: proposal.tags, score: review.data.score,
         startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs, segments } }]
     if (!review.success) {
+      if (attempt === 1) incomplete?.()
       previous = { title: proposal.title, segments: proposal.segments }
       feedback = '独立审稿输出无法核验。若切点已满足开头、回收和标题检查，请提交同一版以重审。'
       continue

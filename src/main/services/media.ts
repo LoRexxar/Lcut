@@ -51,12 +51,13 @@ import { access } from 'node:fs/promises'
 import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
 import { reviewCaptions } from './extractor/caption-review'
+import { ClipReview } from './extractor/review'
 import { soundtracks } from './extractor/effects'
 import { arrangeMusic, audioExtensions, MusicLibrary } from './extractor/music-library'
-import type { Job } from '../../shared/ipc'
+import type { Handler } from './queue'
 
 type Methods = { [K in MediaChannel]: (arg: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
-type Run = (job: Job, progress: (n: number) => void, signal: AbortSignal) => Promise<void | string>
+type Run = Handler['run']
 
 export function createMedia(
   store: Store,
@@ -126,13 +127,13 @@ export function createMedia(
     const result = prepareAsr({ ...input, automatic, revision, zspaceInit }, findActiveAsr.get(input.id) as ActiveAsr | undefined, priority)
     recordingsChanged()
     if (typeof result !== 'number') return queue().enqueue('asr', result, 1, priority)
-    queue().notify()
+    queue().notify('asr')
     return result
   })
   const queueAsrBatch = db.transaction((candidates: AsrCandidate[], forceEngine?: AsrEngine, skipActive = false, automatic = false) => {
     if (!candidates.length) return []
     const active = new Map<number, ActiveAsr>()
-    const jobs = db.prepare(`SELECT id,status,payload_json,json_extract(payload_json,'$.id') recordingId
+    const jobs = db.prepare(`SELECT id,status,payload_json,asr_recording_id recordingId
       ${activeAsr}`).all() as (ActiveAsr & { recordingId: number })[]
     for (const job of jobs) {
       const existing = active.get(job.recordingId)
@@ -145,7 +146,7 @@ export function createMedia(
     const pending = results.filter((result): result is AsrPayload => typeof result !== 'number')
     const inserted = queue().enqueueBatch('asr', pending, 1)
     if (results.length) recordingsChanged()
-    if (results.length && !inserted.length) queue().notify()
+    if (results.length && !inserted.length) queue().notify('asr')
     let offset = 0
     return results.map((result) => typeof result === 'number' ? result : inserted[offset++])
   })
@@ -176,7 +177,7 @@ export function createMedia(
     const active = findActiveAsr.get(id) as ActiveAsr | undefined
     if (!state.partial && active?.status === 'waiting') {
       wakeAsr.run(active.id)
-      queue().notify()
+      queue().notify('asr')
       return active.id
     }
     if (!state.requested && (aiSettings.read().autoAsr === 'off' || !autoAsrDirectory.get(dir))) return
@@ -224,6 +225,7 @@ export function createMedia(
   const musicLibrary = new MusicLibrary(db, dataDir, tools, request, arrangeMusic(aiSettings))
   const extractor = new Extractor(db, dataDir, tools, source, (path, spans, signal) => asr.calibrate(path, spans, signal),
     (parts, hotwords, signal, related) => reviewCaptions(aiSettings, parts, hotwords, signal, related), () => settings.read().hotwords, musicLibrary)
+  const clipReview = new ClipReview(db, extractor, source)
   const readWaveform = (id: number, signal?: AbortSignal) => {
     const row = db.prepare('SELECT recorded_at, fast_fingerprint, file_size FROM recordings WHERE id=?').get(id)
     if (!row) throw new Error('录像不存在')
@@ -337,10 +339,13 @@ export function createMedia(
         window()?.webContents.send('agent-changed', { id: session })
       },
     },
-    publish: { concurrency: 1, run: (j, p, s) => publisher.run(j, p, s) },
+    publish: { concurrency: 1, run: (j, p, s, stage) => {
+      stage?.('向平台提交作品')
+      return publisher.run(j, p, s)
+    } },
     ai_summary: {
       concurrency: 1,
-      async run(job, progress, signal) {
+      async run(job, progress, signal, stage) {
         const { id, transcript, skill } = JSON.parse(job.payloadJson)
         if (
           db
@@ -348,24 +353,41 @@ export function createMedia(
             .get(transcript, id)
         )
         {
-          const findings = await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace)
-          return extractor.polishFindings(id, findings, signal)
+          const { highlights, warning } = await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace, stage, job.id)
+          const captionWarning = await extractor.polishFindings(id, highlights, signal, (index, total) => {
+            stage?.(`字幕精校 ${index} / ${total}`)
+            progress(94 + Math.floor((index - 1) / total * 5))
+          })
+          return [warning, captionWarning].filter(Boolean).join(' ') || undefined
         }
+        return '排队期间字幕已更新，未使用旧字幕分析。'
       },
     },
     sync: {
       concurrency: 1,
-      run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s),
+      run: (job, p, s, stage) => {
+        const input = JSON.parse(job.payloadJson)
+        stage?.(({ scan: '核对极空间录像目录', rule: '应用同步规则', backup: '传输并核验备份',
+          evict: '核验备份并释放本地空间', clean: '检查本地缓存' } as Record<string, string>)[input.action] ?? '同步文件')
+        return sync.run(input, p, s)
+      },
     },
-    pull: { concurrency: 1, run: (job, p, s) => sync.run(JSON.parse(job.payloadJson), p, s) },
+    pull: { concurrency: 1, run: (job, p, s, stage) => {
+      stage?.('读取并校验极空间副本')
+      return sync.run(JSON.parse(job.payloadJson), p, s)
+    } },
     extract: {
       concurrency: 1,
-      run: (job, p, s) => extractor.run(JSON.parse(job.payloadJson) as ClipJob, p, s),
+      run: (job, p, s, stage) => {
+        stage?.('读取源素材与导出设置')
+        return extractor.run(JSON.parse(job.payloadJson) as ClipJob, p, s, job.id, stage)
+      },
     },
     scan: {
       concurrency: 1,
-      async run(job, p, s) {
+      async run(job, p, s, stage) {
         const x = JSON.parse(job.payloadJson)
+        stage?.('扫描目录与核验可用录像')
         await sync.exclusive(async () => {
           await library.scan(x.id, p, s)
           if (x.manual) fill(x.id)
@@ -376,18 +398,20 @@ export function createMedia(
     embed: { concurrency: 1, run: (_job, p, s) => search.index(p, s) },
     asr: {
       concurrency: 1,
-      async run(job, p, signal) {
+      async run(job, p, signal, stage) {
         const { id, engine, denoise, automatic, force, partial } = JSON.parse(job.payloadJson) as AsrPayload
         if (db.prepare('SELECT 1 FROM transcripts WHERE source_job_id=?').get(job.id)) return
         if (findRevision.get(id) === undefined) throw new Error('录像已移除')
         let local: Awaited<ReturnType<Library['asrLocal']>>
         try {
+          stage?.('核验录像副本与录制状态')
           local = await library.asrLocal(id, !!partial)
           const duration = Number(db.prepare('SELECT duration_ms FROM recordings WHERE id=?').pluck().get(id))
           // 自动任务在执行时读取优先级，排队中的旧任务也随配置生效。
           const engines = engine && !automatic ? [engine] : aiSettings.asrPriority()
             .filter((item) => item.enabled).map((item) => item.engine)
           const run = (file: string, length: number) => asr.runChain(engines, async (selected) => {
+            stage?.(selected === 'offline' ? '使用离线引擎转写' : '使用已配置引擎转写')
             const lines = await asr.run(file, length, selected, p, signal, denoise)
             if (!lines.length) throw new Error(force ? '刷新未识别出字幕，已保留原版本' : '未识别到语音')
             return lines
@@ -700,6 +724,42 @@ export function createMedia(
       await startServer()
       return server.url(id, 'assets')
     },
+    clipDraftSave: (input) => clipReview.create(input),
+    clipDrafts: (input) => clipReview.list(input?.recordingId),
+    async clipDraftGet(id) {
+      const draft = clipReview.get(id)
+      if (!draft.assetId) return { draft, playback: await methods.playback(draft.recordingId!) }
+      const asset = extractor.playbackAsset(draft.assetId)
+      const available = asset && await access(asset.path).then(() => true, () => false)
+      const remux = !!available && !nativeContainer(asset.path)
+      const codecs = remux ? JSON.parse(await tools.run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name',
+        '-of', 'json', asset.path], 12_000)).streams as { codec_type: string; codec_name: string }[] : []
+      if (available) await startServer()
+      return { draft, playback: { title: draft.range.title, durationMs: asset?.durationMs ?? draft.range.endMs,
+        audioCodec: codecs.find(({ codec_type }) => codec_type === 'audio')?.codec_name ?? null,
+        videoCodec: codecs.find(({ codec_type }) => codec_type === 'video')?.codec_name ?? '', nasOnly: false, remux,
+        url: available ? server.url(draft.assetId, 'assets') : null } }
+    },
+    clipDraftCaptions: (id) => clipReview.captions(id),
+    clipDraftPolish: (id) => clipReview.captions(id, true),
+    clipDraftSaveCaptions: ({ id, captions }) => clipReview.saveCaptions(id, captions),
+    async clipDraftSrt(id) {
+      const cues = clipReview.savedCaptions(id)
+      const { filePath, canceled } = await dialog.showSaveDialog(window(), {
+        title: '导出已保存的 SRT 字幕', defaultPath: clipReview.get(id).range.title.replace(/[<>:"/\\|?*]/g, '_') + '.srt',
+        filters: [{ name: 'SRT 字幕', extensions: ['srt'] }],
+      })
+      if (canceled || !filePath) return false
+      await writeFile(filePath, formatSubtitles(cues, 'srt'), 'utf8')
+      return true
+    },
+    clipDraftMusicTracks: (query) => musicLibrary.tracks(query),
+    clipDraftPickMusic: ({ id, track }) => clipReview.pickMusic(id, track),
+    clipDraftSaveMusic: (input) => clipReview.saveMusic(input),
+    clipDraftMixPreview: (input) => clipReview.preview(input),
+    async clipDraftExport(input) {
+      return queue().enqueue('extract', await clipReview.export(input), 1)
+    },
     clips: (id) => extractor.list(id),
     favorites: () => extractor.favorites(),
     favoriteSave: (input) => extractor.favoriteSave(input),
@@ -803,14 +863,14 @@ export function createMedia(
       failedItems: db.prepare(`
         SELECT r.id recordingId,r.title,
           (SELECT substr(j.last_error,1,300) FROM jobs j
-           WHERE j.type='asr' AND j.status='failed' AND json_extract(j.payload_json,'$.id')=r.id
+           WHERE j.type='asr' AND j.status='failed' AND j.asr_recording_id=r.id
            ORDER BY j.id DESC LIMIT 1) error
         FROM recordings r WHERE r.asr_status='failed' AND ${groupRecord} ORDER BY r.recorded_at DESC,r.id DESC LIMIT 100
       `).all(scope) as MediaResults['subtitleInit']['failedItems'],
       active:
         (db
           .prepare(
-            `SELECT r.title,j.progress FROM jobs j JOIN recordings r ON r.id=json_extract(j.payload_json,'$.id')
+            `SELECT r.title,j.progress FROM jobs j JOIN recordings r ON r.id=j.asr_recording_id
              WHERE j.type='asr' AND j.status='running' AND ${groupRecord} LIMIT 1`,
           )
           .get(scope) as { title: string; progress: number } | undefined) ?? null,
@@ -843,7 +903,7 @@ export function createMedia(
     },
     ignoreAsrFailure: (filter) => {
       const count = transcriptionQueue.ignore(filter)
-      if (count) { queue().notify(); recordingsChanged() }
+      if (count) { queue().notify('asr'); recordingsChanged() }
       return count
     },
     readWaiting: (x) =>
@@ -1000,6 +1060,7 @@ export function createMedia(
   return {
     handlers,
     methods,
+    jobSkillLabels: () => skills.resolveLabels(),
     retryJob: db.transaction((id: number) => {
       if (!db.prepare("SELECT 1 FROM jobs WHERE id=? AND type='asr'").get(id)) { publisher.retry(id); return }
       const current = transcriptionQueue.failures({ jobId: id })[0]

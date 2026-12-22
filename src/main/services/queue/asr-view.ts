@@ -8,6 +8,7 @@ const scope = "((@group IS NULL AND @dir IS NULL AND NOT @nas) OR EXISTS (" +
   "SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id " +
   "WHERE l.recording_id=r.id AND NOT d.is_cache AND (@group IS NULL OR d.group_id=@group) " +
   "AND (@dir IS NULL OR d.id=@dir) AND (NOT @nas OR (d.kind='zspace' AND l.state='present' AND d.enabled))))"
+const terminal = "j.status IN ('ignored','failed','succeeded','cancelled')"
 const actionable = "j.status='failed' AND r.asr_status='failed' AND j.id=(" +
   "SELECT max(old.id) FROM jobs old WHERE old.type='asr' AND " + asrRecording('old') + "=r.id)"
 const latestTime = "(j.id<=@through AND (j.updated_at<=@asOf OR j.updated_at IS NULL AND j.created_at<=@asOf))"
@@ -48,10 +49,11 @@ export class AsrQueueView {
       running: "j.status='running'",
       waiting: "j.status='waiting'",
       failed: actionable,
-      history: "j.status IN ('ignored','failed','succeeded','cancelled') AND NOT coalesce((" + actionable + '),0)',
+      history: terminal + " AND NOT coalesce((" + actionable + '),0)',
     }
     const count = (category: keyof typeof conditions) => Number(this.db.prepare(
-      "SELECT count(*) " + (category === 'history' ? historyFrom : from) + " WHERE j.type='asr' AND " + conditions[category] + " AND " + scope
+      "SELECT count(*) " + (category === 'history' ? historyFrom : from) + " WHERE j.type='asr' AND " +
+      (category === 'history' ? terminal : conditions[category]) + " AND " + scope
     ).pluck().get(parameters))
     const scopedDirs = new Set(this.db.prepare("SELECT id FROM storage_directories WHERE enabled" +
       " AND (@group IS NULL OR group_id=@group) AND (@dir IS NULL OR id=@dir) AND (NOT @nas OR kind='zspace')")
@@ -60,8 +62,9 @@ export class AsrQueueView {
       " WHERE j.type='asr' AND j.status IN ('pending','waiting','running') AND " + scope).pluck().all(parameters) as number[] : [])
     const beforeIndex = residents.filter((file) => scopedDirs.has(file.dir) && (!file.recordingId || !active.has(file.recordingId)))
       .sort((a, b) => b.changed - a.changed || a.file.localeCompare(b.file))
+    const failed = count('failed')
     const counts = { pending: count('pending'), running: count('running'), waiting: count('waiting') + beforeIndex.length,
-      failed: count('failed'), history: tab === 'history' ? count('history') : 0 }
+      failed, history: count('history') - failed }
     const offset = Math.min(filter.offset, Math.max(0, Math.floor((counts[tab] - 1) / limit)) * limit)
     const base = " WHERE j.type='asr' AND " + conditions[tab]
     const query = tab === 'pending'

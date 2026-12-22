@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { openDatabase } from '../src/main/db'
 import { MediaServer } from '../src/main/services/media-server'
 import { Extractor } from '../src/main/services/extractor'
+import { ClipReview } from '../src/main/services/extractor/review'
 import { alignExportSubtitle, exportSubtitleText } from '../src/main/services/extractor/subtitle-boundary'
 import { captionTimeline, captionWidth } from '../src/main/services/extractor/caption-timeline'
 import { applyCaptionReview, applyTimedCaptionEdits, reviewCaptions } from '../src/main/services/extractor/caption-review'
@@ -337,9 +338,11 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
       segments: [{ startMs: 0, endMs: 1000 }, { startMs: 4000, endMs: 4900 }] }
     service.favoriteSave({ recordingId: 1, range: combined })
     assert.deepEqual(service.favorites()[0].segments, combined.segments)
+    let copied = ''
     for (const mode of ['accurate', 'lossless'] as const) {
       const [job] = await service.plan({ recordingId: 1, ranges: [combined], mode, subtitles: true })
       await service.run(job, () => {}, signal)
+      if (mode === 'lossless') copied = job.file
       assert.ok(Math.abs(await service.inspect(job.file) - 1900) < (mode === 'accurate' ? 60 : 350))
       const subtitles = parseSubtitles(await readFile(job.file.replace(/\.mp4$/, '.srt'), 'utf8'))
       const frames = JSON.parse(await tools.run('ffprobe', ['-v', 'error', '-select_streams', 'V:0',
@@ -357,7 +360,9 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     assert.deepEqual((await mediaInfo(silentJob.file)).streams.map((s: { codec_type: string }) => s.codec_type), ['video'])
     assert.ok(Math.abs(await silentService.inspect(silentJob.file) - 1900) <= 40)
     const track = await silentService.selectMusic()
-    const [effects] = await silentService.plan({ recordingId: 1, ranges: [combined], mode: 'lossless',
+    await assert.rejects(silentService.plan({ recordingId: 1, ranges: [combined], mode: 'lossless',
+      subtitles: true, burn: 'box' }), /烧录字幕必须重编码视频/)
+    const [effects] = await silentService.plan({ recordingId: 1, ranges: [combined], mode: 'accurate',
       subtitles: true, burn: 'box', music: { track, volume: .25, fade: true, duck: true } })
     assert.equal(effects.mode, 'accurate')
     await silentService.run(effects, () => {}, signal)
@@ -366,6 +371,26 @@ test('实片回放鉴权、字节拖动与 FLV 分段流，双模式独立导出
     assert.deepEqual(parseSubtitles(await readFile(effects.file.replace(/\.mp4$/, '.srt'), 'utf8')), [
       { startMs: 500, endMs: 1000, text: '起点' }, { startMs: 1000, endMs: 1100, text: '终点' },
     ])
+    const review = new ClipReview(db, service, async () => mp4)
+    const draft = await review.create({ recordingId: 1, range: combined })
+    const edited = { cues: [{ startMs: 1200, endMs: 1700, text: '片段审阅稿' }], srt: true, burn: false, style: 'box' as const }
+    review.saveCaptions(draft.id, edited)
+    const choice = await review.pickMusic(draft.id, 'builtin:comic')
+    assert.ok(choice.music)
+    await review.saveMusic({ id: draft.id, choice: choice.choice, options: {
+      ...choice.music, sourceMs: 1000, enterMs: 120, endMs: 1900, fadeInMs: 120, fadeOutMs: 220,
+    } })
+    const reopened = new ClipReview(db, service, async () => mp4)
+    assert.deepEqual(reopened.get(draft.id).range.segments, combined.segments)
+    assert.equal(reopened.get(draft.id).music?.sourceMs, 1000)
+    assert.deepEqual(reopened.savedCaptions(draft.id), edited.cues)
+    const mixed = await reopened.export({ id: draft.id, mode: 'lossless' })
+    await service.run(mixed, () => {}, signal)
+    assert.deepEqual(await packets(mixed.file), await packets(copied))
+    assert.ok((await packets(mixed.file)).every((hash: string) => originals.has(hash)))
+    assert.ok(Math.abs(await service.inspect(mixed.file) - await service.inspect(copied)) <= 50)
+    assert.ok(parseSubtitles(await readFile(mixed.file.replace(/\.mp4$/, '.srt'), 'utf8')).some((line) => line.text === '片段审阅稿'))
+    assert.match(await readFile(mixed.file.replace(/\.mp4$/, '.用曲.md'), 'utf8'), /Kiddie Thief/)
     const subtitles = new Subtitles(db, () => {})
     subtitles.save(1, 'imported', [
       { startMs: 0, endMs: 6000, text: '片外的另一句话，以及保留的部分' },

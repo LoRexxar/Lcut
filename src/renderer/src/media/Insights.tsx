@@ -31,7 +31,7 @@ export function Highlights({
   id,
   state,
   jump,
-  edit, favorite, exportOne,
+  edit, favorite, exportOne, manage,
   active,
 }: {
   id: number
@@ -40,6 +40,7 @@ export function Highlights({
   edit?: (h: Highlight) => void
   favorite?: (h: Highlight) => void
   exportOne?: (h: Highlight) => void
+  manage?: (h: Highlight) => void
   active?: boolean
 }) {
   const {
@@ -85,6 +86,7 @@ export function Highlights({
             {edit && <button className="sm" onClick={() => edit(h)}>转到字幕编辑</button>}
             {favorite && <button className="sm" onClick={() => favorite(h)}>收藏</button>}
             {exportOne && <button className="sm" onClick={() => exportOne(h)}>直接导出</button>}
+            {manage && <button className="sm" onClick={() => manage(h)}>存为待编辑</button>}
             <button className="danger sm" disabled={busy} onClick={() => void act(async () => {
               await media('markHighlight', { id: h.id, status: 'dismissed' })
               refresh()

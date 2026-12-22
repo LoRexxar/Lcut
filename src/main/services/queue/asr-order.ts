@@ -1,5 +1,4 @@
-export const asrRecording = (job: string) =>
-  `json_extract(CASE WHEN json_valid(${job}.payload_json) THEN ${job}.payload_json ELSE '{}' END,'$.id')`
+export const asrRecording = (job: string) => `${job}.asr_recording_id`
 
 export const asrOrder = (job: string, recording: string) => `
   CASE WHEN json_type(${job}.payload_json,'$.zspaceInit')='integer' THEN 1 ELSE 0 END DESC,

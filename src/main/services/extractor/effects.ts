@@ -16,7 +16,7 @@ export const soundtracks = {
 } satisfies Record<MusicMood, { title: string; file: string; artist: string; page: string; license: string }>
 export type MusicMoment = { mood: MusicMood; startMs: number; endMs: number }
 export type MusicMix = Omit<NonNullable<ExtractInput['music']>, 'track'> &
-  { path?: string; moment?: MusicMoment; arrangement?: Arrangement; trackMs?: number }
+  { path?: string; moment?: MusicMoment; arrangement?: Arrangement; trackMs?: number; fadeInMs?: number; fadeOutMs?: number }
 
 export function pickMoment(lines: Line[], parts: Segment[], duration: number): MusicMoment {
   const candidates = lines.map((line, i) => ({ line, score:
@@ -150,7 +150,9 @@ export function musicFilters(track: number, seconds: number, mix: MusicMix, orig
     const { enterMs, endMs, dip, gain } = mix.arrangement
     const enter = enterMs / 1000, end = endMs / 1000
     const ramp = Math.min(mix.fade ? .72 : .035, (end - enter) / 3)
-    shape = '*' + gain + '*min(' + bound('(' + time + '-' + enter + ')/' + ramp) + ',' + bound('(' + end + '-' + time + ')/' + ramp) + ')'
+    const rampIn = mix.fadeInMs === undefined ? ramp : Math.max(.005, mix.fadeInMs / 1000)
+    const rampOut = mix.fadeOutMs === undefined ? ramp : Math.max(.005, mix.fadeOutMs / 1000)
+    shape = '*' + gain + '*min(' + bound('(' + time + '-' + enter + ')/' + rampIn) + ',' + bound('(' + end + '-' + time + ')/' + rampOut) + ')'
     if (dip) shape += '*(1-0.78*min(' + bound('(' + time + '-' + dip.startMs / 1000 + ')/0.22') + ',' +
       bound('(' + dip.endMs / 1000 + '-' + time + ')/0.22') + '))'
   } else if (mix.smart && mix.moment) {

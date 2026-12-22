@@ -1,10 +1,12 @@
 import { Search, FolderOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
-import type { LibraryAsset, ClipFilter } from '../../../shared/ipc/clips'
+import { activeDuration, type Favorite, type LibraryAsset, type ClipFilter, type ManagedClip } from '../../../shared/ipc/clips'
 import { Empty, Pill, Segments, notify } from '../ui'
 import { changedJobs, media, time, useActions } from './common'
 import { GroupSelect, FeedProgress } from './FeedControls'
+import type { ReviewPanel } from './ClipReviewPage'
+import { RangeSummary } from './RangeSummary'
 
 import { useSpacePlayback } from './useSpacePlayback'
 
@@ -21,9 +23,13 @@ function AssetPreview({ url }: { url: string }) {
 }
 
 type Props = { jobs: Job[]; initialRecording?: number; publish: (id: number) => void;
-  viewClip: (id: number, start: number, end?: number) => void }
+  viewClip: (id: number, start: number, end?: number, range?: Favorite) => void;
+  review: (id: number, panel: ReviewPanel) => void; choose: () => void }
 
-export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Props) {
+export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review, choose }: Props) {
+  const [tab, setTab] = useState<'drafts' | 'favorites' | 'assets'>('drafts')
+  const [drafts, setDrafts] = useState<ManagedClip[]>([])
+  const [favorites, setFavorites] = useState<Favorite[]>([])
   const [filter, setFilter] = useState<ClipFilter>({ recordingId: initialRecording })
   const [items, setItems] = useState<LibraryAsset[]>([])
   const [preview, setPreview] = useState<{ id: number; url: string }>()
@@ -34,10 +40,19 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
   const { busy, act } = useActions()
   const revision = changedJobs(jobs, ['extract'])
   useEffect(() => {
+    if (tab !== 'assets') return
     let live = true
     void media('allClips', filter).then((rows) => { if (live) setItems(rows) }, (e) => notify(String(e), 'bad'))
     return () => { live = false }
-  }, [filter, revision, version])
+  }, [filter, revision, version, tab])
+  useEffect(() => {
+    let live = true
+    if (tab === 'drafts') void media('clipDrafts', { recordingId: filter.recordingId })
+      .then((rows) => { if (live) setDrafts(rows) }, (error) => notify(String(error), 'bad'))
+    if (tab === 'favorites') void media('favorites', undefined)
+      .then((rows) => { if (live) setFavorites(rows) }, (error) => notify(String(error), 'bad'))
+    return () => { live = false }
+  }, [tab, filter.recordingId, version])
   useEffect(() => {
     if (!picking) return
     let live = true
@@ -51,14 +66,43 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
       setPicking(false)
     }
   })
+  const tabs = <div className="panel media-box feed-toolbar">
+    <Segments label="片段管理视图" value={tab} change={setTab}
+      choices={[[ 'drafts', '待编辑片段' ], [ 'favorites', '收藏' ], [ 'assets', '已导出成片' ]]} />
+    {filter.recordingId && <button onClick={() => setFilter({ ...filter, recordingId: undefined })}>仅看此录像 ×</button>}
+    <button onClick={choose}>去选片</button>
+  </div>
+  const promote = (source: { favoriteId: number } | { assetId: number }) => void act(async () => {
+    await media('clipDraftSave', source)
+    refresh((n) => n + 1); setTab('drafts')
+    notify('已存为待编辑片段')
+  })
+  if (tab === 'drafts') return <div className="media-stack">
+    {tabs}
+    <FeedProgress type="extract" jobs={jobs} />
+    {!drafts.length && <div className="panel"><Empty icon={<FolderOpen />} title="暂无待编辑片段" /></div>}
+    {drafts.map((draft) => <DraftCard key={draft.id} draft={draft} review={review} />)}
+  </div>
+  if (tab === 'favorites') return <div className="media-stack">
+    {tabs}
+    {favorites.filter((f) => !filter.recordingId || f.recordingId === filter.recordingId).map((item) =>
+      <article className="panel media-box media-stack" key={item.id}>
+        <div><h3>{item.title}</h3><small>{item.recordingTitle}</small></div>
+        <RangeSummary range={item} />
+        <div className="buttons">
+          <button onClick={() => viewClip(item.recordingId, item.startMs, item.endMs, item)}>播放区间</button>
+          <button disabled={busy} onClick={() => promote({ favoriteId: item.id })}>存为待编辑片段</button>
+        </div>
+      </article>)}
+  </div>
   return <div className="media-stack">
+    {tabs}
     <div className="panel media-box feed-toolbar">
       <label className="search-input"><Search size={15} /><input aria-label="搜索成片" placeholder="搜索片段名或原录像名" value={filter.keyword ?? ''}
         onChange={(e) => setFilter({ ...filter, keyword: e.target.value })} /></label>
       <Segments label="成片来源" value={filter.source ?? 'all'} change={(source) => setFilter({ ...filter, source })}
         choices={[[ 'all','全部'],['extracted_clip','提取片段'],['external_refined','外部精剪']]} />
       <GroupSelect value={filter.groupId} change={(groupId) => setFilter({ ...filter, groupId })} />
-      {filter.recordingId && <button onClick={() => setFilter({ ...filter, recordingId: undefined })}>仅看此录像 ×</button>}
       <button disabled={busy} onClick={() => filter.recordingId ? attach(filter.recordingId) : setPicking(!picking)}>回挂外部精剪成片</button>
     </div>
     {picking && <section className="panel media-box feed-toolbar">
@@ -80,6 +124,7 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
         <button className="sm" disabled={!a.exists || busy} onClick={() => void act(async () => setPreview(
           preview?.id === a.id ? undefined : { id: a.id, url: await media('assetPlayback', a.id) }))}>{preview?.id === a.id ? '收起预览' : '播放预览'}</button>
         <button className="sm" disabled={!a.exists} onClick={() => publish(a.id)}>去发布</button>
+        <button className="sm" disabled={busy} onClick={() => promote({ assetId: a.id })}>存为待编辑片段</button>
         {a.recordingId && <><button className="sm" onClick={() => viewClip(a.recordingId!, a.startMs ?? 0, a.endMs ?? undefined)}>原录像</button>
           <button className="sm" disabled={busy} onClick={() => attach(a.recordingId!, a.clipId ?? undefined)}>回挂精剪成片</button></>}
         {(['reveal','open','copy','remove'] as const).map((action,i) => <button key={action} disabled={busy}
@@ -91,4 +136,36 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip }: Prop
       </div>
     </article>)}
   </div>
+}
+
+function DraftCard({ draft, review }: { draft: ManagedClip; review: Props['review'] }) {
+  const [copy, setCopy] = useState(false)
+  const [directory, setDirectory] = useState('')
+  const { act, busy } = useActions()
+  return <article className="panel media-box media-stack feed-card">
+    <div className="feed-card-head"><h3>{draft.range.title}</h3><Pill>{(activeDuration(draft.range) / 1000).toFixed(2)} 秒</Pill></div>
+    <small>{draft.recordingTitle ?? '独立成片'} · {draft.hasCaptions ? '有已保存字幕' : '未保存字幕'} · {draft.music?.name ?? '原声'}</small>
+    <RangeSummary range={draft.range} />
+    <div className="buttons">
+      <button onClick={() => review(draft.id, 'captions')}>字幕审阅</button>
+      <button onClick={() => review(draft.id, 'music')}>配乐审阅</button>
+      <details>
+        <summary>导出选项</summary>
+        <div className="media-stack draft-export">
+          <label><input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} /> 无损剪辑（复制视频流）</label>
+          <small>{copy ? '入点须为关键帧并关闭烧录。出点受视频包边界影响，配乐只重编码音频。' :
+            '精确高画质，按帧剪辑，烧录时保留分辨率与帧率。'}</small>
+          <div className="buttons"><button onClick={() => void act(async () => {
+            const path = await media('chooseFolder', undefined)
+            if (path) setDirectory(path)
+          })}>临时选择目录</button>{directory && <button onClick={() => setDirectory('')}>恢复默认目录</button>}</div>
+          {directory && <code>{directory}</code>}
+        </div>
+      </details>
+      <button className="primary" disabled={busy} onClick={() => void act(async () => {
+        const id = await media('clipDraftExport', { id: draft.id, mode: copy ? 'lossless' : 'accurate', directory })
+        notify('已按保存的审阅版本排队 · 任务 #' + id)
+      })}>导出成片</button>
+    </div>
+  </article>
 }

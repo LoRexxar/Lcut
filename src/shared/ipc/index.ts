@@ -2,7 +2,20 @@ import { z } from 'zod'
 import type { BinaryName, encoders } from '../sidecars'
 import type { jobs } from '../../main/db/schema'
 
-export type Job = typeof jobs.$inferSelect
+type StoredJob = typeof jobs.$inferSelect
+export type Job = Pick<StoredJob, 'id' | 'type' | 'status' | 'progress' | 'attempts' | 'maxAttempts' |
+  'stage' | 'startedAt' | 'createdAt' | 'updatedAt' | 'lastError'> & {
+  target: string | null
+  recordingId: number | null
+  startMs: number | null
+  endMs: number | null
+}
+export const jobPageInput = z.object({
+  type: z.string().max(40).optional(),
+  status: z.enum(['pending','running','waiting','failed','cancelled','succeeded','ignored']).optional(),
+  offset: z.number().int().nonnegative().default(0),
+})
+export type JobPage = { rows: Job[]; counts: Partial<Record<Job['status'], number>>; total: number; matched: number; offset: number; limit: number }
 export const proxySchema = z
   .object({
     proxyMode: z.enum(['system', 'custom', 'direct']).default('system'),
@@ -77,7 +90,10 @@ export const inputs = {
   'download-update': z.undefined(),
   'install-update': z.undefined(),
   'open-releases': z.undefined(),
-  'list-jobs': z.undefined(),
+  'list-jobs': jobPageInput,
+  'job-activity': z.undefined(),
+  'open-diagnostics': z.undefined(),
+  'renderer-fault': z.enum(['脚本异常', '未处理的异步异常']),
   'enqueue-health': z.undefined(),
   'retry-job': z.number().int().positive(),
 } as const
@@ -94,7 +110,10 @@ export type Results = {
   'download-update': UpdateState
   'install-update': void
   'open-releases': void
-  'list-jobs': Job[]
+  'list-jobs': JobPage
+  'job-activity': Job[]
+  'open-diagnostics': void
+  'renderer-fault': void
   'enqueue-health': number
   'retry-job': void
 }
@@ -114,10 +133,12 @@ export interface Desktop {
   installUpdate(): Promise<void>
   openReleases(): Promise<void>
   onUpdate(fn: (state: UpdateState) => void): () => void
-  listJobs(): Promise<Job[]>
+  listJobs(input: Input<'list-jobs'>): Promise<JobPage>
+  jobActivity(): Promise<Job[]>
+  openDiagnostics(): Promise<void>
   enqueueHealth(): Promise<number>
   retryJob(id: number): Promise<void>
   onAgent(fn: (event: import('./agent').AgentEvent) => void): () => void
   onRecordings(fn: () => void): () => void
-  onJobs(fn: (jobs: Job[]) => void): () => void
+  onJobs(fn: (types: string[]) => void): () => void
 }

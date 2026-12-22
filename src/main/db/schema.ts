@@ -221,8 +221,19 @@ export const extractedClips = sqliteTable('extracted_clips', {
   extractMode: text('extract_mode').notNull().default('lossless'),
   videoPath: text('video_path').notNull(),
   subtitleSrtPath: text('subtitle_srt_path'),
+  segmentsJson: text('segments_json'),
   fileSize: integer('file_size'),
   createdAt: timestamp('created_at'),
+})
+
+export const clipDrafts = sqliteTable('clip_drafts', {
+  id: id(),
+  recordingId: integer('recording_id').references(() => recordings.id, { onDelete: 'cascade' }),
+  assetId: integer('asset_id'),
+  rangeJson: text('range_json').notNull(),
+  captionJson: text('caption_json'),
+  musicJson: text('music_json'),
+  updatedAt: timestamp('updated_at'),
 })
 
 export const publishAssets = sqliteTable('publish_assets', {
@@ -284,13 +295,18 @@ export const jobs = sqliteTable(
     maxAttempts: integer('max_attempts').notNull().default(3),
     lastError: text('last_error'),
     resumeAt: integer('resume_at'),
+    asrRecordingId: integer('asr_recording_id').generatedAlwaysAs(
+      sql`CASE WHEN type='asr' AND json_valid(payload_json) THEN json_extract(payload_json,'$.id') END`,
+    ),
+    stage: text('stage'),
+    startedAt: integer('started_at'),
     createdAt: timestamp('created_at'),
     updatedAt: timestamp('updated_at'),
   },
   (t) => [
     index('jobs_dispatch').on(t.type, t.status, t.priority, t.id),
     index('jobs_status_id').on(t.status, t.id),
-    index('jobs_asr_recording').on(sql`json_extract(CASE WHEN json_valid(${t.payloadJson}) THEN ${t.payloadJson} ELSE '{}' END,'$.id')`, t.id)
+    index('jobs_asr_target').on(t.asrRecordingId, t.id)
       .where(sql`${t.type}='asr'`),
   ],
 )

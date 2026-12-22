@@ -38,6 +38,14 @@ const mix = z.object({
   duck: z.boolean(),
 })
 const burn = z.enum(['outline', 'box'])
+const caption = z.object({ startMs: z.number().int().nonnegative(), endMs: id, text: z.string().trim().min(1).max(800) })
+const captionSettings = z.object({ cues: z.array(caption).max(5000), style: burn, srt: z.boolean(), burn: z.boolean() })
+const draftSource = z.union([z.object({ recordingId: id, range: interval }), z.object({ assetId: id }), z.object({ favoriteId: id })])
+const editableMix = z.object({ sourceMs: z.number().int().nonnegative(), enterMs: z.number().int().nonnegative(),
+  endMs: id, volume: z.number().min(0).max(1), fadeInMs: z.number().int().nonnegative().max(30_000),
+  fadeOutMs: z.number().int().nonnegative().max(30_000), duck: z.boolean() })
+const draftMusic = z.object({ id, choice: z.union([z.literal('saved'), z.literal('none'), z.string().uuid()]), options: editableMix })
+const draftExportMode = z.enum(['lossless','accurate'])
 export const clipInputs = {
   playback: id,
   clips: id,
@@ -69,6 +77,18 @@ export const clipInputs = {
   clipSubtitleDraft: z.object({ recordingId: id, range: interval, polish: z.boolean().default(false) }),
   clipMixPreview: z.object({ recordingId: id, range: interval, music: mix, subtitleReview: z.boolean().optional() }),
   clipPreference: z.object({ key: z.enum(['directory', 'editor']), reset: z.boolean() }),
+  clipDraftSave: draftSource,
+  clipDrafts: z.object({ recordingId: id.optional() }).optional(),
+  clipDraftGet: id,
+  clipDraftCaptions: id,
+  clipDraftPolish: id,
+  clipDraftSaveCaptions: z.object({ id, captions: captionSettings }),
+  clipDraftSrt: id,
+  clipDraftMusicTracks: z.string().trim().max(100),
+  clipDraftPickMusic: z.object({ id, track: z.union([z.string().min(1).max(150), id]) }),
+  clipDraftSaveMusic: draftMusic,
+  clipDraftMixPreview: draftMusic.extend({ atMs: z.number().int().nonnegative() }),
+  clipDraftExport: z.object({ id, mode: draftExportMode, directory: z.string().max(2048).optional() }),
 }
 export type Interval = z.infer<typeof interval>
 export type Favorite = Interval & { id: number; recordingId: number; recordingTitle: string }
@@ -100,6 +120,14 @@ export type LibraryAsset = Omit<Asset, 'source'> & {
 export type ClipSettings = { directory: string; editor: string; autoPolish: boolean }
 export type ClipCaptionDraft = { state: 'original' | 'local' | 'reviewed' | 'unavailable'; original: (Segment & { text: string })[];
   cues: (Segment & { text: string })[]; corrections?: number }
+export type SavedCaptions = z.infer<typeof captionSettings>
+export type EditableMix = z.infer<typeof editableMix>
+export type DraftTrack = { id: string; title: string; artist: string; page: string; seconds: number }
+export type ReviewedMusic = EditableMix & {
+  trackId: string; name: string; artist?: string; page?: string; trackMs: number; reason?: string; notice?: string
+}
+export type ManagedClip = { id: number; recordingId: number | null; recordingTitle: string | null; assetId: number | null;
+  range: Interval; updatedAt: number; hasCaptions: boolean; music: ReviewedMusic | null }
 export type Playback = {
   nasOnly: boolean
   title: string
@@ -129,4 +157,16 @@ export interface ClipResults {
   clipSubtitleDraft: ClipCaptionDraft
   clipMixPreview: { audio: string; name: string; startMs: number }
   clipPreference: ClipSettings
+  clipDraftSave: ManagedClip
+  clipDrafts: ManagedClip[]
+  clipDraftGet: { draft: ManagedClip; playback: Playback }
+  clipDraftCaptions: { original: ClipCaptionDraft['original']; baseline: ClipCaptionDraft['cues']; state: ClipCaptionDraft['state']; saved: SavedCaptions | null }
+  clipDraftPolish: ClipResults['clipDraftCaptions']
+  clipDraftSaveCaptions: ManagedClip
+  clipDraftSrt: boolean
+  clipDraftMusicTracks: DraftTrack[]
+  clipDraftPickMusic: { choice: string; music: ReviewedMusic | null }
+  clipDraftSaveMusic: ManagedClip
+  clipDraftMixPreview: { audio: string; name: string; startMs: number }
+  clipDraftExport: number
 }

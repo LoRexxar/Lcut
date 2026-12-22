@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react'
 import type { Directory, Params, SearchHit, InitState } from '../../../shared/ipc/media'
 import type { LibraryGroup } from '../../../shared/ipc/management'
 import { media, time, useActions } from './common'
+import { coalescedRefresh } from './refresh'
 
 const sourceChoices = {
   all: '全部来源', local: '包含本地', zspace: '包含极空间',
@@ -55,15 +56,15 @@ export function SearchPage({
   useEffect(() => {
     if (panel !== 'manage') return
     let alive = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const refreshState = () => void media('subtitleInit', { groupId }).then(
+    const refreshState = coalescedRefresh(() => media('subtitleInit', { groupId }).then(
       (state) => { if (alive) update(state) },
       (error) => { if (alive) setNotice(String(error)) },
-    )
-    const changed = () => { timer ??= setTimeout(() => { timer = undefined; refreshState() }, 180) }
-    refreshState()
-    const offJobs = window.lcut.onJobs(changed), offRecordings = window.lcut.onRecordings(changed)
-    return () => { alive = false; clearTimeout(timer); offJobs(); offRecordings() }
+    ))
+    refreshState.request(true)
+    const offJobs = window.lcut.onJobs((types) => {
+      if (types.some((type) => type === 'asr' || type === 'scan' || type === 'sync' || type === '*')) refreshState.request()
+    }), offRecordings = window.lcut.onRecordings(() => refreshState.request())
+    return () => { alive = false; refreshState.stop(); offJobs(); offRecordings() }
   }, [groupId, panel])
   const [scanError, setScanError] = useState('')
   const scan = () => void act(async () => {
