@@ -457,7 +457,19 @@ export class AgentSettings {
     }, payloadFormat)
   }
   async agent(role: Role, systemPrompt: string, tools: AgentTool[] = [], messages: AgentMessage[] = []) {
-    const { model, runtime, thinking } = await this.resolve(role)
+    return this.agentFor(await this.resolve(role), systemPrompt, tools, messages)
+  }
+  async highlightSession() {
+    const background = await this.resolve('background')
+    const visual = await this.visualReviewModel()
+    const chat = visual?.role === 'chat' ? await this.resolve('chat', true) : background
+    const describe = ({ model, thinking }: typeof background) =>
+      [model.provider, model.id, model.api, model.baseUrl, model.input, thinking]
+    return { visual, configuration: [describe(background), visual?.role ?? null, describe(chat), this.read().visualHighlightReview],
+      agent: (role: Role, prompt: string) => this.agentFor(role === 'chat' ? chat : background, prompt, [], []) }
+  }
+  private async agentFor({ model, runtime, thinking }: Awaited<ReturnType<AgentSettings['resolve']>>,
+    systemPrompt: string, tools: AgentTool[], messages: AgentMessage[]) {
     const { Agent } = await import('@earendil-works/pi-agent-core')
     return new Agent({
       initialState: {

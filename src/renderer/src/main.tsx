@@ -31,7 +31,7 @@ import {
 } from 'lucide-react'
 import type { Desktop, Job, JobPage, Overview, Settings } from '../../shared/ipc'
 import { coalescedRefresh } from './media/refresh'
-import { JobPhase } from './media/FeedControls'
+import { JobPhase, highlightJobLabel, highlightRetryLabel } from './media/FeedControls'
 import './style.css'
 import { LibraryPage } from './media/Library'
 import { SearchPage } from './media/Search'
@@ -288,7 +288,7 @@ function Tasks({
                 </small>
                 <b>{jobNames[job.type] ?? job.type}</b>
                 {job.target && <small>{job.target}</small>}
-                {job.lastError && <p className="errorText">{job.lastError}</p>}
+                {job.lastError && !job.highlightRun && <p className="errorText">{job.lastError}</p>}
               </div>
               <div className="task-meter">
                 <JobPhase job={job} />
@@ -308,12 +308,13 @@ function Tasks({
                           : 'neutral'
                   }
                 >
-                  {labels[job.status]}
+                  {highlightJobLabel(job) ?? labels[job.status]}
                 </Pill>
                 {(job.status === 'running' || job.status === 'pending') && job.type !== 'health' && (
                   <button onClick={() => cancel(job.id)}>取消</button>
                 )}
-                {job.status === 'failed' && <button onClick={() => retry(job.id)}>重试</button>}
+                {(job.status === 'failed' || job.type === 'ai_summary' && job.status === 'cancelled') &&
+                  <button onClick={() => retry(job.id)}>{job.type === 'ai_summary' ? highlightRetryLabel(job) : '重试'}</button>}
               </div>
             </div>
           ))}

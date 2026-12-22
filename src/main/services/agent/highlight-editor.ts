@@ -1,4 +1,3 @@
-import type { ImageContent } from '@earendil-works/pi-ai'
 import { z } from 'zod'
 import type { Line } from '../asr/subtitles'
 import { segmentsOf, type Segment } from '../../../shared/ipc/clips'
@@ -8,12 +7,12 @@ import { inside } from './highlight-analysis'
 import type { makeContactSheet } from './contact-sheet'
 import type { SelectionAnchor } from './highlight-selection'
 import type { ReviewedCut } from './highlight-audience'
+import { checked, HighlightStageError, type Ask } from './highlight-run'
 
 type Finding = z.infer<typeof highlightSchema>
 export type Evidence = Line & { id: number; edited?: boolean }
 export type HighlightTrace = (phase: string, details: unknown) => void
 type ReadLocal = (spans: Segment[], signal: AbortSignal) => Promise<Line[][]>
-type Ask = (instruction: string, input: object, role?: 'background' | 'chat', image?: ImageContent) => Promise<unknown>
 const overlaps = (a: Segment, b: Segment) => a.endMs > b.startMs && a.startMs < b.endMs
 const normalize = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const frameTime = (ms: number) => new Date(ms).toISOString().slice(11, 23)
@@ -56,6 +55,7 @@ const lookup = z.discriminatedUnion('type', [
 const reference = z.object({ id: z.coerce.number().int().positive(), quote: z.string().min(2).max(180) })
 const storyProof = z.object({ setup: reference, turn: reference, payoff: reference })
 const storyOutline = storyProof.extend({ focus: z.string().min(1).max(240), details: z.array(reference).max(7).default([]) })
+const outlineAnswer = z.union([storyOutline, z.strictObject({})])
 const outlinePrompt = `原句核证。选题可能把相邻但不同题材误连。只选一个实际发生的具体事件或一条有明确反差的观点链，先逐组检查 episodes 中相隔较远的原句，定位同事件最晚且新增解释、态度、回应或疑问的原话，再回找足以听懂的铺垫和转折。已有趣味的中段仍可当转折；只要后段说明了此前没有交代的原因或疑虑，就用后段作落点。只有同游戏场景、同一主播、情绪类似或反复说同一句都不能作为理由。问句、设想和转述保持原意。把能解释人与物、数字、话题为何后来被重提的原句列入 details，短片删掉插话。只使用下方 cues 里能逐字核对的原句，按原片顺序填 setup、turn、payoff。实在找不到有效新回收可返回空对象。只输出 JSON 对象 {"focus":"原句可支持的主题","setup":{"id":1,"quote":"前提原话"},"turn":{"id":2,"quote":"转折原话"},"payoff":{"id":3,"quote":"同一件事后来新增的原话"},"details":[{"id":4,"quote":"值得保留的具体细节"}]}。`
 const editorAnswer = z.discriminatedUnion('action', [
   z.object({ action: z.literal('search'), requests: z.array(lookup).min(1).max(4) }),
@@ -94,11 +94,11 @@ export function storyGrounded(proof: z.infer<typeof storyProof>, lines: Evidence
 }
 
 export async function editHighlight({ candidate, seeds, links, lines, endMs, index, peaks, preferenceMemory, ask, trace,
-  visual, sheet, readLocal, signal, incomplete }: {
+  visual, sheet, readLocal, signal }: {
   candidate: Finding; seeds: Finding[]; links: SelectionAnchor[]; lines: Evidence[]; endMs: number; index: object[]; peaks: AudioPeak[]; preferenceMemory: unknown
   ask: Ask; trace?: HighlightTrace; visual?: 'background' | 'chat'
   sheet?: ((segments: Segment[], signal: AbortSignal) => ReturnType<typeof makeContactSheet>) | null
-  readLocal?: ReadLocal; signal: AbortSignal; incomplete?: () => void
+  readLocal?: ReadLocal; signal: AbortSignal
 }): Promise<ReviewedCut[]> {
   const evidence = new Map<number, Evidence>()
   const calibrated = new Map<number, Evidence[]>()
@@ -228,7 +228,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       topic: candidate.title, episodes: episodeRows.map(({ clue, anchors }) => ({
         hypothesis: clue.title, atMs: clue.startMs, cues: brief(view(anchors).filter((cue) => evidence.has(cue.id))).slice(0, 26),
       })), cues: brief(initial), later,
-    }))
+    }, undefined, undefined, checked(outlineAnswer, '原句核证')))
     if (note.success && storyGrounded(note.data, initial)) {
       outline = note.data
       const proposed = [outline.setup, outline.payoff, ...outline.details, outline.turn]
@@ -245,7 +245,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
   let repairCues: Evidence[] = []
   let searches = 2
   let remindBudget = true, repairTiming = true
-  let repairFormat = true
+  let failedEvidence: HighlightStageError | undefined
   for (let attempt = 0; attempt < 2; attempt++) {
     let proposal: z.infer<typeof editorAnswer>
     for (;;) {
@@ -258,19 +258,11 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
         })),
         cues: brief(view([...evidence.values(), ...repairCues]).sort((a, b) => a.startMs - b.startMs)),
         repairCueIds: repairCues.map(({ id }) => id), audioPeaks: peaks,
-      })
+      }, undefined, undefined, checked(editorAnswer, '剪辑提案与查证', attempt + 1))
       const answer = editorAnswer.safeParse(raw)
       if (!answer.success) {
         trace?.('剪辑格式', { title: candidate.title, error: answer.error.issues.map((issue) => issue.path), raw })
-        if (repairFormat) {
-          repairFormat = false
-          feedback = [feedback, '上一轮 JSON 字段不合规格。请严格使用 action=edit/search/drop 三种之一，并按说明提供引用对象。']
-            .filter(Boolean).join('\n')
-          continue
-        }
-        trace?.('淘汰', { title: candidate.title, reason: '剪辑输出结构无效' })
-        incomplete?.()
-        return []
+        throw new HighlightStageError('剪辑提案与查证', '响应格式无效', attempt + 1)
       }
       proposal = answer.data
       if (proposal.action !== 'search') break
@@ -281,8 +273,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
             .filter(Boolean).join('\n')
           continue
         }
-        trace?.('淘汰', { title: candidate.title, reason: '查证已结束，未能给出剪辑' })
-        return []
+        throw new HighlightStageError('剪辑提案与查证', '查证额度耗尽仍未给出剪辑决定', attempt + 1)
       }
       searches--
       const found = new Map<number, Evidence>()
@@ -346,6 +337,7 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
     }
     const total = segments.reduce((duration, part) => duration + part.endMs - part.startMs, 0)
     if (invalid || total < 5000 || total > 180_000) {
+      failedEvidence = new HighlightStageError('剪辑切点校验', '原句引用、语音切点或时长未能核验', attempt + 1)
       previous = { title: proposal.title, segments: proposal.segments }
       const failed = invalid as { from?: { id: number }; to?: { id: number }; resolved?: { start?: object; end?: object } } | undefined
       const replacements = failed?.resolved ? [!failed.resolved.start ? failed.from?.id : undefined,
@@ -357,12 +349,12 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       trace?.('切点未定位', { title: proposal.title, proposed: proposal.segments, reason: timingMessage })
       if (repairTiming) {
         repairTiming = false
-        repairFormat = true
         feedback = [feedback, timingMessage].filter(Boolean).join('\n')
         attempt--
       }
       continue
     }
+    failedEvidence = undefined
     const reviewedParts = segments.map((part) => ({
       ...part,
       cues: transcript.filter((line) => overlaps(line, part)).flatMap((line) => {
@@ -397,9 +389,11 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       crossWindowLeads: outside(plusNeighbors(leadRows)).slice(0, 15),
       outlineOutside: outline ? outside([outline.setup, outline.turn, outline.payoff, ...outline.details]
         .flatMap(({ id }) => evidence.get(id) ?? [])) : [], preferenceMemory }
+    const phase = image ? '独立视觉审阅' : '独立文本审阅'
+    const verify = checked(reviewAnswer, phase, attempt + 1)
     const raw = image ? await ask(criticPrompt, { ...input, frames: {
       order: '从左到右、从上到下，时间为原片位置', times: image.times.map((ms, i) => '格' + (i + 1) + '=' + frameTime(ms)),
-    } }, visual, image.image) : await ask(criticPrompt, input)
+    } }, visual, image.image, verify) : await ask(criticPrompt, input, undefined, undefined, verify)
     const review = reviewAnswer.safeParse(raw)
     if (!review.success) trace?.('审稿格式', { title: proposal.title, error: review.error.issues.map((issue) => issue.path), raw })
     const eligible = kept.flatMap(({ cues }) => cues.filter((cue) => !cue.partial))
@@ -420,12 +414,14 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
         tags: proposal.tags, score: review.data.score,
         startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs, segments } }]
     if (!review.success) {
-      if (attempt === 1) incomplete?.()
+      failedEvidence = new HighlightStageError(phase, '响应格式无效', attempt + 1)
       previous = { title: proposal.title, segments: proposal.segments }
       feedback = '独立审稿输出无法核验。若切点已满足开头、回收和标题检查，请提交同一版以重审。'
       continue
     }
     if (review.data.verdict === 'reject') return []
+    if (review.data.verdict === 'keep' && !grounded)
+      failedEvidence = new HighlightStageError(phase, '通过结论缺少能核验的片内原句', attempt + 1)
     const requested = review.data.repairEvidence.flatMap((ref) => {
       const cue = transcript.find((line) => line.id === ref.id && normalize(line.text).includes(normalize(ref.quote)))
       return cue ? [cue] : []
@@ -446,5 +442,6 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       ? '前提、转折和新增回收需要分别引用成片真话。成片需按顺序保留，不能用同样的短语当作重复回收。' : '', claimsTime ? '理由里不要估算经过时长。' : ''].filter(Boolean).join('\n')
     trace?.('返工', { title: proposal.title, reason: feedback })
   }
+  if (failedEvidence) throw failedEvidence
   return []
 }

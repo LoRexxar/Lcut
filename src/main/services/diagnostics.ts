@@ -2,7 +2,7 @@ import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 type Details = { jobId?: number; recordingId?: number; clipId?: number; targetId?: number; phase?: string;
-  result?: string; elapsedMs?: number; type?: string; attempt?: number }
+  result?: string; elapsedMs?: number; type?: string; attempt?: number; index?: number; round?: number; request?: number }
 let current: Diagnostics | undefined
 export const diagnostic = (event: string, details: Details = {}) => current?.record(event, details)
 

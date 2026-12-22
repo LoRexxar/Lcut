@@ -9,6 +9,8 @@ export type Job = Pick<StoredJob, 'id' | 'type' | 'status' | 'progress' | 'attem
   recordingId: number | null
   startMs: number | null
   endMs: number | null
+  highlightRun?: import('./agent').HighlightRunStatus
+  highlightSkill?: string
 }
 export const jobPageInput = z.object({
   type: z.string().max(40).optional(),

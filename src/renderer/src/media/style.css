@@ -1158,6 +1158,12 @@ legend {
 
 .feed-progress { display: grid; gap: 8px; }
 .feed-progress .media-stack { gap: 6px; }
+.feed-progress.is-compact { padding: 8px 12px; gap: 4px; }
+.feed-progress.is-compact .media-stack { gap: 4px; }
+.highlight-recent[open] { max-height: 184px; overflow: auto; }
+.highlight-recent .media-stack { padding: 8px 0; border-block-end: 1px solid var(--line); }
+.highlight-failures[open] { max-height: 170px; overflow: auto; }
+.highlight-failures small { display: block; }
 .feed-progress progress { flex: 1; min-width: 40px; }
 .retry-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
 

@@ -280,14 +280,19 @@ test('多目录高光按可用副本优先级选策略，关闭最后一个目�
     const transcript = new Subtitles(db, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 1000, text: '开场' }])
     const automatic = queue.enqueue('ai_summary', { id: 1, transcript, skill: fallback[0], automatic: true }, 2)
     const [manual] = await api.aiSummary({ id: 1, skill: fallback[0] })
+    assert.equal(manual, automatic, '已有同策略任务时升级为手动任务，避免重复分析')
+    const unclaimed = queue.enqueue('ai_summary', { id: 1, transcript, skill: 'semantic-chapter-clipper', automatic: true }, 1)
     const status = (id: number) => queue.list().find((job) => job.id === id)?.status
     await api.saveLibraryGroup({ id: 2, autoHighlights: false })
     assert.deepEqual(selected(), fallback)
     assert.equal(status(automatic), 'pending')
     await api.setDirectoryAutoHighlights({ id: 1, autoHighlights: false })
     assert.deepEqual(selected(), [])
-    assert.equal(status(automatic), 'cancelled')
+    assert.equal(status(unclaimed), 'cancelled')
     assert.equal(status(manual), 'pending')
+    new Subtitles(db, () => {}).save(1, 'imported', [{ startMs: 0, endMs: 1500, text: '新字幕' }])
+    const [newVersion] = await api.aiSummary({ id: 1, skill: fallback[0] })
+    assert.notEqual(newVersion, manual, '字幕版本变化后可提交新分析，不复用旧排队任务')
   } finally {
     await queue.stop()
     await media.stop()
@@ -639,6 +644,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     await writeFile(join(root, 'waveforms', id + '.json'), JSON.stringify({
       revision: JSON.stringify(revision), waveform: { durationMs, rms, peak: rms.map((n) => n + 4) },
     }))
+    // 该小时录像是只有字幕的测试数据。精校在下方的实际媒体夹具单独验证。
+    await m.clipAutoPolish(false)
     const before = http.calls.length,
       traceStart = http.summaries.length,
       [job] = await m.aiSummary({ id, skill: 'semantic-chapter-clipper' })
@@ -660,7 +667,8 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.ok(traces.every((r) => r.strategy === 'semantic-chapter-clipper' && /停在下一独立主题之前/.test(r.instruction)))
     assert.equal(traces.filter((r) => r.instruction.startsWith('按时间顺序侦察') && r.cueStarts.includes(1790100) && r.peakStarts.length).length, 1)
     assert.equal(traces.at(-1)?.image, undefined)
-    assert.ok(traces.at(-1)?.cueStarts.includes(1800100), '终审应读取候选尾部之后的字幕')
+    assert.ok(traces.some((trace) => trace.instruction.startsWith('独立审稿') && trace.cueStarts.includes(1800100)),
+      '独立复审应读取候选尾部之后的字幕')
     const findings = (await m.insights(id)).highlights
     assert.deepEqual(findings.filter((h) => h.startMs < 1790100 && h.endMs > 1796900).map((h) => [h.score, h.source]), [[97, 'ai_auto']])
     const multi = findings.find((h) => h.segments?.length === 2)!
@@ -689,6 +697,7 @@ test('真实 pi 工具循环、可恢复草案、确认提取及长字幕后台�
     assert.deepEqual((await m.insights(id)).highlights.filter((h) => h.skillName === secondSkill), game)
     assert.deepEqual((await m.allHighlights({ skill: secondSkill })).items.map((h) => h.id).sort(), game.map((h) => h.id).sort())
 
+    await m.clipAutoPolish(true)
     const file = join(videos, '画面终审.mp4')
     await tools.run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=8:d=82',
       '-f', 'lavfi', '-i', 'sine=duration=82', '-c:v', 'libx264', '-preset', 'ultrafast',

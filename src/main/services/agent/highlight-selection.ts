@@ -3,6 +3,7 @@ import { segmentsOf } from '../../../shared/ipc/clips'
 import type { highlightSchema } from '../../../shared/ipc/agent'
 import type { Span } from './highlight-analysis'
 import type { Evidence, HighlightTrace } from './highlight-editor'
+import { checked, HighlightStageError, type Ask } from './highlight-run'
 
 type Finding = z.infer<typeof highlightSchema>
 type Window = { summary: string; window: Span; highlights: Finding[] }
@@ -14,7 +15,7 @@ const event = z.object({
   reason: z.string().trim().min(1),
   links: z.array(z.object({ id: z.coerce.number().int().positive(), cue: z.coerce.number().int().positive(), quote: z.string().trim().min(2) })).max(16).default([]),
 })
-const election = z.object({ summary: z.string().min(1), events: z.array(z.unknown()).max(40) })
+const election = z.object({ summary: z.string().trim().min(1).max(12000), events: z.array(event).max(40) })
 const prompt = `选题会。先按原片顺序关联线索，再决定送剪和排序。初选线索不含评分。把同一具体事件的起因、冲突、后来新增的解释、结果或悬念合在一组，即使中间有人插话或后续单独不精彩。线索可能互相重复，也可能把猜测写成事实，暂保留疑问语气，由后续剪辑核对原句。同一窗、同一游戏或同一职业不构成关联。逐个核对 snippets 原句，证明说的是同一人、对象或具体事件。新信息可以是追加解释、时间后来出现的疑虑或回应，禁止把同一个副本里互不相关的事拼成一条。复述同一句观点不能作为第二个故事或新的回收。索引用于发现未单独列为线索的探索方向。
 把最值得核实的事件按优先级列出，优先有可指明的意外、完整前情和新增后续的不同题材，拒绝靠游戏名聚类或反复推荐同一口播。不确定的弱后续保留同组以待核实，组名概括题材，不编造结果。最多选 5 组，可以为零。每组包含所有相关数字编号，每个编号最多用于一组。summary 不超过 350 字，每组 reason 不超过 140 字。只给 JSON {"summary":"按原片顺序简述各窗内容","events":[{"ids":[1,4],"title":"待核实的事件","reason":"应保留的前情和新增回收","links":[{"id":1,"cue":123,"quote":"第一条线索的真实原句"},{"id":4,"cue":246,"quote":"第二条线索新增的原句"}]}]}。多编号组的每个编号都要用 snippets 中的对应编号和不同原话支持。单编号组填空数组。`
 
@@ -74,7 +75,9 @@ function uncoveredLinks(windows: Window[], lines: Evidence[], chosen: Clue[], tr
   return supplemental
 }
 
-export async function selectHighlights(windows: Window[], lines: Evidence[], ask: (instruction: string, input: object) => Promise<unknown>, trace?: HighlightTrace) {
+export async function selectHighlights(windows: Window[], lines: Evidence[], ask: Ask, trace?: HighlightTrace) {
+  if (windows.every((part) => !part.highlights.length))
+    return { summary: windows.map((part) => part.summary).join('\n').slice(0, 12000), shortlist: [] }
   let id = 0
   let level: { index: { window: Span; summary: string }[]; clues: Clue[] }[] = windows.map((part) => ({
     index: [{ window: part.window, summary: part.summary.slice(0, 440) }],
@@ -103,16 +106,18 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
       const byId = new Map(clues.map((clue) => [clue.id, clue]))
       const input = { clues: clues.map((clue) => describe(clue)), index }
       const snippets = new Map(input.clues.map((clue) => [clue.id, clue.snippets]))
-      let raw = await ask(prompt, input)
+      const phase = '选题归并'
+      const schema = election.refine(({ events }) => events.every((item) => item.ids.every((key) => byId.has(key))))
+      let raw = await ask(prompt, input, undefined, undefined, checked(schema, phase))
       let selected = election.safeParse(raw)
       if (!selected.success) {
         trace?.('选题格式', { issues: selected.error.issues.map((issue) => ({ path: issue.path, code: issue.code })), raw })
-        raw = await ask(prompt + '\n上一轮输出无效，请只返回指定 JSON。', input)
+        raw = await ask(prompt + '\n上一轮输出无效，请只返回指定 JSON。', input, undefined, undefined, checked(schema, phase))
         selected = election.safeParse(raw)
       }
       if (!selected.success) {
         trace?.('选题格式', { issues: selected.error.issues.map((issue) => ({ path: issue.path, code: issue.code })), raw })
-        throw new Error('选题会输出无效，已保留原有高光')
+        throw new HighlightStageError(phase, '响应格式无效')
       }
       const used = new Set<number>()
       const linked = selected.data.events.flatMap((raw): Clue[] => {
@@ -138,7 +143,7 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
         return [{ id: ++id, title: title.slice(0, 160), reason: reason.slice(0, 1500),
           seeds: members.flatMap((entry) => entry!.seeds), links: [...members.flatMap((entry) => entry!.links ?? []), ...evidence].slice(0, 16) }]
       }).slice(0, 5)
-      if (selected.data.events.length && !linked.length) throw new Error('选题会没有可验证的线索编号，已保留原有高光')
+      if (selected.data.events.length && !linked.length) throw new HighlightStageError(phase, '选题会没有可验证的线索编号')
       next.push({ index: [{ window: { startMs: index[0].window.startMs,
         endMs: Math.max(...index.map(({ window }) => window.endMs)) }, summary: selected.data.summary.slice(0, 12000) }], clues: linked })
     }
@@ -153,7 +158,9 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
   const hints = original.filter((clue) => !electedSeeds.has(clue.seeds[0]) && elected.some((group) => eligibleTail(group, clue))).slice(0, 20)
   if (hints.length) {
     const input = { groups: elected.map((clue) => describe(clue, 6000)), hints: hints.map((clue) => describe(clue, 16_000)) }
-    const result = tailReview.safeParse(await ask(tailPrompt, input))
+    const phase = '续段复核'
+    const result = tailReview.safeParse(await ask(tailPrompt, input, undefined, undefined, checked(tailReview, phase)))
+    if (!result.success) throw new HighlightStageError(phase, '响应格式无效')
     const used = new Set<number>()
     for (const link of result.success ? result.data.links : []) {
       const group = elected.find(({ id }) => id === link.group)

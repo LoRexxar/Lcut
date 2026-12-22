@@ -19,22 +19,26 @@ const project = `SELECT j.id,j.type,j.status,j.progress,j.attempts,j.max_attempt
   WHEN 'scan' THEN coalesce(d.name,'目录已移除')
   WHEN 'publish' THEN coalesce(p.title,'投稿已移除') || coalesce(' · ' || p.platform,'')
   WHEN 'extract' THEN coalesce(${json('title')} || ' · ','') || coalesce(r.title,'录像已移除')
-  ELSE r.title END target, CASE WHEN j.type='ai_summary' THEN ${json('skill')} END skill
+  ELSE r.title END target, CASE WHEN j.type='ai_summary' THEN ${json('skill')} END skill,
+  run.status_json highlightStatus
   FROM jobs j
   LEFT JOIN recordings r ON r.id=${recording}
   LEFT JOIN storage_directories d ON (j.type='scan' OR (j.type='sync' AND ${action}='scan')) AND d.id=${target}
   LEFT JOIN sync_rules rule ON j.type='sync' AND ${action}='rule' AND rule.id=${target}
-  LEFT JOIN publish_tasks p ON j.type='publish' AND p.id=${target}`
+  LEFT JOIN publish_tasks p ON j.type='publish' AND p.id=${target}
+  LEFT JOIN highlight_runs run ON j.type='ai_summary' AND run.job_id=j.id`
 
 export class JobReader {
   constructor(private db: Store['sqlite']) {}
 
   private rows(query: string, names: ReadonlyMap<string, string>, ...params: (number | string | null)[]) {
-    const rows = this.db.prepare(query).all(...params) as (Job & { skill: string | null })[]
-    return rows.map(({ skill, ...job }): Job => ({
+    const rows = this.db.prepare(query).all(...params) as (Job & { skill: string | null; highlightStatus: string | null })[]
+    return rows.map(({ skill, highlightStatus, ...job }): Job => ({
       ...job,
       target: skill ? [job.target, names.get(skill) ?? skill].filter(Boolean).join(' · ') : job.target,
       lastError: taskError(job.lastError),
+      highlightRun: highlightStatus ? JSON.parse(highlightStatus) : undefined,
+      highlightSkill: skill ?? undefined,
     }))
   }
 
@@ -53,13 +57,14 @@ export class JobReader {
   }
 
   activity(names: ReadonlyMap<string, string>) {
-    const latest = ['asr','scan','ai_summary','extract','sync','pull','library_manage','publish'].flatMap((type) =>
+    const latest = ['asr','scan','extract','sync','pull','library_manage','publish'].flatMap((type) =>
       ['succeeded','failed','cancelled'].map((status) =>
         `SELECT max(id) FROM jobs WHERE type='${type}' AND status='${status}'`)).join(' UNION ')
     return this.rows(project + ` JOIN (
       SELECT id FROM jobs WHERE status='running'
       UNION SELECT id FROM (SELECT id FROM jobs WHERE type='extract' AND status='pending' ORDER BY id DESC LIMIT 60)
       UNION SELECT id FROM (SELECT id FROM jobs WHERE type='ai_summary' AND status='pending' ORDER BY id DESC LIMIT 30)
+      UNION SELECT id FROM (SELECT id FROM jobs WHERE type='ai_summary' AND status IN ('failed','succeeded','cancelled') ORDER BY id DESC LIMIT 24)
       UNION ${latest}
       ) sample ON sample.id=j.id ORDER BY j.id DESC`, names)
   }

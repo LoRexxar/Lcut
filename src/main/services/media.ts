@@ -28,7 +28,7 @@ import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
 import { Storage } from './sync/storage'
 import { Sync, type SyncTask } from './sync'
-import { WaitForRecording, type JobQueue } from './queue'
+import { ManualJobError, WaitForRecording, type JobQueue } from './queue'
 import { asrRecording } from './queue/asr-order'
 import { AsrQueueView } from './queue/asr-view'
 import type { MediaChannel, MediaResults, Params } from '../../shared/ipc/media'
@@ -150,13 +150,21 @@ export function createMedia(
     let offset = 0
     return results.map((result) => typeof result === 'number' ? result : inserted[offset++])
   })
-  function queueSummary(id: number, skill?: string) {
+  const sameSummary = "type='ai_summary' AND json_valid(payload_json) AND json_extract(payload_json,'$.id')=? AND coalesce(json_extract(payload_json,'$.skill'),'')=?"
+  function queueSummary(id: number, skill?: string, automatic = false) {
     const transcript = db
       .prepare('SELECT id FROM transcripts WHERE recording_id=? AND is_active=1')
       .pluck()
       .get(id)
     if (!transcript) throw new Error('请先生成或导入字幕')
-    return enqueue('ai_summary', { id, transcript, skill }, true)
+    const active = db.prepare(`SELECT id FROM jobs WHERE ${sameSummary} AND json_extract(payload_json,'$.transcript')=?
+      AND status IN ('pending','running') ORDER BY id DESC LIMIT 1`).pluck().get(id, skill ?? '', transcript) as number | undefined
+    if (active) {
+      if (!automatic) db.prepare(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.automatic')
+        WHERE id=? AND json_extract(payload_json,'$.automatic')=1`).run(active)
+      return active
+    }
+    return queue().enqueue('ai_summary', { id, transcript, skill, ...(automatic && { automatic }) }, 1)
   }
   const rc = new Rclone(tools.directory),
     storage = new Storage(db, new Vault(store.orm), rc)
@@ -307,7 +315,7 @@ export function createMedia(
   function subtitlesReady(id: number, transcript: number, names: string[]) {
     if (library.isPartial(id) || sync.isPartial(id)) deferredSync.add(id)
     else sync.trigger('after_asr', id)
-    for (const skill of names) enqueue('ai_summary', { id, transcript, skill, automatic: true }, true)
+    for (const skill of names) queueSummary(id, skill, true)
   }
   const asr = new Transcriber(dataDir, tools, model, settings, request, aiSettings)
 
@@ -353,14 +361,14 @@ export function createMedia(
             .get(transcript, id)
         )
         {
-          const { highlights, warning } = await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace, stage, job.id)
-          const captionWarning = await extractor.polishFindings(id, highlights, signal, (index, total) => {
-            stage?.(`字幕精校 ${index} / ${total}`)
-            progress(94 + Math.floor((index - 1) / total * 5))
-          })
-          return [warning, captionWarning].filter(Boolean).join(' ') || undefined
+          const polish = extractor.settings().autoPolish && await aiSettings.hasSubtitleReviewModel()
+          await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace, stage, job.id,
+            polish ? (finding) => extractor.polishFindings(id, [finding], signal) : undefined)
+          return
         }
-        return '排队期间字幕已更新，未使用旧字幕分析。'
+        db.prepare(`UPDATE highlight_runs SET status_json=json_set(status_json,'$.outcome','stale',
+          '$.reason','字幕版本已更新，请从头重新分析。','$.active',json('[]')) WHERE job_id=?`).run(job.id)
+        throw new ManualJobError('字幕版本已更新，请从头重新分析。')
       },
     },
     sync: {
@@ -1062,6 +1070,22 @@ export function createMedia(
     methods,
     jobSkillLabels: () => skills.resolveLabels(),
     retryJob: db.transaction((id: number) => {
+      const prior = db.prepare(`SELECT j.payload_json payload,j.status,r.status_json analysis FROM jobs j
+        LEFT JOIN highlight_runs r ON r.job_id=j.id WHERE j.id=? AND j.type='ai_summary'`)
+        .get(id) as { payload: string; status: string; analysis: string | null } | undefined
+      if (prior) {
+        if (!['failed', 'cancelled'].includes(prior.status)) return
+        const { id: recording, skill } = JSON.parse(prior.payload) as { id: number; skill?: string }
+        const newer = db.prepare(`SELECT id,status FROM jobs WHERE ${sameSummary} AND id>? ORDER BY id DESC LIMIT 1`)
+          .get(recording, skill ?? '', id) as { id: number; status: string } | undefined
+        if (newer) {
+          if (newer.status === 'pending' || newer.status === 'running') return
+          throw new Error('已有更新的分析记录，请从最新任务继续或从头分析。')
+        }
+        if (!prior.analysis || JSON.parse(prior.analysis).outcome === 'stale') queueSummary(recording, skill)
+        else queue().retry(id, true)
+        return
+      }
       if (!db.prepare("SELECT 1 FROM jobs WHERE id=? AND type='asr'").get(id)) { publisher.retry(id); return }
       const current = transcriptionQueue.failures({ jobId: id })[0]
       if (!current) return

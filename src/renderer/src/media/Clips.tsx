@@ -12,7 +12,7 @@ import { sourceToVirtual, virtualToSource } from './focusTimeline'
 import { RangeSummary } from './RangeSummary'
 import { ClipPlayer, type PlayTarget } from './ClipPlayer'
 import { cuesInWaveRange, type WaveRange } from './waveRange'
-import { FeedProgress } from './FeedControls'
+import { FeedProgress, refreshHighlights } from './FeedControls'
 
 export function ClipPreferences() {
   const [prefs, show] = useState<ClipSettings>(),
@@ -128,7 +128,7 @@ export function Clips({
   const [defaultDir, setDefault] = useState('')
   const initialized = useRef(false)
   const recordingJobs = jobs.filter((job) => job.recordingId === recordingId)
-  const insights = useInsights(recordingId, changedJobs(recordingJobs.filter(({ status }) => status === 'succeeded'), ['ai_summary']) + active)
+  const insights = useInsights(recordingId, refreshHighlights(recordingJobs) + active)
   const exportPanel = useRef<HTMLElement>(null)
   const validDraft = !!(info && draft.title.trim() && draft.startMs >= 0 && draft.endMs > draft.startMs && draft.endMs <= info.durationMs)
   const exportRanges = ranges.length ? ranges : validDraft ? [draft] : []
@@ -285,7 +285,7 @@ export function Clips({
           <button onClick={viewAssets}>片段管理</button>
           <button onClick={choose}>选择其他录像</button>
         </div>
-        <FeedProgress jobs={recordingJobs} type="ai_summary" />
+        <FeedProgress jobs={recordingJobs} type="ai_summary" compact />
         {info && (
           <>
             <div className="clip-columns" ref={columns} style={{ gridTemplateColumns:

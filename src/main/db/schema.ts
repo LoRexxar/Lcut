@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { sqliteTable, integer, text, real, blob, index, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { sqliteTable, integer, text, real, blob, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core'
 
 const id = () => integer('id').primaryKey()
 // 与入队操作在同一事务写入，避免重启或重复确认执行两次。
@@ -205,6 +205,7 @@ export const highlights = sqliteTable('highlights', {
   skillName: text('skill_name'),
   tagsJson: text('tags_json'),
   segmentsJson: text('segments_json'),
+  analysisJobId: integer('analysis_job_id'),
   status: text('status').notNull().default('candidate'),
   feedbackAt: integer('feedback_at'),
 })
@@ -310,6 +311,21 @@ export const jobs = sqliteTable(
       .where(sql`${t.type}='asr'`),
   ],
 )
+
+export const highlightRuns = sqliteTable('highlight_runs', {
+  jobId: integer('job_id').primaryKey().references(() => jobs.id, { onDelete: 'cascade' }),
+  recordingId: integer('recording_id').notNull().references(() => recordings.id, { onDelete: 'cascade' }),
+  skill: text('skill').notNull(),
+  identity: text('identity').notNull(),
+  statusJson: text('status_json').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => [index('highlight_runs_scope').on(t.recordingId, t.skill, t.jobId)])
+
+export const highlightSteps = sqliteTable('highlight_steps', {
+  jobId: integer('job_id').notNull().references(() => highlightRuns.jobId, { onDelete: 'cascade' }),
+  key: text('key').notNull(),
+  value: text('value').notNull(),
+}, (t) => [primaryKey({ columns: [t.jobId, t.key] })])
 
 export const vaultEntries = sqliteTable(
   'vault_entries',

@@ -64,7 +64,7 @@ export function Highlights({
             disabled={busy}
             onClick={() => void act(async () => setNotice('已按 ' + (await media('aiSummary', { id, skill: skill || undefined })).length + ' 个策略加入分析队列'))}
           >
-            AI 生成摘要与高光
+            从头分析摘要与高光
           </button>
         </div>
       </div>

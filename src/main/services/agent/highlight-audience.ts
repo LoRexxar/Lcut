@@ -5,6 +5,7 @@ import type { Segment } from '../../../shared/ipc/clips'
 import type { Line } from '../asr/subtitles'
 import type { makeContactSheet } from './contact-sheet'
 import { findSpokenQuote, type HighlightTrace } from './highlight-editor'
+import { checked, HighlightStageError, type Check } from './highlight-run'
 
 type Finding = z.infer<typeof highlightSchema>
 type Cue = Line & { id?: number; partial: boolean }
@@ -93,7 +94,7 @@ async function trim(cut: ReviewedCut, ranges: NonNullable<Choice['ranges']>, rea
 }
 
 export async function reviewAudience(cuts: ReviewedCut[],
-  ask: (instruction: string, input: object, images: ImageContent[]) => Promise<unknown>,
+  ask: (instruction: string, input: object, images: ImageContent[], check?: Check) => Promise<unknown>,
   signal: AbortSignal, readLocal?: ReadLocal, trace?: HighlightTrace) {
   const highlights: Finding[] = []
   let complete = true
@@ -110,11 +111,11 @@ export async function reviewAudience(cuts: ReviewedCut[],
         part: parts.findIndex((part) => contains(part, time)) + 1 })),
     }))
     signal.throwIfAborted()
-    const parsed = results.safeParse(await ask(prompt, { clips }, images))
+    const schema = results.refine((data) => data.clips.length === batch.length &&
+      new Set(data.clips.map(({ clip }) => clip)).size === batch.length && data.clips.every(({ clip }) => !!batch[clip - 1]))
+    const parsed = schema.safeParse(await ask(prompt, { clips }, images, checked(schema, '观众盲审')))
     signal.throwIfAborted()
-    if (!parsed.success || parsed.data.clips.length !== batch.length ||
-      new Set(parsed.data.clips.map(({ clip }) => clip)).size !== batch.length ||
-      parsed.data.clips.some(({ clip }) => !batch[clip - 1])) throw new Error('观众盲审响应无效，已保留原有高光')
+    if (!parsed.success) throw new HighlightStageError('观众盲审', '响应格式无效，已保留原有高光')
     for (const decision of parsed.data.clips) {
       const cut = batch[decision.clip - 1]
       const record = (segments: Segment[] | null, issue?: string) =>
@@ -145,6 +146,6 @@ export async function reviewAudience(cuts: ReviewedCut[],
         startMs: segments[0].startMs, endMs: segments.at(-1)!.endMs })
     }
   }
-  if (!complete && !highlights.length) throw new Error('观众盲审结果未能核验，已保留原有高光')
+  if (!complete && !highlights.length) throw new HighlightStageError('观众盲审', '句子、画面引用或新增切口未能核验，已保留原有高光')
   return { highlights, complete }
 }

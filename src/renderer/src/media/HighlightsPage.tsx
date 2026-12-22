@@ -5,8 +5,8 @@ import type { AgentResults, HighlightFeedItem, HighlightFilter } from '../../../
 import { RangeSummary } from './RangeSummary'
 import type { Interval } from '../../../shared/ipc/clips'
 import { Empty, Pill, Segments, notify } from '../ui'
-import { GroupSelect, FeedProgress } from './FeedControls'
-import { media, changedJobs, useActions } from './common'
+import { GroupSelect, FeedProgress, refreshHighlights } from './FeedControls'
+import { media, useActions } from './common'
 
 import { useHighlightSkills } from './HighlightSkills'
 
@@ -22,7 +22,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets }: {
   const [selected, setSelected] = useState<number[]>([])
   const [copy, setCopy] = useState(false)
   const { busy, act, setNotice } = useActions()
-  const revision = changedJobs(jobs.filter(({ status }) => status === 'succeeded'), ['ai_summary'])
+  const revision = refreshHighlights(jobs)
   const offset = filter.offset ?? 0
   const size = 50
   useEffect(() => {

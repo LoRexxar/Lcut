@@ -730,7 +730,8 @@ main {
   gap: 3px 8px;
   font-variant-numeric: tabular-nums;
 }
-.task-meter > small:first-child { grid-column: 1/-1; }
+.job-phase { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.task-meter > :is(.job-phase, small:not(:last-child)) { grid-column: 1/-1; }
 .task-meter > small:last-child { text-align: right; }
 .segments {
   padding: 2px;

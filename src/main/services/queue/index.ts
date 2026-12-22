@@ -8,7 +8,7 @@ export type StoredJob = typeof jobs.$inferSelect
 type Job = StoredJob
 export type Handler = {
   concurrency: number
-  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal, stage?: (label: string) => void) => Promise<void | string>
+  run: (job: Job, progress: (percent: number) => void, signal: AbortSignal, stage?: (label: string, refresh?: boolean) => void) => Promise<void | string>
 }
 
 export class ManualJobError extends Error {}
@@ -89,7 +89,7 @@ export class JobQueue {
     return rows.map((row) => row.id).sort((a, b) => a - b)
   }
 
-  retry(id: number) {
+  retry(id: number, cancelledHighlight = false) {
     const result = this.db
       .update(jobs)
       .set({
@@ -102,7 +102,9 @@ export class JobQueue {
         startedAt: null,
         updatedAt: Date.now(),
       })
-      .where(and(eq(jobs.id, id), eq(jobs.status, 'failed')))
+      .where(and(eq(jobs.id, id), cancelledHighlight
+        ? sql`${jobs.type}='ai_summary' AND ${jobs.status} IN ('failed','cancelled')`
+        : eq(jobs.status, 'failed')))
       .returning({ type: jobs.type }).get()
     if (!result) throw new Error('只能重试失败的任务')
     diagnostic('任务重试', { jobId: id, type: result.type })
@@ -230,8 +232,12 @@ export class JobQueue {
         if (next === percent) return
         percent = next
         if (!signal.aborted) this.update(job, { progress: percent })
-      }, signal, (label) => {
-        if (signal.aborted || label === phase) return
+      }, signal, (label, refresh) => {
+        if (signal.aborted) return
+        if (label === phase) {
+          if (refresh) this.broadcast(job.type)
+          return
+        }
         phase = label
         this.update(job, { stage: phase })
         diagnostic('任务阶段', { ...ids, phase, elapsedMs: elapsed() })
@@ -256,7 +262,7 @@ export class JobQueue {
         this.update(job, {
           status: retry ? 'pending' : 'failed',
           lastError: error instanceof Error ? error.message : String(error),
-          progress: 0,
+          progress: job.type === 'ai_summary' ? percent : 0,
         })
       }
       diagnostic('任务结束', { ...ids, phase, elapsedMs: elapsed(), result })

@@ -123,7 +123,7 @@ export async function modelEndpoint() {
         const plain = cues.find((cue) => cue.text === '例行陈述')
         const ranged = (cue: typeof cues[number]) => ({ startMs: cue.startMs, endMs: cue.endMs })
         const highlights = [
-          ...(climax && setup ? [{ ...highlight, segments: [ranged(setup), ranged(climax)] }, { title: '缺少时间的候选' }] : []),
+          ...(climax && setup ? [{ ...highlight, segments: [ranged(setup), ranged(climax)] }] : []),
           ...(plain ? [{ ...highlight, ...ranged(plain), title: plain.text, score: 89 }] : []),
         ]
         answer = JSON.stringify({ summary: '全场逆转摘要', highlights })

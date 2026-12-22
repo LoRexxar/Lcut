@@ -121,6 +121,15 @@ export type Card = {
 }
 export type Highlight = z.infer<typeof highlightSchema> & { id: number; source: string; status: string; skillName: string | null; skillLabel: string | null }
 export type Insights = { summary: string; highlights: Highlight[] }
+export type HighlightWork = { kind: '窗口' | '选题' | '候选' | '字幕'; index: number; phase: string;
+  round?: number; attempt?: number; since: number }
+export type HighlightFailure = Omit<HighlightWork, 'since' | 'attempt'> & { reason: string }
+export type HighlightRunStatus = {
+  outcome: 'running' | 'partial' | 'failed' | 'complete' | 'empty' | 'cancelled' | 'stale'
+  windows: number; scanned: number; candidates: number; reviewed: number; approved: number; rejected: number
+  captions: number; requests: number; reused: number; revision: number
+  active: HighlightWork[]; failures: HighlightFailure[]; reason?: string
+}
 export type ChatItem = {
   kind: 'user' | 'assistant' | 'error' | 'tool'
   text: string

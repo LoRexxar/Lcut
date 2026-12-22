@@ -127,6 +127,13 @@
       "when": 1797908280836,
       "tag": "0017_clip_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797915598847,
+      "tag": "0018_highlight_recovery",
+      "breakpoints": true
     }
   ]
 }
