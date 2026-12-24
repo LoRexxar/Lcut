@@ -264,7 +264,7 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
   const task = jobs.find((j) => j.type === 'model' && ['running', 'pending'].includes(j.status))
   return (
     <div className="media-stack settings-extra">
-      <section className="panel media-box media-stack" aria-label="转写引擎优先级与兜底策略">
+      <section className="panel media-box media-stack" id="settings-transcribe" tabIndex={-1} aria-label="转写引擎优先级与兜底策略">
         <h2>转写引擎优先级与兜底策略</h2>
         {chain?.map(({ engine, enabled }, index) => <div className="media-row" key={engine}>
           <div>
@@ -295,7 +295,7 @@ export function MediaSettingsPage({ jobs, openAuth }: { jobs: Job[]; openAuth: (
       <DirectoryScope field="autoAsr" />
       {refreshHistory && <AsrRefresh close={() => setRefreshHistory(false)}
         initialEngine={enabled.find((engine) => engine !== 'offline')} />}
-      <section className="panel media-box">
+      <section className="panel media-box" id="settings-offline" tabIndex={-1}>
         <h2>离线语音模型</h2>
         <small>随安装包提供。首次使用时自动校验模型与词表。</small>
         <div className="media-row">

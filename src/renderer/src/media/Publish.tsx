@@ -341,6 +341,9 @@ export function PublishPage({ jobs, viewClip, openDraft, selectedAssetId }: { se
   useEffect(() => {
     void refresh().catch((e) => setNotice(String(e)))
   }, [signature])
+  useEffect(() => window.lcut.onRecordings(() => {
+    void refresh().catch((error) => setNotice(String(error)))
+  }), [])
   useEffect(() => {
     if (tab !== '作品台账' || !data.held.length) return
     const timer = setInterval(() => void refresh().catch((e) => setNotice(String(e))), 2000)
@@ -352,6 +355,12 @@ export function PublishPage({ jobs, viewClip, openDraft, selectedAssetId }: { se
       .catch((e) => setNotice(String(e)))
   }, [])
   const a = data.assets.find((x) => x.id === asset)
+  useEffect(() => {
+    if (asset && !a && tab === '创建发布') {
+      setAsset(0)
+      setNotice('所选成片的文件当前不可用，请重新选择')
+    }
+  }, [asset, a, tab])
   function select(id: number, title: string) {
     setCopyTab('common')
     setAsset(id)
@@ -649,9 +658,8 @@ export function PublishPage({ jobs, viewClip, openDraft, selectedAssetId }: { se
               >
                 导入独立成片
               </button>
-              <div className="wide">
-                <CoverPreview id={asset} cover={a?.cover} />
-              </div>
+              {a && <div className="wide"><CoverPreview id={asset} cover={a.cover} /></div>}
+              {!a && <small className="wide">先选择已导出的片段，或导入一段视频，再填写发布信息。</small>}
               {a && (
                 <>
                   <small className="wide">

@@ -32,8 +32,8 @@ export function AgentPreferences() {
   const { act, busy } = useActions()
   return (
     <div className="media-stack">
-      <section className="panel media-box media-stack">
-        <h2>AI 与自动化</h2>
+      <section className="panel media-box media-stack" id="settings-models" tabIndex={-1}>
+        <h2>模型与视觉复核</h2>
         <div className="agent-models">
           <ModelPicker role="chat" label="主对话模型" {...modelCatalog} />
           <ModelPicker role="background" label="后台摘要模型" {...modelCatalog} />
@@ -77,8 +77,8 @@ export function AgentPreferences() {
             : '当前模型未就绪或暂不支持图像输入，将使用多阶段文本与韵律终审'}</small>}
       </section>
       <ProviderAccess {...modelCatalog} />
-      <HighlightSkillPreferences />
-      <DirectoryScope field="autoHighlights" />
+      <div id="settings-highlights" tabIndex={-1}><HighlightSkillPreferences /></div>
+      <div id="settings-automation" tabIndex={-1}><DirectoryScope field="autoHighlights" /></div>
     </div>
   )
 }
@@ -343,7 +343,7 @@ function ExecutionMode() {
     <Segments label="执行模式" value={mode}
       change={(next) => { if (!busy) void act(async () => { await media('aiMode', next); set(next) }) }}
       choices={[['confirm', '确认后执行'], ['direct', '直接执行']]} />
-    {mode === 'direct' && <small>物理删除与冷释放仍需确认</small>}
+    <small>{mode === 'direct' ? '常规操作直接执行，物理删除与冷释放仍需确认' : '执行前会显示操作草案'}</small>
   </div>
 }
 export function AgentPage(links: Links & {

@@ -2,9 +2,9 @@ import { ZspaceSubtitles } from './ZspaceSubtitles'
 import { AsrQueue } from './AsrQueue'
 import { AsrRefresh } from './AsrRefresh'
 import { SearchPreview } from './SearchPreview'
-import { Search, Captions, SlidersHorizontal, ArrowUpRight } from 'lucide-react'
-import { Segments, Pill, Empty } from '../ui'
-import { useEffect, useState } from 'react'
+import { Search, Captions, ArrowUpRight } from 'lucide-react'
+import { FilterDetails, Segments, Pill, Empty } from '../ui'
+import { useEffect, useRef, useState } from 'react'
 import type { Directory, Params, SearchHit, InitState } from '../../../shared/ipc/media'
 import type { LibraryGroup } from '../../../shared/ipc/management'
 import { media, time, useActions } from './common'
@@ -14,6 +14,9 @@ const sourceChoices = {
   all: '全部来源', local: '包含本地', zspace: '包含极空间',
   local_only: '仅本地', nas_only: '仅极空间', synced: '已同步双端',
 }
+let currentQuery: Params<'search'> = { query: '', mode: 'hybrid' }
+let currentDates = ['', '']
+let previousHits: SearchHit[] | undefined
 
 function highlight(text: string, terms: string[]) {
   const words = new Set(terms.map((t) => t.toLocaleLowerCase()))
@@ -36,10 +39,10 @@ export function SearchPage({
 }) {
   const [groups, setGroups] = useState<LibraryGroup[]>([])
   const [dirs, setDirs] = useState<{ local: Pick<Directory, 'id' | 'name' | 'groupId'>[]; zspace: Pick<Directory, 'id' | 'name' | 'groupId'>[] }>({ local: [], zspace: [] }),
-    [q, set] = useState<Params<'search'>>({ query: '', mode: 'hybrid' }),
-    [from, start] = useState(''),
-    [to, end] = useState('')
-  const [hits, show] = useState<SearchHit[]>(),
+    [q, set] = useState(currentQuery),
+    [from, start] = useState(currentDates[0]),
+    [to, end] = useState(currentDates[1])
+  const [hits, show] = useState(previousHits),
     { busy, act, setNotice } = useActions()
   useEffect(() => {
     void Promise.all([media('directories', undefined), media('nasDirs', undefined), media('libraryGroups', undefined)]).then(
@@ -48,6 +51,24 @@ export function SearchPage({
     )
   }, [])
   const [preview, setPreview] = useState<SearchHit>()
+  const match = useRef(previousHits)
+  useEffect(() => { currentQuery = q; currentDates = [from, to] }, [q, from, to])
+  useEffect(() => {
+    let live = true
+    const refresh = coalescedRefresh(async () => {
+      const base = match.current
+      if (!base?.length) return
+      const allowed = new Set(await media('libraryVisibleIds', [...new Set(base.map(({ recordingId }) => recordingId))]))
+      if (!live || match.current !== base) return
+      const results = base.filter(({ recordingId }) => allowed.has(recordingId))
+      previousHits = results
+      show(results)
+      setPreview((hit) => hit && allowed.has(hit.recordingId) ? hit : undefined)
+    })
+    refresh.request(true)
+    const off = window.lcut.onRecordings(() => refresh.request())
+    return () => { live = false; off(); refresh.stop() }
+  }, [])
   const [init, update] = useState<InitState>()
   const [panel, setPanel] = useState<'queue' | 'manage'>()
   const [refreshHistory, setRefreshHistory] = useState(false)
@@ -102,6 +123,7 @@ export function SearchPage({
     if (a && b && a >= b) throw new Error('日期范围无效')
     const found = await media('search', { ...filter, from: a?.getTime(), until: b?.getTime() })
     setPreview(undefined)
+    match.current = previousHits = found
     show(found)
   })
   if (panel === 'queue') return <AsrQueue fixed={{ id: groupId, name: groups.find((group) => group.id === groupId)?.name }} close={() => setPanel(undefined)} />
@@ -153,6 +175,7 @@ export function SearchPage({
         <select aria-label="录像分组" value={groupId ?? ''} disabled={busy} onChange={(event) => {
           set({ ...q, groupId: Number(event.target.value) || undefined, directoryId: undefined })
           show(undefined)
+          match.current = previousHits = undefined
           setPreview(undefined)
           update(undefined)
           setScanError('')
@@ -165,13 +188,8 @@ export function SearchPage({
           <button type="button" onClick={() => setPanel('queue')}>转写队列</button>
           <button type="button" aria-expanded={panel === 'manage'} onClick={() => setPanel(panel === 'manage' ? undefined : 'manage')}>字幕管理</button>
         </div>
-        <details className="search-filters">
-          <summary>
-            <SlidersHorizontal size={14} />
-            高级筛选
-          </summary>
-          <div>
-            {' '}
+        <FilterDetails count={[q.directoryId, q.streamer, from, to].filter(Boolean).length}
+          clear={() => { set({ ...q, directoryId: undefined, streamer: undefined }); start(''); end('') }}>
             <label>
               目录
               <select
@@ -197,8 +215,7 @@ export function SearchPage({
               录像结束日期
               <input type="date" value={to} onChange={(e) => end(e.target.value)} />
             </label>
-          </div>
-        </details>
+        </FilterDetails>
       </form>
       {panel === 'manage' && init && (
         <section className="panel media-box media-stack">
@@ -255,7 +272,7 @@ export function SearchPage({
               <b>{h.title}</b>
               <div className="tags">
               <Pill tone={h.online ? 'good' : 'neutral'}>
-                {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '原片在线' : '原片离线'}
+                {h.syncStatus === 'nas_only' ? '仅在极空间' : h.online ? '有本地来源' : '暂无法读取'}
               </Pill>
               {h.sources.map((source) => (
                 <Pill tone="info" key={source}>

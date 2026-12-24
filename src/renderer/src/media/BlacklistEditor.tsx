@@ -129,11 +129,11 @@ export function BlacklistEditor({
 
   return (
     <fieldset className="wide blacklist-editor" disabled={disabled}>
-      <legend>子目录黑名单</legend>
+      <legend>排除子目录（黑名单）</legend>
       <div className="media-row">
         <div className="inline">
           <Pill tone={value.length ? 'warn' : 'neutral'}>
-            {value.length ? `已屏蔽 ${value.length} 个子目录` : '未设置黑名单'}
+            {value.length ? `规则列表 · ${value.length} 个子目录` : '暂无规则'}
           </Pill>
         </div>
         <div className="buttons">
@@ -162,7 +162,7 @@ export function BlacklistEditor({
       </div>
 
       <small>
-        黑名单内的子目录不会被扫描、监听、读取、转写、分析高光或同步；仅在 Lcut 中屏蔽并移除库记录，不会删除磁盘或极空间上的原文件。
+        保存后立即隐藏此来源中命中的既有录像。其他可用副本、原文件及字幕、收藏和审阅稿会保留。
       </small>
 
       <div className="blacklist-add-row">
@@ -190,7 +190,7 @@ export function BlacklistEditor({
       {error && <small className="form-error">{error}</small>}
 
       {value.length > 0 && (
-        <div className="blacklist-tags" aria-label="已屏蔽子目录列表">
+        <div className="blacklist-tags" aria-label="待保存的子目录规则列表">
           {value.map((item) => (
             <span className="blacklist-chip" key={item}>
               <Ban size={12} />
@@ -241,7 +241,7 @@ export function BlacklistEditor({
                         {folder.name} ›
                       </button>
                       {ancestor ? (
-                        <small>已由上级 {ancestor} 屏蔽</small>
+                        <small>由上级规则 {ancestor} 覆盖</small>
                       ) : (
                         <button
                           type="button"

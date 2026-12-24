@@ -369,6 +369,7 @@ export function NasDirectories({
   groupId,
   refresh,
   openSettings,
+  exclusions,
   inline = false,
 }: {
   connections: Connection[]
@@ -377,6 +378,7 @@ export function NasDirectories({
   groupId?: number
   refresh: () => void
   openSettings?: () => void
+  exclusions?: (id: number) => void
   inline?: boolean
 }) {
   const [draft, set] = useState<NasInput<'nasDirSave'>>()
@@ -540,6 +542,7 @@ export function NasDirectories({
             >
               扫描极空间
             </button>
+            {exclusions && <button onClick={() => exclusions(d.id)}>排除子目录{d.excludedSubdirs.length ? '（' + d.excludedSubdirs.length + '）' : ''}</button>}
             <button onClick={() => edit(d)}>编辑目录</button>
             <button
               disabled={busy}
@@ -638,7 +641,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
   return (
     <section className="panel media-box settings-extra">
       <h2>极空间与同步</h2>
-      <div className="media-row">
+      <div className="media-row" id="settings-nas" tabIndex={-1}>
         <h3>极空间实例</h3>
         <button onClick={() => setConnection('new')}>添加实例</button>
       </div>
@@ -690,7 +693,7 @@ export function NasSettings({ jobs }: { jobs: Job[] }) {
         groups={groups}
         refresh={refresh}
       />
-      <div className="media-row">
+      <div className="media-row" id="settings-sync" tabIndex={-1}>
         <h3>同步规则</h3>
         <button disabled={!local.length || !overview.directories.length} onClick={() => rule()}>
           新建规则
@@ -853,7 +856,7 @@ export function ReplicaPanel({ id, revision }: { id: number; revision: string })
             {l.dirName} / {l.file}
           </span>
           <small>
-            {l.state === 'evicted'
+            {l.state === 'excluded' ? '已排除' : l.state === 'paused' ? '目录已停用' : l.state === 'evicted'
               ? '已释放'
               : l.state === 'present'
                 ? l.verifiedAt

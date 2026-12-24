@@ -1,7 +1,7 @@
 import { BatchEditor, DedupePanel, DirectoryPriorities, sizeLabel } from './Management'
 import type { LibraryFolder, LibraryGroup, RecordingSelection } from '../../../shared/ipc/management'
 import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, RotateCw, Film, ArrowUpRight, Search, PanelLeftOpen, Plus, Settings2, ChevronRight } from 'lucide-react'
-import { Segments, Pill, Empty, Drawer, notify } from '../ui'
+import { Segments, Pill, Empty, Drawer, FilterDetails, MoreActions, PageActions, notify } from '../ui'
 import { useEffect, useState } from 'react'
 import { NasDirectories, ReplicaPanel } from './Nas'
 import { BlacklistEditor } from './BlacklistEditor'
@@ -30,8 +30,50 @@ const syncNames: Record<SyncStatus, string> = {
   synced: '已同步极空间',
   nas_only: '仅在极空间',
 }
-function Directories({ rows, groups, groupId, refresh }: {
-  rows: Directory[]; groups: LibraryGroup[]; groupId?: number; refresh: () => void
+type ExclusionSource = (Directory | NasDir) & { sourceKind: 'local' | 'zspace' }
+
+function Exclusions({ sources, initial, close, saved }: {
+  sources: ExclusionSource[]; initial: { id?: number; path?: string }; close: () => void; saved: () => void
+}) {
+  const first = sources.find((source) => source.id === initial.id) ?? sources[0]
+  const [id, select] = useState<number | undefined>(first?.id)
+  const [draft, setDraft] = useState(() => [...new Set([...(first?.excludedSubdirs ?? []), ...(initial.path ? [initial.path] : [])])])
+  const { act, busy } = useActions()
+  const source = sources.find((item) => item.id === id)
+  const dirty = JSON.stringify(draft) !== JSON.stringify(source?.excludedSubdirs ?? [])
+  function discard() { return !dirty || window.confirm('放弃尚未保存的排除规则？') }
+  return <Drawer title="排除子目录" close={() => { if (!busy && discard()) close() }}>
+    <div className="media-stack exclusion-panel">
+      <label>录像来源 <select value={id ?? ''} disabled={busy || !sources.length} onChange={(event) => {
+        if (!discard()) return
+        const next = sources.find((item) => item.id === Number(event.target.value))
+        select(next?.id)
+        setDraft(next?.excludedSubdirs ?? [])
+      }}>
+        {sources.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.sourceKind === 'local' ? '本地' : '极空间'}</option>)}
+      </select></label>
+      {source ? <>
+        <code className="path-line">{source.path}</code>
+        <div className="inline"><Pill>已生效 {source.excludedSubdirs.length} 条</Pill>{dirty && <Pill tone="warn">有未保存的修改</Pill>}
+          {!source.enabled && <Pill>目录已停用</Pill>}</div>
+        <BlacklistEditor key={source.id} kind={source.sourceKind} directoryId={source.id}
+          localPath={source.sourceKind === 'local' ? source.path : undefined}
+          value={draft} onChange={setDraft} disabled={busy} />
+        <PageActions><button onClick={() => { if (discard()) close() }}>关闭</button>
+          <button className="primary" disabled={!dirty || busy} onClick={() => void act(async () => {
+            const next = await media('setDirectoryExcludedSubdirs', { id: source.id, excludedSubdirs: draft })
+            notify(next.excludedSubdirs.length
+              ? '排除规则已保存 · 当前隐藏 ' + next.removedRecordings + ' 条无其他来源的录像'
+              : '已恢复此来源的所有子目录，启用中的目录将重新检查', 'good')
+            saved()
+            close()
+          })}>保存并应用</button></PageActions>
+      </> : <p>请先在录像目录管理添加来源。</p>}
+    </div>
+  </Drawer>
+}
+function Directories({ rows, groups, groupId, refresh, exclusions }: {
+  rows: Directory[]; groups: LibraryGroup[]; groupId?: number; refresh: () => void; exclusions: (id: number) => void
 }) {
   const [draft, set] = useState<Params<'saveDirectory'>>(),
     { act, busy, setNotice } = useActions()
@@ -58,6 +100,8 @@ function Directories({ rows, groups, groupId, refresh }: {
             >
               扫描
             </button>
+            <button onClick={() => exclusions(d.id)}>排除子目录{d.excludedSubdirs.length ? '（' + d.excludedSubdirs.length + '）' : ''}</button>
+            <MoreActions>
             <button onClick={() => set({ ...d, groupId: d.groupId ?? undefined })}>编辑</button>
             <button
               disabled={busy}
@@ -85,6 +129,7 @@ function Directories({ rows, groups, groupId, refresh }: {
             >
               移除
             </button>
+            </MoreActions>
           </div>
         </div>
       ))}
@@ -432,6 +477,7 @@ function Detail({
     </Drawer>
   )
 }
+let lastLibraryQuery: Params<'recordings'> = { offset: 0 }
 export function LibraryPage({
   jobs,
   viewClip,
@@ -458,6 +504,8 @@ export function LibraryPage({
     return saved === 'list' || saved === 'small' ? saved : 'grid'
   })
   const [manage, setManage] = useState(false)
+  const [exclude, setExclude] = useState<{ id?: number; path?: string }>()
+  const [issues, setIssues] = useState<Awaited<ReturnType<typeof window.lcut.media<'libraryIssues'>>>>()
   const [groups, setGroups] = useState<LibraryGroup[]>()
   const [total, setTotal] = useState(0)
   const [groupKey, setGroupKey] = useState(() => localStorage.getItem('lcut.libraryGroup') ?? '')
@@ -478,12 +526,13 @@ export function LibraryPage({
     })
   }
   const { act, busy } = useActions()
-  const [query, set] = useState<Params<'recordings'>>({ offset: 0 }),
+  const [query, set] = useState<Params<'recordings'>>(lastLibraryQuery),
     [error, fail] = useState('')
   const group = groupKey === 'all' ? undefined : groups?.find(({ id }) => String(id) === groupKey) ?? groups?.[0]
   const groupId = group?.id
   const scopeReady = groups !== undefined
   const revision = changedJobs(jobs, ['scan', 'asr', 'sync', 'pull', 'ai_summary'])
+  useEffect(() => { lastLibraryQuery = query }, [query])
   const liveAsr = new Map<number, Job>()
   for (const job of jobs) if (job.type === 'asr' && job.recordingId !== null && job.status === 'running')
     liveAsr.set(job.recordingId, job)
@@ -517,7 +566,15 @@ export function LibraryPage({
     if (!scopeReady) return
     let live = true
     media('recordings', { ...query, groupId }).then(
-      (next) => { if (live) { setRows(next); fail('') } },
+      (next) => {
+        if (!live) return
+        if (!next.length && query.offset) {
+          set((old) => ({ ...old, offset: Math.max(0, (old.offset ?? 0) - 50) }))
+          return
+        }
+        setRows(next)
+        fail('')
+      },
       (error) => { if (live) fail(String(error)) },
     )
     return () => { live = false }
@@ -538,36 +595,32 @@ export function LibraryPage({
     (d) => d.enabled && (!query.directoryId || d.id === query.directoryId),
   )
   const refreshDirs = () => bump((n) => n + 1)
-  const blacklistFolder = (folder: LibraryFolder) => {
-    const dir = [...dirs, ...remote].find((item) => item.id === folder.directoryId)
-    if (!dir) return
-    if (
-      !window.confirm(
-        `将子目录「${folder.folderPath}」加入「${folder.directoryName}」的黑名单？\n该子目录内的录像将从 Lcut 列表、字幕搜索、高光与待办任务中移除，磁盘或极空间上的原文件不会被删除。后续可在录像目录管理中恢复。`,
-      )
-    )
-      return
-    void act(async () => {
-      const next = [...dir.excludedSubdirs, folder.folderPath]
-      const result = await media('setDirectoryExcludedSubdirs', { id: dir.id, excludedSubdirs: next })
-      if (
-        query.directoryId === folder.directoryId &&
-        query.folderPath &&
-        (query.folderPath.toLowerCase() === folder.folderPath.toLowerCase() ||
-          query.folderPath.toLowerCase().startsWith(folder.folderPath.toLowerCase() + '/'))
-      ) {
-        changeFolder({ directoryId: folder.directoryId, folderPath: '' })
-      }
-      refreshDirs()
-      notify(
-        result.removedRecordings > 0
-          ? `已屏蔽子目录「${folder.folderPath}」，移出 ${result.removedRecordings} 条库记录`
-          : `已屏蔽子目录「${folder.folderPath}」`,
-        'good',
-      )
-    })
-  }
+  const sources: ExclusionSource[] = [
+    ...dirs.map((dir) => ({ ...dir, sourceKind: 'local' as const })),
+    ...remote.map((dir) => ({ ...dir, sourceKind: 'zspace' as const })),
+  ]
+  const excludedCount = sources.reduce((sum, dir) => sum + dir.excludedSubdirs.length, 0)
+  useEffect(() => {
+    if (!query.directoryId || !query.folderPath || folders.some((dir) =>
+      dir.directoryId === query.directoryId && dir.folderPath.toLowerCase() === query.folderPath?.toLowerCase())) return
+    if (!folders.some((dir) => dir.directoryId === query.directoryId)) return
+    set((old) => ({ ...old, offset: 0, folderPath: '' }))
+  }, [folders, query.directoryId, query.folderPath])
   useEffect(() => window.lcut.onRecordings(() => bump((n) => n + 1)), [])
+  useEffect(() => {
+    const ids = [...new Set([...chosen.map(({ id }) => id), ...(selected ? [selected.id] : [])])]
+    if (!ids.length) return
+    let live = true
+    void media('libraryVisibleIds', ids).then((visible) => {
+      if (!live || visible.length === ids.length) return
+      const remaining = new Set(visible)
+      const checked = new Set(ids)
+      choose((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !checked.has(+key) || remaining.has(+key))))
+      if (selected && !remaining.has(selected.id)) select(undefined)
+      notify('已移除无可用来源的选择')
+    }, (error) => notify(String(error), 'bad'))
+    return () => { live = false }
+  }, [rev])
   const update = (v: Partial<typeof query>) => set((old) => ({ ...old, offset: 0, ...v }))
   const changeFolder = ({ directoryId, folderPath }: FolderSelection) => {
     choose({})
@@ -594,10 +647,16 @@ export function LibraryPage({
           <button type="button" disabled={busy || !scopeReady} aria-current={scopeReady && groupId === undefined ? 'page' : undefined}
             onClick={() => { if (groupId !== undefined) changeGroup('all') }}>全部 <span className="count">{total}</span></button>
         </nav>
-        <div className="buttons">
-          <button type="button" onClick={() => setGroupEditor('new')}><Plus size={15} /> 新建分组</button>
-          <button type="button" onClick={() => setGroupEditor('manage')}><Settings2 size={15} /> 分组管理</button>
-        </div>
+        <PageActions>
+          <button onClick={() => setManage(true)}><FolderOpen size={16} /> 录像目录管理</button>
+          <button onClick={() => setExclude({ id: query.directoryId })}>排除子目录{excludedCount ? '（' + excludedCount + '）' : ''}</button>
+          <MoreActions>
+            <button type="button" onClick={() => setGroupEditor('new')}><Plus size={15} /> 新建分组</button>
+            <button type="button" onClick={() => setGroupEditor('manage')}><Settings2 size={15} /> 分组管理</button>
+            <button onClick={() => setDedupe(true)}>去重清理</button>
+            <button onClick={() => void act(async () => setIssues(await media('libraryIssues', undefined)))}>失效来源</button>
+          </MoreActions>
+        </PageActions>
       </div>
       {groupEditor && <GroupManager groups={groups ?? []} create={groupEditor === 'new'}
         close={() => setGroupEditor(undefined)} refresh={(created, deleted) => {
@@ -608,19 +667,13 @@ export function LibraryPage({
         }} />}
       <div className="collection-bar">
         <div className="inline">
-          <Film size={17} />
-          <h2>{group?.name ?? '全部录像'}</h2>
+          <small>当前页</small>
           <span className="count">
             {rows.length}
             {rows.length === 50 ? '＋' : ''}
           </span>
         </div>
         <div className="buttons">
-          <button onClick={() => setDedupe(true)}>去重清理</button>
-          <button onClick={() => setManage(true)}>
-            <FolderOpen />
-            录像目录管理
-          </button>
           <button
             className="primary"
             disabled={busy || !enabled}
@@ -670,7 +723,7 @@ export function LibraryPage({
           {directoryTab === 'priority' ? (
             <DirectoryPriorities />
           ) : directoryTab === 'local' ? (
-            <Directories rows={dirs} groups={groups ?? []} groupId={groupId}
+            <Directories rows={dirs} groups={groups ?? []} groupId={groupId} exclusions={(id) => setExclude({ id })}
               refresh={() => { changeFolder({}); refreshDirs() }} />
           ) : (
             <NasDirectories
@@ -679,6 +732,7 @@ export function LibraryPage({
               directories={remote}
               groups={groups ?? []}
               groupId={groupId}
+              exclusions={(id) => setExclude({ id })}
               refresh={() => { changeFolder({}); refreshDirs() }}
               openSettings={() => {
                 setManage(false)
@@ -688,6 +742,16 @@ export function LibraryPage({
           )}
         </Drawer>
       )}
+      {exclude && <Exclusions sources={sources} initial={exclude} close={() => setExclude(undefined)} saved={refreshDirs} />}
+      {issues && <Drawer title="失效来源" close={() => setIssues(undefined)}>
+        <div className="media-stack">
+          <p>{issues.total ? '有 ' + issues.total + ' 条录像暂不可用，已保留原有创作记录。' : '暂无失效来源。'}</p>
+          <PageActions><button onClick={() => { setIssues(undefined); setManage(true) }}>检查录像目录</button>
+            <button onClick={() => { setIssues(undefined); setExclude({}) }}>查看排除规则</button></PageActions>
+          {issues.recordings.map(({ title, reason }, index) => <div className="media-row" key={index}><b>{title}</b><small>{reason}</small></div>)}
+          {issues.total > issues.recordings.length && <small>显示最近 {issues.recordings.length} 条</small>}
+        </div>
+      </Drawer>}
       <div className="media-filters library-filters">
         <label className="search-input">
           <Search size={16} />
@@ -722,6 +786,8 @@ export function LibraryPage({
             ))}
           </optgroup>
         </select>
+        <FilterDetails count={[query.streamer, query.storage, query.status].filter(Boolean).length}
+          clear={() => update({ streamer: undefined, storage: undefined, status: undefined })}>
         <input
           aria-label="主播"
           placeholder="主播"
@@ -752,6 +818,7 @@ export function LibraryPage({
             </option>
           ))}
         </select>
+        </FilterDetails>
         <Segments
           label="录像视图"
           value={view}
@@ -769,7 +836,7 @@ export function LibraryPage({
       <div className={'library-layout' + (collapsed ? ' is-collapsed' : '')}>
       {!collapsed && <LibraryFolders key={groupId ?? 'all'} folders={folders} selection={query}
         choose={changeFolder} collapse={() => setCollapsed(true)} subtotal={query.includeSubfolders !== false}
-        onBlacklist={blacklistFolder} />}
+        onBlacklist={(folder) => setExclude({ id: folder.directoryId, path: folder.folderPath })} />}
       <div className="library-results media-stack">
       <div className="library-location-bar">
         {collapsed && <button type="button" onClick={() => setCollapsed(false)}><PanelLeftOpen size={15} /> 文件夹</button>}

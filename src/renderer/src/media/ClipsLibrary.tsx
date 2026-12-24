@@ -2,7 +2,7 @@ import { Search, FolderOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import { activeDuration, type Favorite, type LibraryAsset, type ClipFilter, type ManagedClip } from '../../../shared/ipc/clips'
-import { Empty, Pill, Segments, notify } from '../ui'
+import { Empty, MoreActions, Pill, Segments, notify } from '../ui'
 import { changedJobs, media, time, useActions } from './common'
 import { GroupSelect, FeedProgress } from './FeedControls'
 import type { ReviewPanel } from './ClipReviewPage'
@@ -25,12 +25,14 @@ function AssetPreview({ url }: { url: string }) {
 type Props = { jobs: Job[]; initialRecording?: number; publish: (id: number) => void;
   viewClip: (id: number, start: number, end?: number, range?: Favorite) => void;
   review: (id: number, panel: ReviewPanel) => void; choose: () => void }
+let lastTab: 'drafts' | 'favorites' | 'assets' = 'drafts'
+let lastFilter: ClipFilter = {}
 
 export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review, choose }: Props) {
-  const [tab, setTab] = useState<'drafts' | 'favorites' | 'assets'>('drafts')
+  const [tab, setTab] = useState(lastTab)
   const [drafts, setDrafts] = useState<ManagedClip[]>([])
   const [favorites, setFavorites] = useState<Favorite[]>([])
-  const [filter, setFilter] = useState<ClipFilter>({ recordingId: initialRecording })
+  const [filter, setFilter] = useState<ClipFilter>({ ...lastFilter, recordingId: initialRecording ?? lastFilter.recordingId })
   const [items, setItems] = useState<LibraryAsset[]>([])
   const [preview, setPreview] = useState<{ id: number; url: string }>()
   const [version, refresh] = useState(0)
@@ -39,10 +41,17 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review
   const [records, setRecords] = useState<{ id: number; title: string }[]>([])
   const { busy, act } = useActions()
   const revision = changedJobs(jobs, ['extract'])
+  useEffect(() => { lastTab = tab }, [tab])
+  useEffect(() => { lastFilter = filter }, [filter])
+  useEffect(() => window.lcut.onRecordings(() => refresh((n) => n + 1)), [])
   useEffect(() => {
     if (tab !== 'assets') return
     let live = true
-    void media('allClips', filter).then((rows) => { if (live) setItems(rows) }, (e) => notify(String(e), 'bad'))
+    void media('allClips', filter).then((rows) => {
+      if (!live) return
+      setItems(rows)
+      setPreview((old) => old && rows.some(({ id }) => id === old.id) ? old : undefined)
+    }, (e) => notify(String(e), 'bad'))
     return () => { live = false }
   }, [filter, revision, version, tab])
   useEffect(() => {
@@ -59,7 +68,7 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review
     void media('recordings', { keyword: keyword.trim() || undefined, groupId: filter.groupId }).then(
       (rows) => { if (live) setRecords(rows) }, (e) => notify(String(e), 'bad'))
     return () => { live = false }
-  }, [keyword, picking, filter.groupId])
+  }, [keyword, picking, filter.groupId, version])
   const attach = (recordingId: number, clipId?: number) => void act(async () => {
     if (await media('attachClip', { recordingId, clipId })) {
       refresh((n) => n + 1)
@@ -116,7 +125,7 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review
     {!items.length && <div className="panel"><Empty icon={<FolderOpen />} title="暂无成片与片段" /></div>}
     {items.map((a) => <article key={a.id} className="panel media-box feed-card">
       <div className="feed-card-head"><h3>{a.title}</h3><Pill tone="info">{a.source === 'standalone' ? '独立成片' : a.source === 'external_refined' ? '外部精剪' : a.mode === 'accurate' ? '精确提取' : '无损快剪'}</Pill>
-        <Pill>{time(a.durationMs)}</Pill>{!a.exists && <Pill tone="bad">文件离线</Pill>}</div>
+        <Pill>{time(a.durationMs)}</Pill>{a.recordingId && !a.sourceAvailable && <Pill tone="warn">原录像不可用 · 成片可用</Pill>}</div>
       <small className="feed-card-meta">{[a.groupName, a.recordingTitle ?? '未关联录像', a.startMs !== null && a.endMs !== null ? time(a.startMs) + ' – ' + time(a.endMs) : '整部成片'].filter(Boolean).join(' · ')}</small>
       <code className="path-line">{a.path}</code>
       {preview?.id === a.id && <div className="asset-preview"><AssetPreview key={preview.url} url={preview.url} /></div>}
@@ -125,7 +134,8 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review
           preview?.id === a.id ? undefined : { id: a.id, url: await media('assetPlayback', a.id) }))}>{preview?.id === a.id ? '收起预览' : '播放预览'}</button>
         <button className="sm" disabled={!a.exists} onClick={() => publish(a.id)}>去发布</button>
         <button className="sm" disabled={busy} onClick={() => promote({ assetId: a.id })}>存为待编辑片段</button>
-        {a.recordingId && <><button className="sm" onClick={() => viewClip(a.recordingId!, a.startMs ?? 0, a.endMs ?? undefined)}>原录像</button>
+        <MoreActions>
+        {a.recordingId && a.sourceAvailable && <><button className="sm" onClick={() => viewClip(a.recordingId!, a.startMs ?? 0, a.endMs ?? undefined)}>原录像</button>
           <button className="sm" disabled={busy} onClick={() => attach(a.recordingId!, a.clipId ?? undefined)}>回挂精剪成片</button></>}
         {(['reveal','open','copy','remove'] as const).map((action,i) => <button key={action} disabled={busy}
           className={'sm ' + (action === 'remove' ? 'danger' : 'ghost')} onClick={() => void act(async () => {
@@ -133,6 +143,7 @@ export function ClipsLibrary({ jobs, initialRecording, publish, viewClip, review
             await media('assetAction', { id: a.id, action })
             if (action === 'remove') refresh((n) => n + 1)
           })}>{['打开目录','外部软件打开','复制路径','删除记录'][i]}</button>)}
+        </MoreActions>
       </div>
     </article>)}
   </div>

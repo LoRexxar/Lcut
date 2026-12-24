@@ -978,3 +978,24 @@ main {
 .settings .row > div:last-child { flex: none; }
 .settings .row :is(code,small), .task :is(code,p), .engine-row :is(code,small) { overflow-wrap: anywhere; }
 .settings .row { gap: 16px; align-items: center; }
+.page-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.heading { gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+.heading > div:first-child { flex: 1; min-width: min(100%, 220px); }
+.actions-menu { position: fixed; inset: auto; top: min(var(--menu-top), calc(100dvh - 268px)); right: var(--menu-right);
+  margin: 0; width: max-content; min-width: 130px; max-width: min(320px, calc(100vw - 22px));
+  padding: 5px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); background: var(--paper);
+  box-shadow: 0 10px 22px #0003; }
+.actions-menu:popover-open { display: grid; gap: 3px; }
+.actions-menu button { width: 100%; justify-content: flex-start; text-align: left; background: transparent; box-shadow: none; }
+.filter-details { min-width: 0; }
+.filter-details summary { display: flex; width: fit-content; align-items: center; gap: 6px; cursor: pointer;
+  border-radius: 7px; min-height: var(--control-height, 34px); padding-inline: 8px; }
+.filter-details summary::before { content: '▸'; }
+.filter-details[open] { flex: 1 0 100%; }
+.filter-details[open] summary::before { content: '▾'; }
+.filter-details-fields { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0 2px; }
+.filter-details-fields :is(label, input, select) { min-width: 0; max-width: 100%; }
+:is(button, summary, input, select, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-find { display: grid; gap: 6px; }
+.settings-find input { width: 100%; min-width: 0; }
+.settings-body [id^='settings-'] { scroll-margin-top: 12px; }

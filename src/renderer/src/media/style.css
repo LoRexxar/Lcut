@@ -1001,9 +1001,11 @@ legend {
 .transport-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; }
 .transport-actions .buttons { flex-wrap: nowrap; }
 .transport-edit { padding-left: 9px; border-left: 1px solid var(--line); }
-.library-filters { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(106px, .41fr) minmax(100px, .35fr) minmax(116px, .41fr) minmax(110px, .4fr) auto; }
-.library-filters > *, .library-filters .search-input, .library-filters input[aria-label="主播"] { width: 100%; max-width: none; }
-.library-filters .segments { width: auto; margin-left: 0; white-space: nowrap; flex-wrap: nowrap; }
+.library-filters { display: flex; flex-wrap: wrap; }
+.library-filters .search-input { flex: 1 1 240px; min-width: 0; }
+.library-filters > select { flex: 0 1 185px; min-width: 0; }
+.library-filters .filter-details[open] { order: 1; }
+.library-filters .segments { flex: 0 0 auto; width: max-content; max-width: 100%; white-space: nowrap; }
 .library-selection.media-row { padding: 0; min-height: 0; }
 .library-group-bar, .library-location-bar {
   display: flex;
@@ -1068,6 +1070,8 @@ legend {
 .recordings.small footer .ghost { margin-right: auto; }
 .clip-fields.media-form { grid-template-columns: minmax(0, 1fr) 106px 106px auto; gap: 10px; align-items: end; }
 .search-form > .search-input { min-width: 0; }
+.search-form > .filter-details { grid-column: 1/-1; }
+.clip-empty-actions { flex-wrap: wrap; padding: 6px; }
 .search-form .search-input input { width: 100%; }
 .search-form .segments { flex-wrap: nowrap; }
 .preview-context { display: flex; flex-direction: column; align-items: start; }
@@ -1116,7 +1120,7 @@ legend {
 @media (max-width: 1000px) {
   .library-filters { display: flex; flex-wrap: wrap; }
   .library-filters > :is(input,select) { flex: 1 1 90px; width: auto; }
-  .library-filters .search-input { flex: 1 1 220px; min-width: 220px; }
+  .library-filters .search-input { flex: 1 1 220px; min-width: 0; }
   .library-filters .segments { margin-left: auto; }
 }
 @media (max-width: 800px) {
@@ -1224,6 +1228,9 @@ legend {
 }
 .library-folder-row:is(:hover, :focus-within) .library-folder-block,
 .library-folder-block:focus-visible { opacity: 1; }
+.library-folder-row .library-folder-block { opacity: .86; }
+.exclusion-panel > label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.exclusion-panel .path-line { display: block; overflow-wrap: anywhere; }
 .library-folder-block:hover { color: var(--bad); }
 
 .blacklist-editor {

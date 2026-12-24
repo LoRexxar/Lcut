@@ -38,7 +38,7 @@ import { SearchPage } from './media/Search'
 import { AsrQueue } from './media/AsrQueue'
 import type { Interval } from '../../shared/ipc/clips'
 import { Clips, ClipPreferences } from './media/Clips'
-import { notify, Pill, Segments, Toasts } from './ui'
+import { notify, PageActions, Pill, Segments, Toasts } from './ui'
 import { ClipsLibrary } from './media/ClipsLibrary'
 import { ClipReviewPage, type ReviewPanel } from './media/ClipReviewPage'
 import { HighlightsPage } from './media/HighlightsPage'
@@ -66,6 +66,19 @@ const categories = [
   ['AI 与自动化', Sparkles],
 ] as const
 const api = window.lcut
+const settingLinks = [
+  ['工作台偏好与诊断', '常规与存储', 'settings-general', '数据目录 托盘 播放 日志'],
+  ['软件更新', '常规与存储', 'app-update', '版本 安装'],
+  ['片段导出与精剪', '常规与存储', 'settings-extract', '输出 字幕 本地音乐 曲库'],
+  ['转写引擎优先级', '语音转写与检索', 'settings-transcribe', '语音 识别 热词'],
+  ['离线语音模型', '语音转写与检索', 'settings-offline', '本地 SenseVoice'],
+  ['极空间实例', '极空间与同步', 'settings-nas', 'NAS 连接 目录'],
+  ['同步规则', '极空间与同步', 'settings-sync', '备份 缓存'],
+  ['模型与视觉复核', 'AI 与自动化', 'settings-models', '主对话 后台 九宫格'],
+  ['服务授权', 'AI 与自动化', 'provider-access', '登录 API 密钥'],
+  ['高光策略', 'AI 与自动化', 'settings-highlights', '技能 Skill'],
+  ['目录自动化', 'AI 与自动化', 'settings-automation', '自动高光 自动转写 分组'],
+] as const
 const nav = [
   ['系统状态概览', LayoutDashboard],
   ['录像库', Clapperboard],
@@ -347,9 +360,26 @@ function App() {
     content.current?.scrollTo(0, 0)
   }, [page])
   const [clip, setClip] = useState<{ id: number; ms: number; endMs?: number; range?: Interval; edit?: boolean; visit: number }>()
+  useEffect(() => api.onRecordings(() => {
+    if (clip) void api.media('libraryAvailable', { recordingId: clip.id }).then((available) => {
+      if (!available) {
+        setClip((current) => current === clip ? undefined : current)
+        if (page === '片段提取') notify('原片当前无可用来源，已停止预览')
+      }
+    }).catch(() => {})
+    if (review) void api.media('libraryAvailable', { draftId: review.id }).then((available) => {
+      if (!available) {
+        setReview((current) => current === review ? undefined : current)
+        notify('审阅素材当前不可用，已返回片段管理')
+      }
+    }).catch(() => {})
+  }), [clip, review, page])
   function viewClip(id: number, ms = 0, endMs?: number, range?: Interval, edit = false) {
-    setClip((previous) => ({ id, ms, endMs, range, edit, visit: (previous?.visit ?? 0) + 1 }))
-    setPage('片段提取')
+    void api.media('libraryAvailable', { recordingId: id }).then((available) => {
+      if (!available) { notify('原录像当前没有可用来源，请检查目录或排除规则'); return }
+      setClip((previous) => ({ id, ms, endMs, range, edit, visit: (previous?.visit ?? 0) + 1 }))
+      setPage('片段提取')
+    }, (error) => notify(String(error), 'bad'))
   }
   const [info, setInfo] = useState<Overview>()
   const [loadingOverview, setLoadingOverview] = useState(true)
@@ -360,6 +390,23 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [dark, setDark] = useState(document.documentElement.dataset.theme === 'dark')
   const [category, setCategory] = useState<string>('常规与存储')
+  const [settingQuery, setSettingQuery] = useState('')
+  const [settingTarget, setSettingTarget] = useState<{ id: string }>()
+  const settingMatches = settingLinks.filter((item) => item.join(' ').toLowerCase().includes(settingQuery.trim().toLowerCase()))
+  useLayoutEffect(() => {
+    if (page !== '设置' || !settingTarget) return
+    const findSection = () => {
+      const element = document.getElementById(settingTarget.id)
+      if (!element) return false
+      element.scrollIntoView({ block: 'start' })
+      element.focus({ preventScroll: true })
+      return true
+    }
+    if (findSection() || !content.current) return
+    const watch = new MutationObserver(() => { if (findSection()) watch.disconnect() })
+    watch.observe(content.current, { childList: true, subtree: true })
+    return () => watch.disconnect()
+  }, [page, category, settingTarget])
   const [authVisit, setAuthVisit] = useState(0)
   const openProviderAccess = () => {
     setCategory('AI 与自动化')
@@ -532,6 +579,9 @@ function App() {
               )}
               {page === '任务中心' && <p>查看后台任务的进度、重试次数与执行结果。</p>}
             </div>
+            {(page === '系统状态概览' || page === '任务中心') && <PageActions>
+              <button onClick={() => void action(() => api.openDiagnostics())}>打开诊断日志</button>
+            </PageActions>}
           </div>}
 
           {page === '系统状态概览' &&
@@ -605,11 +655,18 @@ function App() {
           {page === '设置' && (
             <div className="settings-layout">
               <nav className="settings-nav" aria-label="设置分类">
+                <label className="settings-find">查找设置 <input value={settingQuery}
+                  placeholder="如热词、同步、导出" onChange={(event) => setSettingQuery(event.target.value)} /></label>
+                {!!settingQuery.trim() && <div className="settings-matches">
+                  {settingMatches.map(([label, target, id]) =>
+                    <button key={id} type="button" onClick={() => { setCategory(target); setSettingTarget({ id }) }}>{label}</button>)}
+                  {!settingMatches.length && <small>没有匹配设置</small>}
+                </div>}
                 {categories.map(([n, I]) => (
                   <button
                     key={n}
                     aria-current={category === n ? 'page' : undefined}
-                    onClick={() => setCategory(n)}
+                    onClick={() => { setCategory(n); setSettingTarget(undefined); content.current?.scrollTo(0, 0) }}
                   >
                     <I size={16} />
                     {n}
@@ -618,7 +675,7 @@ function App() {
               </nav>
               <div className="settings-body">
                 {category === '常规与存储' && settings && (
-                  <section className="panel settings">
+                  <section className="panel settings" id="settings-general" tabIndex={-1}>
                     <header>
                       <SlidersHorizontal size={18} />
                       <h2>工作台偏好</h2>
@@ -688,7 +745,7 @@ function App() {
                 {category === '常规与存储' && (
                   <UpdatePanel api={api} state={update} settings={settings} onSave={setSettings} />
                 )}
-                {category === '常规与存储' && <ClipPreferences />}
+                {category === '常规与存储' && <div id="settings-extract" tabIndex={-1}><ClipPreferences /></div>}
                 {category === 'AI 与自动化' && <AgentPreferences />}
                 {category === '极空间与同步' && <NasSettings jobs={jobs} />}
               </div>
@@ -713,7 +770,7 @@ function App() {
           )}
           {page === 'AI 高光' && <HighlightsPage jobs={jobs} playClip={(id, range) => viewClip(id, range.startMs, range.endMs, range)}
             editClip={(id, range) => void action(async () => openReview((await api.media('clipDraftSave', { recordingId: id, range })).id, 'captions'))}
-            viewAssets={() => viewAssets()} />}
+            viewAssets={() => viewAssets()} choose={() => setPage('录像库')} />}
           {page === '片段管理' && (review ? <ClipReviewPage key={review.id} id={review.id} panel={review.panel}
             navigate={(panel) => openReview(review.id, panel)} close={() => setReview(undefined)} />
             : <ClipsLibrary jobs={jobs} viewClip={viewClip} initialRecording={assetRecording} review={openReview}

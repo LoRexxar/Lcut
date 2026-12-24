@@ -1,6 +1,6 @@
 import { AudioWaveformPanel, useAudioPreview } from './AudioWaveformPanel'
 import { cueRange, Transcript } from './ClipTranscript'
-import { Segments, Pill } from '../ui'
+import { Segments, Pill, notify } from '../ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { Cue } from '../../../shared/ipc/media'
@@ -344,6 +344,11 @@ export function Clips({
                   ]}
                 />
                 {side === '字幕' ? (<>
+                  {!cues.length && <div className="media-row clip-empty-actions">
+                    <small>添加字幕后可按台词定位、选段。</small>
+                    <button onClick={() => void act(async () => { await media('asr', { id: recordingId }); notify('已安排转写') })}>开始转写</button>
+                    <button onClick={() => void act(async () => { await media('importSubs', recordingId) })}>导入字幕</button>
+                  </div>}
                   <Transcript
                     key={selectionEpoch + ':' + (waveRange ? `${waveRange.startMs}:${waveRange.endMs}` : 'all')}
                     cues={visibleCues} preselect={preselect} play={(range) => playRange(range, true)}
