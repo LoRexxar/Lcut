@@ -28,6 +28,7 @@ import { HighlightSkillPreferences } from './HighlightSkills'
 export function AgentPreferences() {
   const modelCatalog = useModelCatalog()
   const review = modelCatalog.catalog?.highlightReview
+  const highlightThinking = modelCatalog.catalog?.highlightThinking ?? 'off'
   const { act, busy } = useActions()
   return (
     <div className="media-stack">
@@ -37,17 +38,40 @@ export function AgentPreferences() {
           <ModelPicker role="chat" label="主对话模型" {...modelCatalog} />
           <ModelPicker role="background" label="后台摘要模型" {...modelCatalog} />
         </div>
-        <label className="agent-visual-review">
-          <input type="checkbox" role="switch" checked={review?.enabled ?? true} disabled={busy || !review}
-            onChange={(event) => {
-              const enabled = event.target.checked
-              void act(async () => {
-                await media('setVisualHighlightReview', enabled)
-                await modelCatalog.reload()
-              })
-            }} />
-          VLM 九宫格画面复核
-        </label>
+        <div className="media-row">
+          <label className="agent-visual-review">
+            <input type="checkbox" role="switch" checked={review?.enabled ?? true} disabled={busy || !review}
+              onChange={(event) => {
+                const enabled = event.target.checked
+                void act(async () => {
+                  await media('setVisualHighlightReview', enabled)
+                  await modelCatalog.reload()
+                })
+              }} />
+            VLM 九宫格画面复核
+          </label>
+          <label className="buttons">
+            <small>高光分析思考档位</small>
+            <select
+              aria-label="高光分析思考档位"
+              value={highlightThinking}
+              disabled={busy || !modelCatalog.catalog}
+              onChange={(event) => {
+                const level = event.target.value as 'off' | 'low' | 'medium' | 'high'
+                void act(async () => {
+                  await media('setHighlightThinking', level)
+                  await modelCatalog.reload()
+                })
+              }}
+            >
+              <option value="off">关闭（推荐，更快更稳）</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+        </div>
+        {highlightThinking !== 'off' && <small role="status">提示：部分推理模型仅支持开启/关闭思考，low/medium 也会以完整思考运行，可能显著拉长高光分析耗时。</small>}
         {review && <small role="status">{!review.enabled ? '已关闭 · 使用多阶段文本与韵律终审'
           : review.model ? '已就绪 · 使用 ' + review.model.provider + '/' + review.model.id + ' 抽帧复核候选高光'
             : '当前模型未就绪或暂不支持图像输入，将使用多阶段文本与韵律终审'}</small>}

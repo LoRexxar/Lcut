@@ -15,7 +15,7 @@ export type ReviewedCut = {
   turn?: number
   sheet?: NonNullable<Awaited<ReturnType<typeof makeContactSheet>>> | null
 }
-const id = z.number().int().positive()
+const id = z.coerce.number().int().positive()
 const detail = z.string().trim().min(1).max(360)
 const range = z.strictObject({ part: id, from: id, to: id })
 const proof = z.union([z.strictObject({ part: id, cue: id, quote: detail }), z.strictObject({ frame: id })])
@@ -112,8 +112,12 @@ export async function reviewAudience(cuts: ReviewedCut[],
     }))
     signal.throwIfAborted()
     const schema = results.refine((data) => data.clips.length === batch.length &&
-      new Set(data.clips.map(({ clip }) => clip)).size === batch.length && data.clips.every(({ clip }) => !!batch[clip - 1]))
-    const parsed = schema.safeParse(await ask(prompt, { clips }, images, checked(schema, '观众盲审')))
+      new Set(data.clips.map(({ clip }) => clip)).size === batch.length && data.clips.every(({ clip }) => !!batch[clip - 1]),
+      'clip 编号必须与输入片段一一对应')
+    const clipIds = batch.map((_, idx) => idx + 1).join(', ')
+    const parsed = schema.safeParse(await ask(prompt, { clips }, images, checked(schema, '观众盲审', undefined, {
+      hint: () => `上一轮盲审结果格式无效。必须返回 {"clips":[...]}，且覆盖全部 clip 编号 [${clipIds}]（各出现一次），每条 action 为 keep 或 reject。`,
+    })))
     signal.throwIfAborted()
     if (!parsed.success) throw new HighlightStageError('观众盲审', '响应格式无效，已保留原有高光')
     for (const decision of parsed.data.clips) {

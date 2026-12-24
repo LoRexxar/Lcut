@@ -65,11 +65,11 @@ const editorAnswer = z.discriminatedUnion('action', [
 ])
 const reviewAnswer = z.object({
   verdict: z.enum(['keep', 'revise', 'reject']),
-  score: z.number().min(0).max(100),
+  score: z.coerce.number().min(0).max(100),
   reason: z.string().trim().min(1).max(2400),
   proof: storyProof.optional(),
   checks: z.object({ opening: z.boolean(), payoff: z.boolean(), continuity: z.boolean(), title: z.boolean() }),
-  changes: z.array(z.string().max(400)).max(8),
+  changes: z.array(z.string().max(400)).max(8).default([]),
   repairEvidence: z.array(reference).max(8).default([]),
   outsideDisposition: z.array(z.object({ id: z.coerce.number().int().positive(), verdict: z.enum(['unrelated', 'repeated', 'required']),
     reason: z.string().trim().min(5).max(300) })).max(16).default([]),
@@ -258,7 +258,9 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
         })),
         cues: brief(view([...evidence.values(), ...repairCues]).sort((a, b) => a.startMs - b.startMs)),
         repairCueIds: repairCues.map(({ id }) => id), audioPeaks: peaks,
-      }, undefined, undefined, checked(editorAnswer, '剪辑提案与查证', attempt + 1))
+      }, undefined, undefined, checked(editorAnswer, '剪辑提案与查证', attempt + 1, {
+        hint: () => '上一轮返回格式无效。action 必须为 search、edit 或 drop；edit 时须给出非空 title 和 1–8 条按顺序排列的 segments（每段含 from/to 的 id 与原句短语）。',
+      }))
       const answer = editorAnswer.safeParse(raw)
       if (!answer.success) {
         trace?.('剪辑格式', { title: candidate.title, error: answer.error.issues.map((issue) => issue.path), raw })
@@ -366,31 +368,43 @@ export async function editHighlight({ candidate, seeds, links, lines, endMs, ind
       }),
     }))
     const kept = reviewedParts.map(({ cues, ...part }) => ({ ...part, cues: cues.map(({ words: _words, ...line }) => line) }))
-    if (JSON.stringify(kept).length > 18_000) {
+    const keptLimit = visual && sheet ? 14_000 : 18_000
+    if (JSON.stringify(kept).length > keptLimit) {
       feedback = '成片字幕密集，请压缩到能逐句复核的长度。'
       trace?.('返工', { title: proposal.title, reason: feedback })
       continue
     }
+    const distanceToSegments = (line: Evidence) => Math.min(...segments.map((part) =>
+      line.endMs < part.startMs ? part.startMs - line.endMs : line.startMs > part.endMs ? line.startMs - part.endMs : 0))
     const omitted = transcript.filter((line) => !segments.some((part) => overlaps(line, part)) &&
-      segments.some((part) => overlaps(line, { startMs: part.startMs - 12_000, endMs: part.endMs + 12_000 }))).slice(0, 24)
+      segments.some((part) => overlaps(line, { startMs: part.startMs - 12_000, endMs: part.endMs + 12_000 })))
+      .sort((a, b) => distanceToSegments(a) - distanceToSegments(b) || a.startMs - b.startMs)
+      .slice(0, 12)
+      .sort((a, b) => a.startMs - b.startMs)
     const image = await sheet?.(segments, signal)
     signal.throwIfAborted()
-    const outside = (items: Evidence[]) => brief(view(items).filter((line) => !segments.some((part) => overlaps(part, line))))
+    const outside = (items: Evidence[], limit: number) => brief(view(items).filter((line) => !segments.some((part) => overlaps(part, line))))
+      .slice(0, limit).map(({ id, startMs, endMs, text }) => ({ id, startMs, endMs, text: text.slice(0, 140) }))
     const linkedTail = links.flatMap(({ cue }) => {
       const original = lines[cue - 1]
       return original && original.startMs > segments.at(-1)!.endMs ? [original] : []
     })
     const tailContext = linkedTail.flatMap((cue) => context({ startMs: cue.startMs - 19_000, endMs: cue.endMs + 7000 }, 0))
-    const input = { candidate: { title: proposal.title, segments }, kept, omitted: brief(omitted), linkedTail,
-      linkedTailContext: outside(tailContext).slice(0, 16),
-      queriedOutside: queried.map((batch) => outside(batch).slice(0, 26)),
-      episodeOutside: episodeRows.map(({ clue, anchors }) => ({ startMs: clue.startMs, endMs: clue.endMs,
-        nearby: outside(anchors).slice(0, 26) })),
-      crossWindowLeads: outside(plusNeighbors(leadRows)).slice(0, 15),
+    const queriedFlat = [...new Map(queried.flat().map((line) => [line.id, line])).values()]
+    const input = { candidate: { title: proposal.title, segments }, kept,
+      omitted: omitted.map(({ id, startMs, endMs, text }) => ({ id, startMs, endMs, text: text.slice(0, 140) })),
+      linkedTail: linkedTail.map(({ id, startMs, endMs, text }) => ({ id, startMs, endMs, text: text.slice(0, 160) })),
+      linkedTailContext: outside(tailContext, 10),
+      queriedOutside: outside(queriedFlat, 12),
+      episodeOutside: episodeRows.slice(0, 4).map(({ clue, anchors }) => ({ startMs: clue.startMs, endMs: clue.endMs,
+        nearby: outside(anchors, 10) })),
+      crossWindowLeads: outside(plusNeighbors(leadRows), 8),
       outlineOutside: outline ? outside([outline.setup, outline.turn, outline.payoff, ...outline.details]
-        .flatMap(({ id }) => evidence.get(id) ?? [])) : [], preferenceMemory }
+        .flatMap(({ id }) => evidence.get(id) ?? []), 8) : [], preferenceMemory }
     const phase = image ? '独立视觉审阅' : '独立文本审阅'
-    const verify = checked(reviewAnswer, phase, attempt + 1)
+    const verify = checked(reviewAnswer, phase, attempt + 1, {
+      hint: () => '上一轮审稿结果格式无效。必须返回 {"verdict":"keep|revise|reject","score":0-100,"reason":"...","checks":{"opening":bool,"payoff":bool,"continuity":bool,"title":bool},"changes":[...]}，verdict=keep 时须附带引用 kept 字幕编号的 proof。',
+    })
     const raw = image ? await ask(criticPrompt, { ...input, frames: {
       order: '从左到右、从上到下，时间为原片位置', times: image.times.map((ms, i) => '格' + (i + 1) + '=' + frameTime(ms)),
     } }, visual, image.image, verify) : await ask(criticPrompt, input, undefined, undefined, verify)

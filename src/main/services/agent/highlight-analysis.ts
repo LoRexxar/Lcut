@@ -9,11 +9,11 @@ export type AudioPeak = Span & { peakDb: number; rmsDb: number; intensity: numbe
 type Finding = z.infer<typeof highlightSchema>
 const size = (cue: Line) => cue.text.length + 32 + (cue.events?.join(',').length ?? 0)
 
-export function analysisWindows(lines: Line[], {
+export function analysisWindows<T extends Line>(lines: T[], {
   windowMs = 1_800_000, overlapMs = 150_000, charLimit = 14_000, maxOverlapCues = 25,
 } = {}) {
-  const windows: Line[][] = []
-  let cues: Line[] = [], anchor = 0, chars = 0
+  const windows: T[][] = []
+  let cues: T[] = [], anchor = 0, chars = 0
   for (const line of lines) {
     if (!cues.length || line.startMs >= anchor + windowMs || chars + size(line) > charLimit) {
       if (cues.length) windows.push(cues)

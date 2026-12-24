@@ -159,7 +159,7 @@ export function createMedia(
     return results.map((result) => typeof result === 'number' ? result : inserted[offset++])
   })
   const sameSummary = "type='ai_summary' AND json_valid(payload_json) AND json_extract(payload_json,'$.id')=? AND coalesce(json_extract(payload_json,'$.skill'),'')=?"
-  function queueSummary(id: number, skill?: string, automatic = false) {
+  function queueSummary(id: number, skill?: string, automatic = false, fresh = false) {
     const transcript = db
       .prepare('SELECT id FROM transcripts WHERE recording_id=? AND is_active=1')
       .pluck()
@@ -172,7 +172,7 @@ export function createMedia(
         WHERE id=? AND json_extract(payload_json,'$.automatic')=1`).run(active)
       return active
     }
-    return queue().enqueue('ai_summary', { id, transcript, skill, ...(automatic && { automatic }) }, 1)
+    return queue().enqueue('ai_summary', { id, transcript, skill, ...(automatic && { automatic }), ...(fresh && { fresh: true }) }, 1)
   }
   const rc = new Rclone(tools.directory),
     storage = new Storage(db, new Vault(store.orm), rc)
@@ -362,7 +362,9 @@ export function createMedia(
     ai_summary: {
       concurrency: 1,
       async run(job, progress, signal, stage) {
-        const { id, transcript, skill } = JSON.parse(job.payloadJson)
+        const { id, transcript, skill, fresh } = JSON.parse(job.payloadJson) as {
+          id: number; transcript: number; skill?: string; fresh?: boolean
+        }
         if (
           db
             .prepare('SELECT 1 FROM transcripts WHERE id=? AND recording_id=? AND is_active=1')
@@ -371,7 +373,7 @@ export function createMedia(
         {
           const polish = extractor.settings().autoPolish && await aiSettings.hasSubtitleReviewModel()
           await insights.summarize(id, aiSettings, progress, signal, skill, highlightTrace, stage, job.id,
-            polish ? (finding) => extractor.polishFindings(id, [finding], signal) : undefined)
+            polish ? (finding) => extractor.polishFindings(id, [finding], signal) : undefined, { fresh: !!fresh })
           return
         }
         db.prepare(`UPDATE highlight_runs SET status_json=json_set(status_json,'$.outcome','stale',
@@ -593,6 +595,7 @@ export function createMedia(
     aiLogout: (p) => aiSettings.logout(p),
     aiCatalog: () => aiSettings.catalog(),
     setVisualHighlightReview: (enabled) => aiSettings.setVisualHighlightReview(enabled),
+    setHighlightThinking: (level) => aiSettings.setHighlightThinking(level),
     aiTestProvider: (provider) => aiSettings.testProvider(provider),
     aiDisableProvider: (input) => aiSettings.disableProvider(input),
     aiChoose: (x) => aiSettings.choose(x),
@@ -669,13 +672,34 @@ export function createMedia(
       shell.showItemInFolder(path)
     },
     aiSaveSettings: (input) => aiSettings.save(input),
-    async aiSummary(input) {
-      const { id, skill, skills: requested } = typeof input === 'number' ? { id: input } : input
+    async highlightResumable({ id, skill, skills: requested }) {
       const catalog = await skills.catalog()
       const names = [...new Set(requested ?? (skill ? [skill] : catalog.enabled))]
       if (names.some((name) => !catalog.skills.some((s) => s.name === name)))
         throw new Error('高光技能不存在，请刷新技能列表')
-      return db.transaction(() => names.map((name) => queueSummary(id, name)))()
+      return insights.resumableJobs(id, aiSettings, names)
+    },
+    async aiSummary(input) {
+      const { id, skill, skills: requested, mode } = typeof input === 'number'
+        ? { id: input, skill: undefined, skills: undefined, mode: undefined }
+        : input
+      const catalog = await skills.catalog()
+      const names = [...new Set(requested ?? (skill ? [skill] : catalog.enabled))]
+      if (names.some((name) => !catalog.skills.some((s) => s.name === name)))
+        throw new Error('高光技能不存在，请刷新技能列表')
+      if (mode === 'resume') {
+        const resumable = await insights.resumableJobs(id, aiSettings, names)
+        const bySkill = new Map(resumable.map((item) => [item.skill, item.jobId]))
+        return db.transaction(() => names.map((name) => {
+          const match = bySkill.get(name)
+          if (match !== undefined) {
+            queue().retry(match, true)
+            return match
+          }
+          return queueSummary(id, name)
+        }))()
+      }
+      return db.transaction(() => names.map((name) => queueSummary(id, name, false, mode === 'fresh')))()
     },
     setHighlightSkills: (names) => skills.setEnabled(names),
     highlightSkills: () => skills.catalog(),

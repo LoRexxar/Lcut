@@ -1,12 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { openDatabase } from '../src/main/db'
-import { RecordingInsights } from '../src/main/services/agent/insights'
-import type { AgentSettings } from '../src/main/services/agent/runtime'
+import { RecordingInsights, resolveWindowCandidates } from '../src/main/services/agent/insights'
+import { parseModelJson, HighlightStageError } from '../src/main/services/agent/highlight-run'
+import { selectHighlights } from '../src/main/services/agent/highlight-selection'
+import { Diagnostics } from '../src/main/services/diagnostics'
+import { AgentSettings } from '../src/main/services/agent/runtime'
+import { createMedia } from '../src/main/services/media'
+import { JobQueue } from '../src/main/services/queue'
+import { SidecarManager } from '../src/main/sidecars/manager'
 import type { HighlightSkills } from '../src/main/services/agent/skills'
 import type { HighlightRunStatus } from '../src/shared/ipc/agent'
 import { Subtitles } from '../src/main/services/asr/subtitles'
@@ -146,5 +152,287 @@ test('真实零条与无效响应、取消分别收口', async () => {
       assert.equal(!!store.sqlite.prepare('SELECT 1 FROM highlights WHERE id=80').get(), !options.empty)
       assert.equal(model.counts.select, 0)
     } finally { store.sqlite.close() }
+  }
+})
+
+test('诊断分级解析区分空回复、截断、多对象与字段路径，不泄露字幕与原文', async () => {
+  assert.deepEqual(parseModelJson('   ').ok, false)
+  assert.equal((parseModelJson('   ') as { code: string }).code, 'empty_response')
+  assert.equal((parseModelJson('{"summary":"未闭合') as { code: string }).code, 'truncated_json')
+  assert.equal((parseModelJson('{"summary":"被截断"}', 'length') as { ok: boolean }).ok, true)
+  assert.equal((parseModelJson('{"summary":"未闭合', 'length') as { code: string }).code, 'truncated_json')
+  assert.equal((parseModelJson('{"a":1}{"b":2}') as { code: string }).code, 'json_parse_error')
+  assert.deepEqual(parseModelJson('说明文字\n```json\n{"summary":"正常","highlights":[]}\n```'), {
+    ok: true,
+    value: { summary: '正常', highlights: [] },
+  })
+
+  const dir = await mkdtemp(join(tmpdir(), 'lcut-hl-diag-'))
+  const log = new Diagnostics(dir, '1.20.0')
+  log.install()
+  const store = openDatabase(':memory:', migrations)
+  try {
+    setup(store)
+    let call = 0
+    const agent = async (_role: string, instruction: string) => {
+      const listeners: ((e: { type: string }) => void)[] = []
+      const state = {
+        messages: [] as unknown[],
+        model: { provider: 'xiaomi', id: 'mimo-v2.6-flash' },
+        thinkingLevel: 'off',
+      }
+      return {
+        state,
+        abort() {},
+        subscribe(fn: (e: { type: string }) => void) {
+          listeners.push(fn)
+          return () => {}
+        },
+        async prompt() {
+          call++
+          for (const fn of listeners) fn({ type: 'message_update' })
+          if (call === 1) {
+            state.messages.push({
+              role: 'assistant',
+              stopReason: 'length',
+              providerThinkingLevel: 'off',
+              usage: { input: 120, output: 40, totalTokens: 160 },
+              content: [{ type: 'text', text: '{"summary":"SECRET_RAW_MODEL_TEXT","highlights":[' }],
+            })
+            return
+          }
+          assert.match(instruction, /截断/)
+          state.messages.push({
+            role: 'assistant',
+            stopReason: 'stop',
+            providerThinkingLevel: 'off',
+            usage: { input: 130, output: 50, totalTokens: 180 },
+            content: [{ type: 'text', text: JSON.stringify({ summary: '完整摘要', highlights: [] }) }],
+          })
+        },
+      }
+    }
+    const settings = { highlightSession: async () => ({ configuration: ['test'], visual: null, agent }) } as unknown as AgentSettings
+    await context(store).summarize(1, settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 1)
+    await log.flush()
+    const rawLog = await readFile(join(dir, '诊断.jsonl'), 'utf8')
+    assert.doesNotMatch(rawLog, /SECRET_RAW_MODEL_TEXT|山路忽然塌了|瓷瓶破了/)
+    const events = rawLog.trim().split('\n').map((line) => JSON.parse(line))
+    const errEvent = events.find((e) => e.event === '高光请求异常')
+    assert.equal(errEvent?.errorCode, 'truncated_json')
+    assert.equal(errEvent?.model, 'xiaomi/mimo-v2.6-flash')
+    assert.equal(errEvent?.thinking, 'off')
+    assert.equal(errEvent?.stopReason, 'length')
+    assert.equal(typeof errEvent?.firstOutputMs, 'number')
+    assert.equal(errEvent?.usage?.totalTokens, 160)
+    const status = runStatus(store)
+    assert.equal(status.retries, 1)
+    assert.equal(status.windowsProcessed, 1)
+    assert.equal(status.scanned, 1)
+  } finally {
+    store.sqlite.close()
+  }
+})
+
+test('分窗侦察支持字幕编号本地换算、保留合格候选并仅修复不合格项，全失败不视为空高光', async () => {
+  const cues = track.map((line, i) => ({ ...line, id: i + 1 }))
+  const window = { startMs: 1000, endMs: 24500 }
+  const bounds = { startMs: 0, endMs: 40000 }
+
+  // 字幕编号本地换算 + 混合有效/无效项
+  const mixed = resolveWindowCandidates([
+    { title: '山路救人', reason: '字幕编号换算', score: '88', segments: [{ fromCue: 1, toCue: 3 }] },
+    { title: '越界候选', reason: '编号超出窗口', score: 80, segments: [{ fromCue: 99, toCue: 100 }] },
+    { title: '时间越界', reason: '超出窗口结束', score: 75, segments: [{ startMs: 30000, endMs: 35000 }] },
+  ], cues, window, bounds)
+  assert.equal(mixed.valid.length, 1)
+  assert.deepEqual(mixed.valid[0].segments, [{ startMs: 1000, endMs: 7400 }])
+  assert.equal(mixed.invalid.length, 2)
+  assert.equal(mixed.invalid[0].code, 'subtitle_mismatch')
+  assert.equal(mixed.invalid[0].fieldPath, 'highlights.1.segments.0.fromCue')
+  assert.equal(mixed.invalid[1].code, 'time_out_of_bounds')
+
+  // 场景1：局部不合格 -> 保留合格项并定向修复不合格项
+  {
+    const store = openDatabase(':memory:', migrations)
+    try {
+      setup(store)
+      let repairSawOnlyFailed = false
+      const base = mock()
+      const settings = {
+        highlightSession: async () => ({
+          configuration: ['partial-repair'],
+          visual: null,
+          agent: async (role: 'background' | 'chat', instruction: string) => {
+            if (instruction.startsWith('按时间顺序侦察')) {
+              const state = { messages: [] as unknown[], model: { id: 'test' } }
+              return { state, abort() {}, async prompt() {
+                state.messages.push({
+                  role: 'assistant',
+                  content: [{ type: 'text', text: JSON.stringify({
+                    summary: '两个故事',
+                    highlights: [
+                      { title: stories[0].title, reason: stories[0].reason, score: 89, tags: ['故事'], segments: [{ fromCue: 1, toCue: 3 }] },
+                      { title: stories[1].title, reason: stories[1].reason, score: 82, tags: ['故事'], segments: [{ fromCue: 99, toCue: 100 }] },
+                    ],
+                  }) }],
+                })
+              } }
+            }
+            if (instruction.startsWith('修复分窗侦察')) {
+              const state = { messages: [] as unknown[], model: { id: 'test' } }
+              return { state, abort() {}, async prompt(payload: string) {
+                const input = JSON.parse(payload)
+                repairSawOnlyFailed = input.failedItems.length === 1 && input.failedItems[0].fieldPath === 'highlights.1.segments.0.fromCue'
+                state.messages.push({
+                  role: 'assistant',
+                  content: [{ type: 'text', text: JSON.stringify({
+                    highlights: [
+                      { title: stories[1].title, reason: stories[1].reason, score: 82, tags: ['故事'], segments: [{ fromCue: 4, toCue: 6 }] },
+                    ],
+                  }) }],
+                })
+              } }
+            }
+            return (await base.settings.highlightSession()).agent(role, instruction)
+          },
+        }),
+      } as unknown as AgentSettings
+      const res = await context(store).summarize(1, settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 1)
+      assert.ok(repairSawOnlyFailed)
+      assert.equal(res.highlights.length, 2)
+    } finally { store.sqlite.close() }
+  }
+
+  // 场景2：窗口全部候选都失败 -> 重试收到字段路径与允许范围，最终保留未完成状态（非 empty）且保留旧高光
+  {
+    const store = openDatabase(':memory:', migrations)
+    try {
+      setup(store)
+      let retryPrompt = ''
+      let attempt = 0
+      const agent = async (_role: string, instruction: string) => {
+        const state = { messages: [] as unknown[], model: { id: 'test' } }
+        return { state, abort() {}, async prompt() {
+          attempt++
+          if (attempt === 2) retryPrompt = instruction
+          state.messages.push({
+            role: 'assistant',
+            content: [{ type: 'text', text: JSON.stringify({
+              summary: '全越界',
+              highlights: [{ title: '无效', reason: '越界', score: 80, segments: [{ fromCue: 99, toCue: 100 }] }],
+            }) }],
+          })
+        } }
+      }
+      const settings = { highlightSession: async () => ({ configuration: ['all-fail'], visual: null, agent }) } as unknown as AgentSettings
+      await assert.rejects(context(store).summarize(1, settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 1), /窗口未完成/)
+      assert.match(retryPrompt, /highlights\.0\.segments\.0\.fromCue/)
+      assert.match(retryPrompt, /1–6/)
+      const status = runStatus(store)
+      assert.equal(status.outcome, 'failed')
+      assert.equal(status.windowsProcessed, 1)
+      assert.equal(status.windowsFailed, 1)
+      assert.equal(status.scanned, 0)
+      assert.ok(store.sqlite.prepare('SELECT 1 FROM highlights WHERE id=80').get())
+    } finally { store.sqlite.close() }
+  }
+})
+
+test('选题归并按小批压缩并保留有效事件，全部无效编号时给出可用编号提示', async () => {
+  const lines = track.map((line, i) => ({ ...line, id: i + 1 }))
+  const makeWin = (i: number) => ({
+    summary: `窗口${i}`,
+    window: { startMs: 1000, endMs: 24500 },
+    highlights: [{ title: `事件${i}`, reason: '待核对', score: 80, tags: [], startMs: 1000, endMs: 7400 }],
+  })
+  const batchSizes: number[] = []
+  const res = await selectHighlights(
+    [makeWin(1), makeWin(2), makeWin(3), makeWin(4)],
+    lines,
+    async (_instruction, input, _role, _images, check) => {
+      const data = input as { clues: { id: number; title: string; reason: string }[] }
+      batchSizes.push(data.clues.length)
+      const raw = {
+        summary: '归并摘要',
+        events: [
+          { ids: [data.clues[0].id], title: data.clues[0].title, reason: data.clues[0].reason },
+          { ids: [9999], title: '非法编号', reason: '应被忽略' },
+        ],
+      }
+      return check ? check.parse(raw) : raw
+    },
+  )
+  assert.deepEqual(batchSizes, [3, 1, 2])
+  assert.equal(res.shortlist.length, 1)
+
+  await assert.rejects(
+    selectHighlights([makeWin(1)], lines, async (_instruction, _input, _role, _images, check) => {
+      const raw = { summary: '全部无效', events: [{ ids: [999], title: '不存在', reason: '无' }] }
+      return check ? check.parse(raw) : raw
+    }),
+    (err: unknown) => err instanceof HighlightStageError && err.meta?.code === 'invalid_reference' && /1/.test(err.meta.retryHint ?? ''),
+  )
+})
+
+test('同指纹未完成任务支持 resumable 查询、跨任务检查点继承与强制从头重跑', async () => {
+  const store = openDatabase(':memory:', migrations)
+  try {
+    setup(store)
+    const first = mock({ fault: true })
+    await assert.rejects(context(store).summarize(1, first.settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 1), /候选未完成/)
+    store.sqlite.exec("UPDATE jobs SET status='failed',payload_json='{\"id\":1,\"skill\":\"story\"}' WHERE id=1")
+
+    const resumable = await context(store).resumableJobs(1, first.settings, ['story'])
+    assert.equal(resumable.length, 1)
+    assert.equal(resumable[0].jobId, 1)
+    assert.equal(resumable[0].scanned, 1)
+    assert.equal(resumable[0].approved, 1)
+
+    // 新任务 #2 指纹一致（非 fresh）-> 自动继承 #1 已完成步骤，无需重跑窗口与选题
+    store.sqlite.exec("INSERT INTO jobs(id,type,payload_json,status) VALUES(2,'ai_summary','{\"id\":1,\"skill\":\"story\"}','running')")
+    const inherited = mock()
+    await context(store).summarize(1, inherited.settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 2)
+    assert.deepEqual(inherited.counts, { window: 0, select: 0, edit: [0, 0], review: [0, 1], blind: [0, 1] })
+
+    // 模拟 #3 失败后，#4 使用 fresh: true -> 不继承检查点，完整从头跑
+    store.sqlite.exec("INSERT INTO jobs(id,type,payload_json,status) VALUES(3,'ai_summary','{\"id\":1,\"skill\":\"story\"}','running')")
+    const fail3 = mock({ fault: true })
+    await assert.rejects(context(store).summarize(1, fail3.settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 3, undefined, { fresh: true }), /候选未完成/)
+    store.sqlite.exec("UPDATE jobs SET status='failed' WHERE id=3")
+
+    store.sqlite.exec("INSERT INTO jobs(id,type,payload_json,status) VALUES(4,'ai_summary','{\"id\":1,\"skill\":\"story\",\"fresh\":true}','running')")
+    const fresh4 = mock()
+    await context(store).summarize(1, fresh4.settings, () => {}, new AbortController().signal, 'story', undefined, undefined, 4, undefined, { fresh: true })
+    assert.deepEqual(fresh4.counts, { window: 1, select: 1, edit: [1, 1], review: [1, 1], blind: [1, 1] })
+  } finally { store.sqlite.close() }
+})
+
+test('后台高光思考档位独立于对话模型，aiSummary resume 模式复用同指纹失败任务', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-hl-thinking-'))
+  const store = openDatabase(':memory:', migrations)
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const media = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  const queue = new JobQueue(store.orm, media.handlers, () => {})
+  try {
+    const ai = new AgentSettings(store.sqlite, { get: () => undefined, set() {}, remove() {} })
+    const initial = await ai.catalog()
+    assert.equal(initial.highlightThinking, 'off')
+    await media.methods.setHighlightThinking('medium')
+    assert.equal((await media.methods.aiCatalog(undefined)).highlightThinking, 'medium')
+    await media.methods.setHighlightThinking('off')
+    assert.equal((await media.methods.aiCatalog(undefined)).highlightThinking, 'off')
+    await ai.stop()
+
+    store.sqlite.exec(`INSERT INTO recordings(id,title,duration_ms) VALUES(1,'续跑测试',40000);`)
+    new Subtitles(store.sqlite, () => {}).save(1, 'imported', track)
+    const [freshJob] = await media.methods.aiSummary({ id: 1, skill: 'livestream-highlights', mode: 'fresh' })
+    const payload = JSON.parse(String(store.sqlite.prepare('SELECT payload_json FROM jobs WHERE id=?').pluck().get(freshJob)))
+    assert.equal(payload.fresh, true)
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    store.sqlite.close()
   }
 })

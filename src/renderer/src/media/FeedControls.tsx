@@ -26,24 +26,33 @@ export function JobPhase({ job }: { job: Job }) {
   const end = job.status === 'running' ? now : job.updatedAt
   const seconds = job.startedAt && end ? Math.max(0, Math.floor((end - job.startedAt) / 1000)) : null
   const run = job.highlightRun
+  const winProcessed = run ? (run.windowsProcessed ?? run.scanned) : 0
+  const winFailed = run ? (run.windowsFailed ?? run.failures.filter((item) => item.kind === '窗口').length) : 0
+  const candFailed = run ? (run.candidatesFailed ?? run.failures.filter((item) => item.kind === '候选').length) : 0
+  const retries = run?.retries ?? 0
   return <div className="job-phase">
     <small>{job.stage ?? (job.status === 'running' ? '正在执行' : '等待调度')}
       {seconds !== null && ` · ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`}</small>
     {run && <>
-      <small>窗口 {run.scanned}/{run.windows} · 候选已审 {run.reviewed}/{run.candidates} · 通过 {run.approved}
-        {run.rejected > 0 && ' · 淘汰 ' + run.rejected}
-        {run.failures.length > 0 && ' · 未完成 ' + run.failures.length}
+      <small>
+        窗口 已处理 {winProcessed}/{run.windows}（通过 {run.scanned}{winFailed > 0 ? '，待修复 ' + winFailed : ''}）
+        {' · '}候选 已审 {run.reviewed}/{run.candidates}（通过 {run.approved}
+        {run.rejected > 0 ? '，淘汰 ' + run.rejected : ''}
+        {candFailed > 0 ? '，待修复 ' + candFailed : ''}）
+        {run.failures.length > 0 && winFailed === 0 && candFailed === 0 && ' · 待修复 ' + run.failures.length}
         {' · 模型请求 ' + run.requests}
+        {retries > 0 && ' · 重试 ' + retries}
         {run.captions > 0 && ' · 已精校 ' + run.captions}
-        {run.reused > 0 && ' · 复用 ' + run.reused}</small>
+        {run.reused > 0 && ' · 复用 ' + run.reused}
+      </small>
       {job.status === 'running' && run.active.map((work) => <small key={work.kind + work.index}>
         {work.kind} {work.index}{work.kind === '候选' ? '/' + run.candidates : work.kind === '窗口' ? '/' + run.windows : ''}
         {' · ' + work.phase}{work.round ? ' · 第 ' + work.round + ' 轮' : ''}
-        {work.attempt && work.attempt > 1 ? ' · 正在补试' : ''}
+        {work.attempt && work.attempt > 1 ? ` · 第 ${work.attempt}/2 次尝试` : ''}
         {' · ' + (work.attempt ? '等待模型 ' : '用时 ') + Math.max(0, Math.floor((now - work.since) / 1000)) + ' 秒'}
       </small>)}
       {!!run.failures.length && <details className="highlight-failures">
-        <summary>未完成阶段（{run.failures.length}）</summary>
+        <summary>待修复阶段（{run.failures.length}）</summary>
         {run.failures.map((item, index) => <small key={index}>{item.kind} {item.index} · {item.phase}
           {item.round ? ' · 第 ' + item.round + ' 轮' : ''} · {item.reason}</small>)}
       </details>}
@@ -93,7 +102,7 @@ export function FeedProgress({ jobs, type, compact }: { jobs: Job[]; type: 'extr
             {highlightRetryLabel(job)}
           </button>
           {job.highlightRun && job.highlightRun.outcome !== 'stale' && job.recordingId !== null &&
-            <button className="sm ghost" onClick={() => void media('aiSummary', { id: job.recordingId!, skill: job.highlightSkill })
+            <button className="sm ghost" onClick={() => void media('aiSummary', { id: job.recordingId!, skill: job.highlightSkill, mode: 'fresh' })
               .catch((e) => notify(String(e), 'bad'))}>从头重新分析</button>}
         </div>}
       </div>)}

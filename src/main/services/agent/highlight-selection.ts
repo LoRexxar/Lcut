@@ -3,26 +3,44 @@ import { segmentsOf } from '../../../shared/ipc/clips'
 import type { highlightSchema } from '../../../shared/ipc/agent'
 import type { Span } from './highlight-analysis'
 import type { Evidence, HighlightTrace } from './highlight-editor'
-import { checked, HighlightStageError, type Ask } from './highlight-run'
+import { checked, formatIssuePaths, HighlightStageError, type Ask } from './highlight-run'
 
 type Finding = z.infer<typeof highlightSchema>
 type Window = { summary: string; window: Span; highlights: Finding[] }
 export type SelectionAnchor = { cue: number; quote: string }
 type Clue = { id: number; title: string; reason: string; seeds: Finding[]; links?: SelectionAnchor[] }
+
+const linkItem = z.object({
+  id: z.coerce.number().int().positive(),
+  cue: z.coerce.number().int().positive(),
+  quote: z.string().trim().min(2),
+})
 const event = z.object({
   ids: z.array(z.coerce.number().int().positive()).min(1).max(16),
   title: z.string().trim().min(1),
   reason: z.string().trim().min(1),
-  links: z.array(z.object({ id: z.coerce.number().int().positive(), cue: z.coerce.number().int().positive(), quote: z.string().trim().min(2) })).max(16).default([]),
+  links: z.array(z.unknown()).max(16).default([]).transform((items) =>
+    items.flatMap((item) => {
+      const parsed = linkItem.safeParse(item)
+      return parsed.success ? [parsed.data] : []
+    })),
 })
-const election = z.object({ summary: z.string().trim().min(1).max(12000), events: z.array(event).max(40) })
+const electionEnvelope = z.object({
+  summary: z.string().trim().min(1).max(12000),
+  events: z.array(z.unknown()).max(40),
+})
 const prompt = `选题会。先按原片顺序关联线索，再决定送剪和排序。初选线索不含评分。把同一具体事件的起因、冲突、后来新增的解释、结果或悬念合在一组，即使中间有人插话或后续单独不精彩。线索可能互相重复，也可能把猜测写成事实，暂保留疑问语气，由后续剪辑核对原句。同一窗、同一游戏或同一职业不构成关联。逐个核对 snippets 原句，证明说的是同一人、对象或具体事件。新信息可以是追加解释、时间后来出现的疑虑或回应，禁止把同一个副本里互不相关的事拼成一条。复述同一句观点不能作为第二个故事或新的回收。索引用于发现未单独列为线索的探索方向。
 把最值得核实的事件按优先级列出，优先有可指明的意外、完整前情和新增后续的不同题材，拒绝靠游戏名聚类或反复推荐同一口播。不确定的弱后续保留同组以待核实，组名概括题材，不编造结果。最多选 5 组，可以为零。每组包含所有相关数字编号，每个编号最多用于一组。summary 不超过 350 字，每组 reason 不超过 140 字。只给 JSON {"summary":"按原片顺序简述各窗内容","events":[{"ids":[1,4],"title":"待核实的事件","reason":"应保留的前情和新增回收","links":[{"id":1,"cue":123,"quote":"第一条线索的真实原句"},{"id":4,"cue":246,"quote":"第二条线索新增的原句"}]}]}。多编号组的每个编号都要用 snippets 中的对应编号和不同原话支持。单编号组填空数组。`
 
-const tailReview = z.object({ links: z.array(z.object({
-  group: z.number().int().positive(), leadCue: z.number().int().positive(), leadQuote: z.string().min(2),
-  hint: z.number().int().positive(), cue: z.number().int().positive(), quote: z.string().min(2),
-})).max(5) })
+const tailLink = z.object({
+  group: z.coerce.number().int().positive(),
+  leadCue: z.coerce.number().int().positive(),
+  leadQuote: z.string().trim().min(2),
+  hint: z.coerce.number().int().positive(),
+  cue: z.coerce.number().int().positive(),
+  quote: z.string().trim().min(2),
+})
+const tailReview = z.object({ links: z.array(tailLink).max(5) })
 const tailPrompt = `复核尚未分组的晚近线索。逐个查看 hints，找是否确实补足 groups 中某件特定事件的后续、回应或解释。不要因同一节目、游戏、角色、常见词或重复说法就连接。标题和理由是待核实假设。仅使用双方 snippets 里的原句，核对是否对同一具体行为或对象增加了新信息。若后续是一种疑问或担忧，原意照留。无法核实就留下空数组。每组最多补一个。仅返回 JSON {"links":[{"group":1,"leadCue":123,"leadQuote":"组内表明具体话题的原句","hint":7,"cue":456,"quote":"后来增加信息的原句"}]}。`
 const normalized = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const phrases = (text: string) => {
@@ -75,12 +93,29 @@ function uncoveredLinks(windows: Window[], lines: Evidence[], chosen: Clue[], tr
   return supplemental
 }
 
+function partitionBatches<T extends { clues: Clue[] }>(items: T[], maxWindows = 3, maxClues = 10) {
+  const batches: T[][] = []
+  let current: T[] = []
+  let count = 0
+  for (const item of items) {
+    if (current.length && (current.length >= maxWindows || count + item.clues.length > maxClues)) {
+      batches.push(current)
+      current = []
+      count = 0
+    }
+    current.push(item)
+    count += item.clues.length
+  }
+  if (current.length) batches.push(current)
+  return batches
+}
+
 export async function selectHighlights(windows: Window[], lines: Evidence[], ask: Ask, trace?: HighlightTrace) {
   if (windows.every((part) => !part.highlights.length))
     return { summary: windows.map((part) => part.summary).join('\n').slice(0, 12000), shortlist: [] }
   let id = 0
   let level: { index: { window: Span; summary: string }[]; clues: Clue[] }[] = windows.map((part) => ({
-    index: [{ window: part.window, summary: part.summary.slice(0, 440) }],
+    index: [{ window: part.window, summary: part.summary.slice(0, 260) }],
     clues: part.highlights.map((seed) => ({ id: ++id, title: seed.title, reason: seed.reason, seeds: [seed] })),
   }))
   const order = (clue: Clue) => Math.min(...clue.seeds.map((seed) => seed.startMs))
@@ -89,41 +124,68 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
     const covered = lines.filter((line) => spans.some((span) => line.endMs > span.startMs - margin && line.startMs < span.endMs + margin))
     const terms = phrases(title + reason)
     const best = covered.map((line) => ({ line, rank: [...terms].filter((term) => normalized(line.text).includes(term)).length }))
-      .sort((a, b) => b.rank - a.rank).slice(0, 3).map(({ line }) => line)
+      .sort((a, b) => b.rank - a.rank).slice(0, 2).map(({ line }) => line)
     const samples = [...new Map([...covered.slice(0, 1), ...best,
-      ...covered.slice(-2)].map((line) => [line.id, line])).values()].sort((a, b) => a.startMs - b.startMs)
-    return { id, title, reason: reason.slice(0, 280), snippets: samples.map((line) => ({
-      cue: line.id, atMs: line.startMs, text: line.text.slice(0, 130),
+      ...covered.slice(-1)].map((line) => [line.id, line])).values()].sort((a, b) => a.startMs - b.startMs).slice(0, 4)
+    return { id, title, reason: reason.slice(0, 180), snippets: samples.map((line) => ({
+      cue: line.id, atMs: line.startMs, text: line.text.slice(0, 100),
     })) }
   }
   const original = level.flatMap(({ clues }) => clues)
   do {
     const next: typeof level = []
-    for (let i = 0; i < level.length; i += 5) {
-      const batch = level.slice(i, i + 5)
+    for (const batch of partitionBatches(level)) {
       const clues = batch.flatMap((part) => part.clues).sort((a, b) => order(a) - order(b))
       const index = batch.flatMap((part) => part.index)
       const byId = new Map(clues.map((clue) => [clue.id, clue]))
+      const validIds = [...byId.keys()]
       const input = { clues: clues.map((clue) => describe(clue)), index }
       const snippets = new Map(input.clues.map((clue) => [clue.id, clue.snippets]))
       const phase = '选题归并'
-      const schema = election.refine(({ events }) => events.every((item) => item.ids.every((key) => byId.has(key))))
-      let raw = await ask(prompt, input, undefined, undefined, checked(schema, phase))
-      let selected = election.safeParse(raw)
-      if (!selected.success) {
-        trace?.('选题格式', { issues: selected.error.issues.map((issue) => ({ path: issue.path, code: issue.code })), raw })
-        raw = await ask(prompt + '\n上一轮输出无效，请只返回指定 JSON。', input, undefined, undefined, checked(schema, phase))
-        selected = election.safeParse(raw)
+      const parseBatch = (raw: unknown) => {
+        const envelope = electionEnvelope.safeParse(raw)
+        if (!envelope.success) {
+          const fieldPath = formatIssuePaths(envelope.error.issues)
+          throw new HighlightStageError(phase, '响应格式无效', undefined, {
+            code: 'schema_error',
+            fieldPath,
+            retryHint: `上一轮字段 ${fieldPath} 无效。必须返回 {"summary":"中文摘要","events":[...]}，且可用线索编号为：${validIds.join(', ')}。`,
+          })
+        }
+        const validEvents: z.infer<typeof event>[] = []
+        let firstInvalid: { code: 'schema_error' | 'invalid_reference'; fieldPath: string } | undefined
+        for (const [idx, rawEvent] of envelope.data.events.entries()) {
+          const parsed = event.safeParse(rawEvent)
+          if (!parsed.success) {
+            const subPath = formatIssuePaths(parsed.error.issues)
+            firstInvalid ??= { code: 'schema_error', fieldPath: `events.${idx}.${subPath === '$' ? '' : subPath}`.replace(/\.$/, '') }
+            continue
+          }
+          const badIds = parsed.data.ids.filter((key) => !byId.has(key))
+          if (badIds.length) {
+            firstInvalid ??= { code: 'invalid_reference', fieldPath: `events.${idx}.ids` }
+            continue
+          }
+          validEvents.push(parsed.data)
+        }
+        if (envelope.data.events.length > 0 && validEvents.length === 0) {
+          const issue = firstInvalid ?? { code: 'invalid_reference' as const, fieldPath: 'events.0.ids' }
+          throw new HighlightStageError(phase, '选题编号无效', undefined, {
+            code: issue.code,
+            fieldPath: issue.fieldPath,
+            retryHint: `上一轮所有选题项均未通过校验（${issue.fieldPath}）。每组 ids 必须全部取自输入 clues 的编号：${validIds.join(', ')}。请修正并仅返回单个 JSON 对象。`,
+          })
+        }
+        if (firstInvalid && validEvents.length > 0) {
+          trace?.('选题局部保留', { kept: validEvents.length, total: envelope.data.events.length, fieldPath: firstInvalid.fieldPath })
+        }
+        return { summary: envelope.data.summary, events: validEvents }
       }
-      if (!selected.success) {
-        trace?.('选题格式', { issues: selected.error.issues.map((issue) => ({ path: issue.path, code: issue.code })), raw })
-        throw new HighlightStageError(phase, '响应格式无效')
-      }
+      const rawSelected = await ask(prompt, input, undefined, undefined, { phase, parse: parseBatch })
+      const selected = parseBatch(rawSelected)
       const used = new Set<number>()
-      const linked = selected.data.events.flatMap((raw): Clue[] => {
-        const finding = event.safeParse(raw)
-        if (!finding.success) return []
-        const { ids, title, reason, links } = finding.data
+      const linked = selected.events.flatMap((finding): Clue[] => {
+        const { ids, title, reason, links = [] } = finding
         const unique = [...new Set(ids)]
         const members = unique.map((entry) => byId.get(entry))
         if (!members.every((entry) => entry && !used.has(entry.id))) return []
@@ -143,9 +205,10 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
         return [{ id: ++id, title: title.slice(0, 160), reason: reason.slice(0, 1500),
           seeds: members.flatMap((entry) => entry!.seeds), links: [...members.flatMap((entry) => entry!.links ?? []), ...evidence].slice(0, 16) }]
       }).slice(0, 5)
-      if (selected.data.events.length && !linked.length) throw new HighlightStageError(phase, '选题会没有可验证的线索编号')
+      if (selected.events.length && !linked.length)
+        throw new HighlightStageError(phase, '选题会没有可验证的线索编号', undefined, { code: 'invalid_reference', fieldPath: 'events' })
       next.push({ index: [{ window: { startMs: index[0].window.startMs,
-        endMs: Math.max(...index.map(({ window }) => window.endMs)) }, summary: selected.data.summary.slice(0, 12000) }], clues: linked })
+        endMs: Math.max(...index.map(({ window }) => window.endMs)) }, summary: selected.summary.slice(0, 12000) }], clues: linked })
     }
     level = next
   } while (level.length > 1)
@@ -159,8 +222,12 @@ export async function selectHighlights(windows: Window[], lines: Evidence[], ask
   if (hints.length) {
     const input = { groups: elected.map((clue) => describe(clue, 6000)), hints: hints.map((clue) => describe(clue, 16_000)) }
     const phase = '续段复核'
-    const result = tailReview.safeParse(await ask(tailPrompt, input, undefined, undefined, checked(tailReview, phase)))
-    if (!result.success) throw new HighlightStageError(phase, '响应格式无效')
+    const groupIds = elected.map((c) => c.id).join(', ')
+    const hintIds = hints.map((c) => c.id).join(', ')
+    const result = tailReview.safeParse(await ask(tailPrompt, input, undefined, undefined, checked(tailReview, phase, undefined, {
+      hint: () => `请返回 {"links":[...]}，其中 group 取自 [${groupIds}]，hint 取自 [${hintIds}]，leadCue/cue 取自对应 snippets 的 cue 编号。无法核实请返回 {"links":[]}。`,
+    })))
+    if (!result.success) throw new HighlightStageError(phase, '响应格式无效', undefined, { code: 'schema_error', fieldPath: 'links' })
     const used = new Set<number>()
     for (const link of result.success ? result.data.links : []) {
       const group = elected.find(({ id }) => id === link.group)

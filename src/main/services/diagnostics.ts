@@ -1,10 +1,37 @@
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
-type Details = { jobId?: number; recordingId?: number; clipId?: number; targetId?: number; phase?: string;
-  result?: string; elapsedMs?: number; type?: string; attempt?: number; index?: number; round?: number; request?: number }
+export type DiagnosticUsage = {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  totalTokens?: number
+}
+
+export type DiagnosticDetails = {
+  jobId?: number
+  recordingId?: number
+  clipId?: number
+  targetId?: number
+  phase?: string
+  result?: string
+  elapsedMs?: number
+  firstOutputMs?: number
+  type?: string
+  attempt?: number
+  index?: number
+  round?: number
+  request?: number
+  model?: string
+  thinking?: string
+  stopReason?: string
+  errorCode?: string
+  fieldPath?: string
+  usage?: DiagnosticUsage
+}
 let current: Diagnostics | undefined
-export const diagnostic = (event: string, details: Details = {}) => current?.record(event, details)
+export const diagnostic = (event: string, details: DiagnosticDetails = {}) => current?.record(event, details)
 
 export function errorKind(error: unknown) {
   const value = String(error)
@@ -36,7 +63,7 @@ export class Diagnostics {
 
   install() { current = this }
 
-  record(event: string, details: Details) {
+  record(event: string, details: DiagnosticDetails) {
     if (this.pending.length >= 256) { this.dropped++; return }
     this.pending.push(JSON.stringify({ time: new Date().toISOString(), version: this.version, event, ...details }) + '\n')
     this.timer ??= setTimeout(() => {

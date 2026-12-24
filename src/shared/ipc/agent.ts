@@ -126,9 +126,25 @@ export type HighlightWork = { kind: '窗口' | '选题' | '候选' | '字幕'; i
 export type HighlightFailure = Omit<HighlightWork, 'since' | 'attempt'> & { reason: string }
 export type HighlightRunStatus = {
   outcome: 'running' | 'partial' | 'failed' | 'complete' | 'empty' | 'cancelled' | 'stale'
-  windows: number; scanned: number; candidates: number; reviewed: number; approved: number; rejected: number
-  captions: number; requests: number; reused: number; revision: number
+  windows: number; scanned: number; windowsProcessed?: number; windowsFailed?: number
+  candidates: number; reviewed: number; approved: number; rejected: number; candidatesFailed?: number
+  captions: number; requests: number; reused: number; retries?: number; revision: number
   active: HighlightWork[]; failures: HighlightFailure[]; reason?: string
+}
+export type ResumableHighlightJob = {
+  jobId: number
+  skill: string
+  skillLabel: string
+  status: string
+  windows: number
+  scanned: number
+  windowsProcessed: number
+  windowsFailed: number
+  candidates: number
+  reviewed: number
+  approved: number
+  failures: number
+  updatedAt: number
 }
 export type ChatItem = {
   kind: 'user' | 'assistant' | 'error' | 'tool'
@@ -151,6 +167,7 @@ export type Catalog = {
   providers: { id: string; name: string; ready: boolean; disabled: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
   selection: Record<'chat' | 'background' | 'audio', ModelChoice | null>
   thinking: 'off' | 'low' | 'medium' | 'high'
+  highlightThinking: 'off' | 'low' | 'medium' | 'high'
   highlightReview: HighlightReviewConfig
 }
 export type ProviderLogin = {
@@ -174,6 +191,7 @@ export type SkillCatalog = { selected: string; enabled: string[]; skills: SkillI
 export const agentInputs = {
   aiCatalog: z.undefined(),
   setVisualHighlightReview: z.boolean(),
+  setHighlightThinking: z.enum(['off', 'low', 'medium', 'high']),
   aiLogin: z.string().min(1).max(160),
   aiLoginState: z.undefined(),
   aiLoginOpen: z.undefined(),
@@ -227,7 +245,13 @@ export const agentInputs = {
     limit: id.max(200).optional(), offset: ms.optional(),
   }).optional(),
   insights: id,
-  aiSummary: z.union([id, z.object({ id, skill: skillName.optional(), skills: z.array(skillName).min(1).optional() })]),
+  highlightResumable: z.object({ id, skill: skillName.optional(), skills: z.array(skillName).min(1).optional() }),
+  aiSummary: z.union([id, z.object({
+    id,
+    skill: skillName.optional(),
+    skills: z.array(skillName).min(1).optional(),
+    mode: z.enum(['auto', 'resume', 'fresh']).optional(),
+  })]),
   highlightSkills: z.undefined(),
   setHighlightSkills: z.array(skillName).min(1),
   setHighlightSkill: skillName,
@@ -255,6 +279,7 @@ export interface AgentResults {
   aiLogout: void
   aiCatalog: Catalog
   setVisualHighlightReview: void
+  setHighlightThinking: void
   aiChoose: void
   aiProviderKey: void
   aiTestProvider: ProviderTest
@@ -279,6 +304,7 @@ export interface AgentResults {
   aiDecide: Card
   allHighlights: { items: HighlightFeedItem[]; total: number; autoCount: number; acceptedCount: number }
   insights: Insights
+  highlightResumable: ResumableHighlightJob[]
   aiSummary: number[]
   highlightSkills: SkillCatalog
   setHighlightSkills: SkillCatalog

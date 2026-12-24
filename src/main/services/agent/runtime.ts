@@ -166,17 +166,31 @@ export class AgentSettings {
       throw e
     }))
   }
-  private prefs(): Pick<Catalog, 'selection' | 'thinking'> {
+  private prefs(): Pick<Catalog, 'selection' | 'thinking' | 'highlightThinking'> {
     const row = this.db.prepare("SELECT value FROM media_settings WHERE key='pi.selection'").pluck().get() as
       | string
       | undefined
-    if (row) return JSON.parse(row)
+    if (row) {
+      const parsed = JSON.parse(row) as Partial<Pick<Catalog, 'selection' | 'thinking' | 'highlightThinking'>>
+      return {
+        selection: parsed.selection ?? { chat: null, background: null, audio: null },
+        thinking: parsed.thinking ?? 'off',
+        highlightThinking: parsed.highlightThinking ?? 'off',
+      }
+    }
     const old = this.read()
     const legacy = (r: Role) => (old[r].model ? { provider: 'lcut-' + r, id: old[r].model } : null)
     return {
       selection: { chat: legacy('chat'), background: legacy('background'), audio: null },
       thinking: 'off',
+      highlightThinking: 'off',
     }
+  }
+  setHighlightThinking(level: Catalog['thinking']) {
+    const prefs = this.prefs()
+    prefs.highlightThinking = level
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('pi.selection',?)")
+      .run(JSON.stringify(prefs))
   }
   automation(input: Params<'automation'>) {
     this.db
@@ -460,11 +474,12 @@ export class AgentSettings {
     return this.agentFor(await this.resolve(role), systemPrompt, tools, messages)
   }
   async highlightSession() {
-    const background = await this.resolve('background')
+    const highlightThinking = this.prefs().highlightThinking
+    const background = { ...(await this.resolve('background')), thinking: highlightThinking }
     const visual = await this.visualReviewModel()
-    const chat = visual?.role === 'chat' ? await this.resolve('chat', true) : background
+    const chat = visual?.role === 'chat' ? { ...(await this.resolve('chat', true)), thinking: highlightThinking } : background
     const describe = ({ model, thinking }: typeof background) =>
-      [model.provider, model.id, model.api, model.baseUrl, model.input, thinking]
+      [model.provider, model.id, model.api, model.baseUrl, model.input, model.reasoning ? thinking : 'off']
     return { visual, configuration: [describe(background), visual?.role ?? null, describe(chat), this.read().visualHighlightReview],
       agent: (role: Role, prompt: string) => this.agentFor(role === 'chat' ? chat : background, prompt, [], []) }
   }

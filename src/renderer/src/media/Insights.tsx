@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { Highlight, Insights } from '../../../shared/ipc/agent'
+import type { Highlight, Insights, ResumableHighlightJob } from '../../../shared/ipc/agent'
 import { media, useActions } from './common'
 
 import { RangeSummary } from './RangeSummary'
@@ -49,8 +49,33 @@ export function Highlights({
     actions: { act, busy, setNotice },
   } = state
   const [override, setOverride] = useState('')
+  const [resumePrompt, setResumePrompt] = useState<ResumableHighlightJob[] | null>(null)
   const { catalog } = useHighlightSkills(active)
   const skill = catalog?.skills.some((s) => s.name === override) ? override : ''
+  useEffect(() => { setResumePrompt(null) }, [id, skill])
+
+  const submit = (mode: 'auto' | 'resume' | 'fresh') =>
+    void act(async () => {
+      const jobs = await media('aiSummary', { id, skill: skill || undefined, mode })
+      setResumePrompt(null)
+      setNotice(
+        mode === 'resume'
+          ? '已恢复并排队 ' + jobs.length + ' 个未完成高光任务'
+          : '已按 ' + jobs.length + ' 个策略加入分析队列',
+      )
+    })
+
+  const startAnalyze = () =>
+    void act(async () => {
+      const resumable = await media('highlightResumable', { id, skill: skill || undefined }).catch(() => [])
+      if (resumable.length) {
+        setResumePrompt(resumable)
+        return
+      }
+      const jobs = await media('aiSummary', { id, skill: skill || undefined, mode: 'fresh' })
+      setNotice('已按 ' + jobs.length + ' 个策略加入分析队列')
+    })
+
   return (
     <section className="panel media-box ai-highlights">
       <div className="media-row">
@@ -60,14 +85,33 @@ export function Highlights({
             <option value="">全部已启用策略（{catalog?.enabled.length ?? 0} 项）</option>
             {catalog?.skills.map((s) => <option key={s.name} value={s.name}>{s.label}</option>)}
           </select>
-          <button
-            disabled={busy}
-            onClick={() => void act(async () => setNotice('已按 ' + (await media('aiSummary', { id, skill: skill || undefined })).length + ' 个策略加入分析队列'))}
-          >
-            从头分析摘要与高光
+          <button disabled={busy} onClick={startAnalyze}>
+            分析摘要与高光
           </button>
         </div>
       </div>
+      {resumePrompt && resumePrompt.length > 0 && (
+        <div className="panel media-box media-stack" role="alert">
+          <b>检测到配置与字幕完全一致的未完成高光任务</b>
+          <small>
+            {resumePrompt.map((item) =>
+              `${item.skillLabel}（#${item.jobId} · 已通过 ${item.scanned}/${item.windows} 窗${item.approved > 0 ? ` · 已过审 ${item.approved} 条` : ''}）`
+            ).join('；')}
+            。优先续跑可复用已保存进度并保留原有高光。
+          </small>
+          <div className="buttons">
+            <button className="primary sm" disabled={busy} onClick={() => submit('resume')}>
+              继续未完成部分（推荐）
+            </button>
+            <button className="sm" disabled={busy} onClick={() => submit('fresh')}>
+              忽略检查点从头分析
+            </button>
+            <button className="sm ghost" disabled={busy} onClick={() => setResumePrompt(null)}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
       <p className="ai-summary">{data.summary || '暂无录像摘要。'}</p>
       {data.highlights.map((h) => (
         <article key={h.id} onClick={(e) => {

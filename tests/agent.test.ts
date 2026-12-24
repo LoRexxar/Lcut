@@ -144,7 +144,7 @@ test('模型选择仅列出适合当前用途的已授权模型，授权状态�
   assert.deepEqual(readyModels(models, 'audio').map((m) => m.id), ['gemini-pro', 'gpt-audio'])
   models[0].ready = models[1].ready = false
   assert.deepEqual(readyModels(models, 'audio'), [])
-  const catalog: Catalog = { models, selection: { chat: null, background: null, audio: null }, thinking: 'off', providers: [],
+  const catalog: Catalog = { models, selection: { chat: null, background: null, audio: null }, thinking: 'off', highlightThinking: 'off', providers: [],
     highlightReview: { enabled: true, model: null } }
   assert.match(audioEmptyMessage(catalog), /配置提供商授权/)
   catalog.providers.push({ id: 'anthropic', name: 'Anthropic', ready: true, disabled: false, signedIn: false, local: false, oauth: false })
