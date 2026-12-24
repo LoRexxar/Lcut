@@ -1,10 +1,12 @@
 import type { Store } from '../../db'
 import type { LibraryFolder } from '../../../shared/ipc/management'
+import { visibleLocation } from './visibility'
 
 type Db = Store['sqlite']
 const feedGroups = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-  JOIN library_groups g ON g.id=d.group_id WHERE l.recording_id=r.id AND l.state='present' AND NOT d.is_cache`
-export const feedGroupFilter = `(@group IS NULL OR EXISTS(SELECT 1 ${feedGroups} AND g.id=@group))`
+  JOIN library_groups g ON g.id=d.group_id WHERE l.recording_id=r.id AND ${visibleLocation('l', 'd')}`
+export const feedGroupFilter = `EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+  WHERE l.recording_id=r.id AND ${visibleLocation('l', 'd')} AND (@group IS NULL OR d.group_id=@group))`
 export const feedGroupName = `(SELECT group_concat(name,'、') FROM
   (SELECT DISTINCT g.name ${feedGroups} AND (@group IS NULL OR g.id=@group) ORDER BY g.name))`
 
@@ -23,7 +25,7 @@ export function parseGroupSkills(value: string | null) {
 
 export const highlightLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
   LEFT JOIN library_groups g ON g.id=d.group_id
-  WHERE l.state='present' AND d.enabled AND NOT d.is_cache AND d.auto_highlights`
+  WHERE ${visibleLocation('l', 'd')} AND d.auto_highlights`
 
 export function autoHighlightSkills<T extends string[] | null>(db: Db, recordingId: number, fallbackEnabled: T): string[] | T {
   const value = db.prepare(`
@@ -40,7 +42,7 @@ export function folders(db: Db, groupId?: number, directoryId?: number) {
   const rows = db.prepare(`
     SELECT d.id directoryId,d.name directoryName,d.kind,l.relative_path relativePath,l.recording_id recordingId
     FROM storage_directories d
-    LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
+    LEFT JOIN recording_locations l ON l.directory_id=d.id AND ${visibleLocation('l', 'd')}
     WHERE d.enabled AND NOT d.is_cache AND (@group IS NULL OR d.group_id=@group)
       AND (@dir IS NULL OR d.id=@dir)
     ORDER BY d.priority DESC,d.id

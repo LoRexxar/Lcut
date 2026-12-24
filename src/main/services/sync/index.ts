@@ -90,6 +90,7 @@ export class Sync {
     private enqueue: (type: 'sync' | 'pull', task: SyncTask) => number,
     private quietMs = () => 0,
     private ready?: (id: number, dir: number, state: AsrReadiness) => void,
+    private unavailable?: (ids: number[]) => void,
   ) {
     this.db
       .prepare("INSERT OR IGNORE INTO media_settings(key,value) VALUES('transfer_namespace',?)")
@@ -328,12 +329,12 @@ export class Sync {
       }
       p(Math.floor(((i + 1) * 98) / files.length))
     }
-    this.db.transaction(() => {
-      for (const l of prior.values())
-        this.db
-          .prepare("UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=?")
-          .run(l.id)
-    })()
+    const missing = [...prior.values()].filter((loc) => !excluded(loc.file, roots))
+    if (missing.length) {
+      this.db.prepare(`UPDATE recording_locations SET state='missing',verified_at=NULL
+        WHERE id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(missing.map(({ id }) => id)))
+      this.unavailable?.([...new Set(missing.map(({ recordingId }) => recordingId))])
+    }
     if (skipped) return '已跳过 ' + skipped + ' 个暂不可索引的文件。' + errors.join('；')
   }
   private observeNas(d: ReturnType<Storage['dirs']>[number], e: Entry) {

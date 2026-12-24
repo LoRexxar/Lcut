@@ -108,7 +108,11 @@ test('两个目录的同一录像经过静默守卫后共用资产，移除目�
     await fs.rename(copy, copy + '.offline')
     await service.scan(2, () => {}, signal)
     assert.equal(await service.source(record.id), null)
-    assert.equal(service.list({}).length, 1)
+    assert.equal(service.list({}).length, 0)
+    assert.equal(db.sqlite.prepare('SELECT count(*) FROM recordings').pluck().get(), 1)
+    await fs.rename(copy + '.offline', copy)
+    await service.scan(2, () => {}, signal)
+    assert.equal(service.list({})[0]?.id, record.id)
   } finally {
     await service.stop()
     await manager.stop()
@@ -144,6 +148,9 @@ test('导入、纠偏、滑窗与维度切换后，离线录像的混合检索�
     db.sqlite.exec(
       "INSERT INTO recordings(id,title,streamer_name,recorded_at) VALUES(1,'录像','甲',100),(2,'其他','乙',200)",
     )
+    db.sqlite.exec(`INSERT INTO storage_directories(id,kind,name,path) VALUES(1,'zspace','极空间','归档');
+      INSERT INTO recording_locations(recording_id,directory_id,relative_path,state)
+      VALUES(1,1,'录像.mp4','present'),(2,1,'其他.mp4','present')`)
     const lines = parseSubtitles(
       '1\n00:00:01,000 --> 00:00:04,000\n开饭星空\n\n2\n00:01:05,000 --> 00:01:10,000\n第二句\n\n3\n00:01:23,000 --> 00:01:25,000\n结束',
     )
@@ -394,7 +401,7 @@ test('字幕来源范围按实际副本与同步状态筛选，关键词和向�
     }
     for (const [id, dir, state] of [[1,1,'present'],[2,2,'present'],[3,1,'present'],[3,2,'present'],[4,1,'evicted'],[4,2,'present'],[5,1,'missing']] as const)
       location.run(id, dir, titles[id - 1] + '.mp4', state)
-    const expected = { all: [1,2,3,4,5], local: [1,3], zspace: [2,3,4], local_only: [1,5], nas_only: [2,4], synced: [3] }
+    const expected = { all: [1,2,3,4], local: [1,3], zspace: [2,3,4], local_only: [1], nas_only: [2,4], synced: [3] }
     for (const mode of ['keyword','semantic'] as const) {
       if (mode === 'semantic') {
         config.save({ cloud: { baseUrl: '', model: '' }, embedding: { baseUrl: 'http://127.0.0.1/fixture', model: 'embed' }, hotwords: '', quietSeconds: 1 })

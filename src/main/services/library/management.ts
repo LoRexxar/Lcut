@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { basename, extname, join, posix } from 'node:path'
 import { rm } from 'node:fs/promises'
 import type { Store } from '../../db'
+import { visibleLocation, visibleRecording } from './visibility'
 import type { Sync, SyncTask } from '../sync'
 import type { Library } from './index'
 import type { AsrEngine } from '../../../shared/ipc/agent'
@@ -116,7 +117,7 @@ export class LibraryManagement {
       SELECT g.id,g.name,count(DISTINCT CASE WHEN d.auto_highlights THEN d.id END) highlightDirCount,g.highlight_skill highlightSkill,
         count(DISTINCT d.id) directoryCount,count(DISTINCT l.recording_id) recordingCount
       FROM library_groups g LEFT JOIN storage_directories d ON d.group_id=g.id AND NOT d.is_cache
-      LEFT JOIN recording_locations l ON l.directory_id=d.id AND l.state='present'
+      LEFT JOIN recording_locations l ON l.directory_id=d.id AND ${visibleLocation('l', 'd')}
       GROUP BY g.id ORDER BY g.sort_order,g.id
     `).all() as LibraryGroup[]).map((group) => {
       const highlightSkills = parseGroupSkills(group.highlightSkill)
@@ -167,7 +168,7 @@ export class LibraryManagement {
       this.db
         .prepare(
           `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.auto_highlights autoHighlights,d.excluded_subdirs_json excludedSubdirsJson,d.group_id groupId,g.name groupName,
-          (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND l.state='present') recordingCount
+          (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND ${visibleLocation('l', 'd')}) recordingCount
           FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
           WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
@@ -216,7 +217,7 @@ export class LibraryManagement {
     return this.db
       .prepare(
         `SELECT id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,file_size size,
-      asr_status asrStatus,sync_status syncStatus,tags_json tags,thumb_path thumb FROM recordings WHERE id=?`,
+      asr_status asrStatus,sync_status syncStatus,tags_json tags,thumb_path thumb FROM recordings r WHERE id=? AND ${visibleRecording('r.id')}`,
       )
       .get(id) as RecordRow | undefined
   }
@@ -228,7 +229,7 @@ export class LibraryManagement {
       CASE WHEN d.is_cache THEN 'cache' ELSE d.kind END kind,d.priority,l.relative_path file,
       coalesce(l.observed_size,r.file_size) size,l.verified_at verifiedAt,l.observed_mtime mtime,r.fast_fingerprint hash,r.duration_ms duration,d.enabled
       FROM recording_locations l JOIN recordings r ON r.id=l.recording_id JOIN storage_directories d ON d.id=l.directory_id
-      WHERE l.state='present' AND (@recording IS NULL OR l.recording_id=@recording)
+      WHERE ${visibleLocation('l', 'd')} AND (@recording IS NULL OR l.recording_id=@recording)
         AND (@group IS NULL OR d.group_id=@group) AND (@dir IS NULL OR l.directory_id=@dir) ORDER BY l.id`,
         )
         .all({ recording: recordingId ?? null, group: groupId ?? null, dir: directoryId ?? null }) as Omit<Copy, 'format'>[]

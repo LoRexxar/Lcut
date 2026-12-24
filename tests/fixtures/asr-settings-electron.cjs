@@ -57,6 +57,10 @@ async function verify() {
     const insert = db.sqlite.prepare("INSERT INTO recordings(title,asr_status,recorded_at) VALUES(?,'failed',?)")
     const first = Number(insert.run('失败样片一', 100).lastInsertRowid)
     const second = Number(insert.run('失败样片二', 200).lastInsertRowid)
+    const manualDir = db.sqlite.prepare("INSERT INTO storage_directories(kind,name,path) VALUES('local','转写测试','D:/fixture-retry')").run().lastInsertRowid
+    const manualLocation = db.sqlite.prepare("INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,?,?)")
+    manualLocation.run(first, manualDir, '失败样片一.mp4')
+    manualLocation.run(second, manualDir, '失败样片二.mp4')
     const existing = queue.enqueue('asr', { id: second, engine: 'offline' }, 1)
     const failed = db.sqlite.prepare("INSERT INTO jobs(type,status,payload_json,last_error) VALUES('asr','failed',?,?)")
     failed.run(JSON.stringify({ id: first }), '输入音轨不可读')

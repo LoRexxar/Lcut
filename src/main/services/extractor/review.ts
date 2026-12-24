@@ -7,6 +7,7 @@ import type { Params } from '../../../shared/ipc/media'
 import type { Source } from '../source'
 import { parseSubtitles } from '../asr/subtitles'
 import { Extractor, type LockedMusic } from './index'
+import { visibleAsset, visibleDraft, visibleRecording } from '../library/visibility'
 
 type DraftRow = Omit<ManagedClip, 'music' | 'range' | 'hasCaptions'> & {
   rangeJson: string; captionJson: string | null; musicJson: string | null
@@ -21,8 +22,8 @@ export class ClipReview {
   constructor(private db: Store['sqlite'], private extractor: Extractor, private source: (id: number) => Promise<Source | null>) {}
 
   private row(id: number) {
-    const row = this.db.prepare(rows + ' WHERE d.id=?').get(id) as DraftRow | undefined
-    if (!row) throw new Error('待编辑片段已移除')
+    const row = this.db.prepare(rows + ` WHERE d.id=? AND ${visibleDraft('d')}`).get(id) as DraftRow | undefined
+    if (!row) throw new Error('审阅素材当前不可用，恢复文件或取消排除后可继续编辑')
     return { ...row, range: JSON.parse(row.rangeJson) as Interval,
       captions: row.captionJson ? JSON.parse(row.captionJson) as SavedCaptions : null,
       music: row.musicJson ? JSON.parse(row.musicJson) as LockedMusic : undefined }
@@ -44,7 +45,7 @@ export class ClipReview {
   }
 
   list(recordingId?: number) {
-    return (this.db.prepare(rows + ' WHERE (? IS NULL OR d.recording_id=?) ORDER BY d.updated_at DESC,d.id DESC')
+    return (this.db.prepare(rows + ` WHERE (? IS NULL OR d.recording_id=?) AND ${visibleDraft('d')} ORDER BY d.updated_at DESC,d.id DESC`)
       .all(recordingId ?? null, recordingId ?? null) as DraftRow[]).map((row) => this.card(row))
   }
 
@@ -58,7 +59,7 @@ export class ClipReview {
       range = { startMs, endMs, title, segments }
     } else if ('assetId' in input) {
       const asset = this.db.prepare(`SELECT a.recording_id recordingId,a.duration_ms durationMs,a.title,a.source_type source,
-        c.segments_json segments FROM publish_assets a LEFT JOIN extracted_clips c ON c.id=a.extracted_clip_id WHERE a.id=?`)
+        c.segments_json segments FROM publish_assets a LEFT JOIN extracted_clips c ON c.id=a.extracted_clip_id WHERE a.id=? AND ${visibleAsset('a')}`)
         .get(input.assetId) as { recordingId: number | null; durationMs: number; title: string; source: string; segments: string | null } | undefined
       if (!asset) throw new Error('成片不存在')
       recordingId = asset.recordingId
@@ -70,6 +71,8 @@ export class ClipReview {
       }
     } else {
       recordingId = input.recordingId
+      if (!this.db.prepare(`SELECT 1 WHERE ${visibleRecording('?')}`).get(recordingId))
+        throw new Error('原片没有可用来源，请检查目录和排除规则')
       range = input.range
     }
     const duration = assetId ? this.extractor.playbackAsset(assetId)?.durationMs : this.extractor.recording(recordingId!).durationMs

@@ -12,6 +12,7 @@ import type { Store } from '../../db'
 import type { SidecarManager } from '../../sidecars/manager'
 import type { Directory, Params, Recording, WaitingFile } from '../../../shared/ipc/media'
 import { WaitForRecording } from '../queue'
+import { visibleLocation, visibleRecording } from './visibility'
 
 const video = /\.(mp4|flv|ts|mkv|mov)$/i
 const sample = 1024 * 1024
@@ -112,11 +113,26 @@ export class Library {
     private nas?: {
       ready: (recording: number, dir: number, state: AsrReadiness) => void
       changed?: () => void
+      unavailable?: (ids: number[]) => void
       match: (size: number, hash: string, signal: AbortSignal) => Promise<number | undefined>
       source: (id: number, hydrate: boolean, locationId?: number) => Promise<string | null>
       stream?: (id: number, locationId: number, hydrate: boolean) => Promise<RemoteSource | null>
     },
   ) {}
+
+  private markMissing(directory: number, exact: string, subtree = false) {
+    const path = locationPath('recording_locations')
+    return this.db.prepare(`UPDATE recording_locations SET state='missing',verified_at=NULL
+      WHERE directory_id=@directory AND state='present' AND (
+        ${path}=@exact COLLATE NOCASE OR (@subtree AND substr(${path},1,length(@exact)+1)=(@exact||'/') COLLATE NOCASE))
+      RETURNING recording_id`).pluck().all({ directory, exact: slashPath(exact), subtree: +subtree }) as number[]
+  }
+
+  private notifyMissing(ids: number[]) {
+    if (!ids.length) return
+    this.nas?.unavailable?.([...new Set(ids)])
+    this.nas?.changed?.()
+  }
 
   directories(): Directory[] {
     const rows = this.db
@@ -278,17 +294,20 @@ export class Library {
     this.watchers.set(id, item)
     watcher
       .on('all', (event, path) => {
-        if (!video.test(path)) return
+        const subtree = event === 'unlinkDir'
+        if (!subtree && !video.test(path)) return
         const rel = relative(d.path, path),
           key = d.id + '/' + rel
         if (excluded(rel, roots)) return
-        if (event === 'unlink') {
-          this.forget(key)
-          this.db
-            .prepare(
-              "UPDATE recording_locations SET state='missing' WHERE directory_id=? AND relative_path=?",
-            )
-            .run(id, rel)
+        if (event === 'unlink' || subtree) {
+          if (!rel) return
+          void Promise.all([fileStat(d.path), fileStat(path)]).then(([root, current]) => {
+            if (!root?.isDirectory() || current || this.watchers.get(id) !== item) return
+            this.forget(key)
+            if (subtree) for (const [residentKey, resident] of this.residents)
+              if (resident.dir === id && excluded(resident.file, [slashPath(rel).toLowerCase()])) this.forget(residentKey)
+            this.notifyMissing(this.markMissing(id, rel, subtree))
+          }).catch((error) => console.error('核实录像移除失败', error))
         } else if (event === 'add' || event === 'change') {
           void observeStat(path)
             .then((st) => {
@@ -346,18 +365,23 @@ export class Library {
           observed.set(rel, s)
       }
     }
-    if (await fileStat(d.path)) await walk(d.path)
+    if (!(await fileStat(d.path))?.isDirectory()) return
+    await walk(d.path)
     if (!valid()) return
-    this.db.transaction(() => {
-      const mark = this.db.prepare(
-        "UPDATE recording_locations SET state='missing' WHERE directory_id=? AND relative_path=?",
-      )
-      for (const p of prior) if (p.state === 'present' && !seen.has(p.path)) mark.run(id, p.path)
-    })()
+    if (!(await fileStat(d.path))?.isDirectory() || !valid()) return
+    const current = this.directories().find((dir) => dir.id === id)!
+    const excludedNow = excludedPaths(this.directories(), current)
+    const missingPaths = prior.filter(({ path, state }) => state === 'present' && !seen.has(path) &&
+      !excluded(path, roots) && !excluded(path, excludedNow)).map(({ path }) => path)
+    const missingIds = missingPaths.length ? this.db.prepare(`UPDATE recording_locations SET state='missing',verified_at=NULL
+      WHERE directory_id=? AND state='present' AND relative_path IN (SELECT value FROM json_each(?))
+      RETURNING recording_id`).pluck().all(id, JSON.stringify(missingPaths)) as number[] : []
+    this.notifyMissing(missingIds)
     const total = observed.size
     const errors: string[] = []
     for (const [rel, st] of observed) {
-      this.observe(d, rel, st, false)
+      if (excluded(rel, excludedNow)) { observed.delete(rel); continue }
+      this.observe(current, rel, st, false)
       const resident = this.residents.get(d.id + '/' + rel)
       if (requested && resident) resident.requested = true
     }
@@ -484,7 +508,9 @@ export class Library {
           this.forget(key)
           return
         }
-        if (excluded(rel, excludedPaths(this.directories(), d))) {
+        const mounts = this.directories()
+        const current = mounts.find((mount) => mount.id === d.id && mount.enabled && mount.path === d.path)
+        if (!current || excluded(rel, excludedPaths(mounts, current))) {
           this.forget(key)
           return
         }
@@ -628,19 +654,22 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT r.id,title,coalesce(streamer_name,'') streamerName,coalesce(category,'') category,coalesce(tags_json,'[]') tags,
-      sync_status syncStatus,duration_ms durationMs,file_size size,${status} asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
+      CASE WHEN EXISTS(SELECT 1 FROM recording_locations vl JOIN storage_directories vd ON vd.id=vl.directory_id
+        WHERE vl.recording_id=r.id AND vd.kind<>d.kind AND ${visibleLocation('vl', 'vd')}) THEN 'synced'
+        WHEN d.kind='zspace' THEN 'nas_only' ELSE 'local_only' END syncStatus,
+      duration_ms durationMs,file_size size,${status} asrStatus,recorded_at recordedAt,thumb_path IS NOT NULL hasThumb,
       shown.relative_path path,d.id directoryId,d.name directoryName
       FROM recordings r LEFT JOIN recording_locations shown ON shown.id=(
         SELECT loc.id FROM recording_locations loc JOIN storage_directories dirs ON dirs.id=loc.directory_id
-        WHERE loc.recording_id=r.id AND (@group IS NULL OR (dirs.group_id=@group AND loc.state='present'))
+        WHERE loc.recording_id=r.id AND ${visibleLocation('loc', 'dirs')} AND (@group IS NULL OR dirs.group_id=@group)
           AND (@dir IS NULL OR loc.directory_id=@dir)
           AND (@folder IS NULL OR (dirs.enabled AND loc.state='present'
             AND (@folder='' OR substr(${path},1,length(@folder)+1)=(@folder||'/') COLLATE NOCASE)
             AND (@subfolders OR instr(substr(${path},CASE WHEN @folder='' THEN 1 ELSE length(@folder)+2 END),'/')=0)))
-        ORDER BY loc.state='present' DESC,dirs.is_cache,loc.id LIMIT 1
+        ORDER BY dirs.priority DESC,loc.id LIMIT 1
       ) LEFT JOIN storage_directories d ON d.id=shown.directory_id
-      WHERE ((@dir IS NULL AND @group IS NULL) OR shown.id IS NOT NULL)
-      AND (@storage='' OR sync_status=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR (${status})=@status)
+      WHERE shown.id IS NOT NULL
+      AND (@storage='' OR syncStatus=@storage) AND (@stream='' OR streamer_name=@stream) AND (@status='' OR (${status})=@status)
       AND (@q='' OR instr(lower(title||' '||coalesce(tags_json,'')||' '||coalesce(category,'')||' '||coalesce(streamer_name,'')),lower(@q))>0)
       AND (@category='' OR category=@category) AND (@from IS NULL OR recorded_at>=@from) AND (@until IS NULL OR recorded_at<@until)
       ORDER BY ${order} LIMIT @limit OFFSET @offset`,
@@ -797,6 +826,7 @@ export class Library {
   }
 
   async pick(id: number, hydrate = true, stream = true, localOnly = false): Promise<Source | null> {
+    if (!this.db.prepare(`SELECT 1 WHERE ${visibleRecording('?')}`).get(id)) return null
     for (const v of this.residents.values()) if (v.partial === id) return v.path
     const { readPolicy } = libraryPolicies(this.db)
     const rows = this.db
@@ -844,11 +874,8 @@ export class Library {
       } catch (error) {
         if (!missing(error)) continue
       }
-      this.db
-        .prepare(
-          "UPDATE recording_locations SET state='missing',verified_at=NULL WHERE id=? AND state='present'",
-        )
-        .run(r.id)
+      if ((await fileStat(r.path).catch(() => undefined))?.isDirectory())
+        this.notifyMissing(this.markMissing(r.dir, r.file))
     }
     return null
   }

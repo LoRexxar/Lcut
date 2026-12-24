@@ -3,17 +3,18 @@ import type { Store } from '../../db'
 import type { Cue, Params, SearchHit } from '../../../shared/ipc/media'
 import type { MediaSettings } from '../asr/config'
 import { cueFields } from '../asr/subtitles'
+import { sourceStatus, visibleLocation, visibleRecording } from '../library/visibility'
 
 const responseSchema = z.object({
   data: z.array(z.object({ index: z.number().int(), embedding: z.array(z.number()).min(1).max(8192) })),
 })
-const scope = `t.is_active=1 AND ((@group IS NULL AND @dir IS NULL) OR EXISTS(
+const scope = `t.is_active=1 AND EXISTS(
   SELECT 1 FROM recording_locations loc JOIN storage_directories d ON d.id=loc.directory_id
-  WHERE loc.recording_id=r.id AND (@dir IS NULL OR d.id=@dir)
-    AND (@group IS NULL OR (d.group_id=@group AND loc.state='present'))))
- AND (@source='all' OR r.sync_status=@source OR EXISTS(
+  WHERE loc.recording_id=r.id AND ${visibleLocation('loc', 'd')} AND (@dir IS NULL OR d.id=@dir)
+    AND (@group IS NULL OR d.group_id=@group))
+ AND (@source='all' OR (@source IN ('synced','nas_only','local_only') AND (${sourceStatus('r.id')})=@source) OR EXISTS(
    SELECT 1 FROM recording_locations replica JOIN storage_directories dir ON dir.id=replica.directory_id
-   WHERE replica.recording_id=r.id AND replica.state='present' AND dir.kind=@source
+   WHERE replica.recording_id=r.id AND ${visibleLocation('replica', 'dir')} AND dir.kind=@source
      AND (@group IS NULL OR dir.group_id=@group)))
  AND (@stream='' OR r.streamer_name=@stream) AND (@from IS NULL OR r.recorded_at>=@from) AND (@until IS NULL OR r.recorded_at<@until)`
 
@@ -186,7 +187,9 @@ export class SubtitleSearch {
       }
     }
     const get = this.db.prepare(
-      `SELECT ${cueFields},s.transcript_id tid,r.id recordingId,r.title,r.sync_status syncStatus,coalesce(r.streamer_name,'') streamer FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id AND t.is_active=1 JOIN recordings r ON r.id=t.recording_id WHERE s.id=?`,
+      `SELECT ${cueFields},s.transcript_id tid,r.id recordingId,r.title,${sourceStatus('r.id')} syncStatus,
+      coalesce(r.streamer_name,'') streamer FROM transcript_segments s JOIN transcripts t ON t.id=s.transcript_id AND t.is_active=1
+      JOIN recordings r ON r.id=t.recording_id WHERE s.id=? AND ${visibleRecording('r.id')}`,
     )
     const around = this.db.prepare(
       `SELECT ${cueFields} FROM transcript_segments s WHERE s.transcript_id=? AND s.text<>'' AND s.end_ms>=? AND s.start_ms<=? ORDER BY s.seq`,

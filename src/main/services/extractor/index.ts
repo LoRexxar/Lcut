@@ -1,4 +1,5 @@
 import { feedGroupFilter, feedGroupName } from '../library/groups'
+import { visibleAsset, visibleRecording } from '../library/visibility'
 import { activeDuration, segmentJson, segmentsOf, storedSegments } from '../../../shared/ipc/clips'
 import type { ClipFilter, LibraryAsset, Favorite } from '../../../shared/ipc/clips'
 import { sourceExtension, sourceInput, type Source } from '../source'
@@ -149,7 +150,7 @@ export class Extractor {
     const rows = this.db.prepare(`
       SELECT h.id,h.recording_id recordingId,r.title recordingTitle,h.title,h.start_ms startMs,h.end_ms endMs,h.segments_json segmentsJson
       FROM highlights h JOIN recordings r ON r.id=h.recording_id
-      WHERE h.source='favorite' ORDER BY h.id DESC
+      WHERE h.source='favorite' AND ${visibleRecording('r.id')} ORDER BY h.id DESC
     `).all() as (Favorite & { segmentsJson: string | null })[]
     return rows.map(storedSegments)
   }
@@ -662,7 +663,7 @@ export class Extractor {
       .prepare(
         `SELECT a.id,a.extracted_clip_id clipId,a.title,a.file_path path,a.duration_ms durationMs,a.source_type source,
       c.extract_mode mode,c.start_ms startMs,c.end_ms endMs FROM publish_assets a LEFT JOIN extracted_clips c ON c.id=a.extracted_clip_id
-      WHERE a.recording_id=? AND a.source_type IN ('extracted_clip','external_refined') ORDER BY a.id DESC`,
+      WHERE a.recording_id=? AND ${visibleAsset('a')} AND a.source_type IN ('extracted_clip','external_refined') ORDER BY a.id DESC`,
       )
       .all(id) as Asset[]
   }
@@ -670,24 +671,22 @@ export class Extractor {
     const rows = this.db.prepare(`
       SELECT a.id,a.extracted_clip_id clipId,a.title,a.file_path path,a.duration_ms durationMs,
         a.source_type source,c.extract_mode mode,c.start_ms startMs,c.end_ms endMs,
-        a.recording_id recordingId,r.title recordingTitle,a.created_at createdAt,${feedGroupName} groupName
+        a.recording_id recordingId,r.title recordingTitle,a.created_at createdAt,${feedGroupName} groupName,
+        lcut_asset_size(a.file_path) fileSize,${visibleRecording('r.id')} sourceAvailable
       FROM publish_assets a LEFT JOIN extracted_clips c ON c.id=a.extracted_clip_id
       LEFT JOIN recordings r ON r.id=a.recording_id
-      WHERE ${feedGroupFilter}
+      WHERE ${visibleAsset('a')} AND (@group IS NULL OR ${feedGroupFilter})
         AND (@recording IS NULL OR r.id=@recording) AND (@source='all' OR a.source_type=@source)
         AND (instr(lower(a.title),lower(@keyword)) OR instr(lower(r.title),lower(@keyword)))
       ORDER BY a.created_at DESC,a.id DESC
     `).all({ group: filter.groupId ?? null, recording: filter.recordingId ?? null,
       source: filter.source ?? 'all', keyword: filter.keyword?.trim() ?? '' }) as LibraryAsset[]
-    return Promise.all(rows.map(async (row) => {
-      const file = await stat(row.path).catch(() => null)
-      return { ...row, exists: !!file?.isFile(), fileSize: file?.size ?? null }
-    }))
+    return rows.map(({ sourceAvailable, ...row }) => ({ ...row, exists: true, sourceAvailable: !!sourceAvailable }))
   }
 
   playbackAsset(id: number) {
-    return this.db.prepare(`SELECT file_path path, duration_ms durationMs, NULL audioCodec FROM publish_assets
-      WHERE id=?`).get(id) as
+    return this.db.prepare(`SELECT file_path path, duration_ms durationMs, NULL audioCodec FROM publish_assets a
+      WHERE id=? AND ${visibleAsset('a')}`).get(id) as
       { path: string; durationMs: number; audioCodec: null } | undefined
   }
 

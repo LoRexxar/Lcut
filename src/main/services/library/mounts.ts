@@ -1,6 +1,7 @@
 import { sep } from 'node:path'
 import type { Store } from '../../db'
 import { locationPath, slashPath } from './groups'
+import { visibleRecording } from './visibility'
 
 type Db = Store['sqlite']
 export type Mount = { id: number; path: string; enabled: boolean; excludedSubdirs?: string[] }
@@ -103,14 +104,12 @@ export function excluded(path: string, roots: string[]) {
   return roots.some((root) => value === root || value.startsWith(root + '/'))
 }
 
-export function owner(mounts: Mount[], root: Mount, file: string) {
+export function owner(mounts: Mount[], root: Mount, file: string, includeExcluded = false) {
   const full = [clean(root.path), slashPath(file)].filter(Boolean).join('/')
-  const next = mounts.find((d) => {
-    if (!d.enabled || !inside(full, clean(d.path))) return false
-    const targetFile = full.slice(clean(d.path) ? clean(d.path).length + 1 : 0)
-    return !isBlacklisted(targetFile, d.excludedSubdirs)
-  })
-  if (next) return { id: next.id, file: full.slice(clean(next.path) ? clean(next.path).length + 1 : 0) }
+  const next = mounts.find((d) => d.enabled && inside(full, clean(d.path)))
+  if (!next) return
+  const relative = full.slice(clean(next.path) ? clean(next.path).length + 1 : 0)
+  if (includeExcluded || !isBlacklisted(relative, next.excludedSubdirs)) return { id: next.id, file: relative }
 }
 
 // 迁移目录归属时复用录像及其副本元数据。已在目标目录登记的同一路径只保留一条。
@@ -137,7 +136,8 @@ export function reconcileMounts(db: Db, kind: 'local' | 'zspace', connection?: n
     for (const mount of mounts) {
       if (mount.enabled && mount.id !== removed && !excludedPaths(active, mount).length) continue
       for (const row of rows.all(mount.id) as Location[]) {
-        const target = owner(active, mount, row.file)
+        // 旧索引也要归到真正拥有该路径的挂载点，其规则决定是否可见。
+        const target = owner(active, mount, row.file, true)
         if (!target || target.id === mount.id) continue
         const paths = locations(target.id)
         const key = pathKey(target.file)
@@ -156,88 +156,38 @@ export function reconcileMounts(db: Db, kind: 'local' | 'zspace', connection?: n
   })()
 }
 
-export type PurgeResult = {
-  removedLocations: number
-  removedRecordings: number
+export type ExclusionImpact = {
+  matchedLocations: number
+  hiddenRecordings: number
   cancelJobIds: number[]
-  thumbs: string[]
 }
 
-// 将目录黑名单命中项从索引库中彻底清除（仅删除库记录与待办任务，不删除磁盘/远端文件）。
-export function purgeBlacklistedDirectory(db: Db, directoryId: number, excludedSubdirs: readonly string[]): PurgeResult {
-  if (!excludedSubdirs.length) return { removedLocations: 0, removedRecordings: 0, cancelJobIds: [], thumbs: [] }
-  return db.transaction(() => {
-    const locs = db
-      .prepare('SELECT id, recording_id recordingId, relative_path file FROM recording_locations WHERE directory_id=?')
-      .all(directoryId) as { id: number; recordingId: number; file: string }[]
-    const matched = locs.filter((loc) => isBlacklisted(loc.file, excludedSubdirs))
-    if (!matched.length) return { removedLocations: 0, removedRecordings: 0, cancelJobIds: [], thumbs: [] }
+export function lostSourceJobs(db: Db, ids: number[]) {
+  if (!ids.length) return []
+  return db.prepare(`
+    WITH hidden AS (SELECT value id FROM json_each(@ids) WHERE NOT ${visibleRecording('value')})
+    SELECT id FROM jobs WHERE status IN ('pending','waiting','running') AND json_valid(payload_json) AND (
+      (type='asr' AND asr_recording_id IN hidden) OR
+      (type IN ('ai_summary','pull') AND json_extract(payload_json,'$.id') IN hidden) OR
+      (type='extract' AND json_extract(payload_json,'$.recordingId') IN hidden
+        AND json_extract(payload_json,'$.assetId') IS NULL) OR
+      (type='sync' AND (
+        json_extract(payload_json,'$.recording') IN hidden OR
+        (json_extract(payload_json,'$.action') IN ('backup','evict') AND json_extract(payload_json,'$.id') IN hidden)
+      ))
+    )`).pluck().all({ ids: JSON.stringify(ids) }) as number[]
+}
 
-    const locationIds = matched.map((loc) => loc.id)
-    const affectedRecordingIds = [...new Set(matched.map((loc) => loc.recordingId))]
-
-    db.prepare('DELETE FROM recording_locations WHERE id IN (SELECT value FROM json_each(?))').run(
-      JSON.stringify(locationIds),
-    )
-
-    const cancelIds = new Set<number>()
-    const locJobs = db
-      .prepare(
-        `SELECT id FROM jobs WHERE type='sync' AND status IN ('pending','waiting','running')
-         AND json_valid(payload_json)
-         AND json_extract(payload_json,'$.location') IN (SELECT value FROM json_each(?))`,
-      )
-      .pluck()
-      .all(JSON.stringify(locationIds)) as number[]
-    for (const id of locJobs) cancelIds.add(id)
-
-    const hasRealLocation = db.prepare(
-      `SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-       WHERE l.recording_id=? AND NOT d.is_cache LIMIT 1`,
-    )
-    const orphanedIds = affectedRecordingIds.filter((recId) => !hasRealLocation.get(recId))
-    const candidateThumbs = new Set<string>()
-
-    if (orphanedIds.length) {
-      const idsJson = JSON.stringify(orphanedIds)
-      const recJobs = db
-        .prepare(
-          `SELECT id FROM jobs WHERE status IN ('pending','waiting','running') AND json_valid(payload_json) AND (
-            (type='asr' AND asr_recording_id IN (SELECT value FROM json_each(@ids))) OR
-            (type IN ('ai_summary','pull') AND json_extract(payload_json,'$.id') IN (SELECT value FROM json_each(@ids))) OR
-            (type='extract' AND json_extract(payload_json,'$.recordingId') IN (SELECT value FROM json_each(@ids))) OR
-            (type='sync' AND (
-              json_extract(payload_json,'$.recording') IN (SELECT value FROM json_each(@ids)) OR
-              (json_extract(payload_json,'$.action') IN ('backup','evict') AND json_extract(payload_json,'$.id') IN (SELECT value FROM json_each(@ids)))
-            ))
-          )`,
-        )
-        .pluck()
-        .all({ ids: idsJson }) as number[]
-      for (const id of recJobs) cancelIds.add(id)
-
-      const thumbRows = db
-        .prepare('SELECT thumb_path FROM recordings WHERE thumb_path IS NOT NULL AND id IN (SELECT value FROM json_each(?))')
-        .pluck()
-        .all(idsJson) as string[]
-      for (const thumb of thumbRows) candidateThumbs.add(thumb)
-
-      // 显式删除字幕段与语块以确保 FTS5/sqlite-vec 删除触发器可靠执行，再清理缓存副本与孤立录像。
-      db.prepare('DELETE FROM transcript_segments WHERE recording_id IN (SELECT value FROM json_each(?))').run(idsJson)
-      db.prepare('DELETE FROM transcript_chunks WHERE recording_id IN (SELECT value FROM json_each(?))').run(idsJson)
-      db.prepare('DELETE FROM recording_locations WHERE recording_id IN (SELECT value FROM json_each(?))').run(idsJson)
-      db.prepare('DELETE FROM recordings WHERE id IN (SELECT value FROM json_each(?))').run(idsJson)
-    }
-
-    const thumbs = [...candidateThumbs].filter(
-      (thumb) => !db.prepare('SELECT 1 FROM recordings WHERE thumb_path=? LIMIT 1').get(thumb),
-    )
-
-    return {
-      removedLocations: matched.length,
-      removedRecordings: orphanedIds.length,
-      cancelJobIds: [...cancelIds],
-      thumbs,
-    }
-  })()
+export function blacklistImpact(db: Db, directoryId: number, rules: readonly string[]): ExclusionImpact {
+  if (!rules.length) return { matchedLocations: 0, hiddenRecordings: 0, cancelJobIds: [] }
+  const matched = (db.prepare('SELECT id,recording_id recordingId,relative_path file FROM recording_locations WHERE directory_id=?')
+    .all(directoryId) as { id: number; recordingId: number; file: string }[]).filter(({ file }) => isBlacklisted(file, rules))
+  if (!matched.length) return { matchedLocations: 0, hiddenRecordings: 0, cancelJobIds: [] }
+  const ids = [...new Set(matched.map(({ recordingId }) => recordingId))]
+  const locations = db.prepare(`SELECT id FROM jobs WHERE type='sync' AND status IN ('pending','waiting','running')
+    AND json_valid(payload_json) AND json_extract(payload_json,'$.location') IN (SELECT value FROM json_each(?))`)
+    .pluck().all(JSON.stringify(matched.map(({ id }) => id))) as number[]
+  const hiddenRecordings = Number(db.prepare(`SELECT count(*) FROM json_each(?) WHERE NOT ${visibleRecording('value')}`)
+    .pluck().get(JSON.stringify(ids)))
+  return { matchedLocations: matched.length, hiddenRecordings, cancelJobIds: [...new Set([...locations, ...lostSourceJobs(db, ids)])] }
 }

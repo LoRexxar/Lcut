@@ -64,6 +64,9 @@ export const mediaInputs = {
   scan: id,
   scanLibrary: z.union([id, libraryScope]).optional(),
   recordings: recordingFilter.extend({ offset: z.number().int().nonnegative().optional() }),
+  libraryAvailable: z.object({ recordingId: id.optional(), assetId: id.optional(), draftId: id.optional() }),
+  libraryVisibleIds: z.array(id),
+  libraryIssues: z.undefined(),
   metadata: z.object({
     id,
     title: short.min(1),
@@ -203,6 +206,9 @@ export interface MediaResults
   scan: number
   scanLibrary: number[]
   recordings: Recording[]
+  libraryAvailable: boolean
+  libraryVisibleIds: number[]
+  libraryIssues: { total: number; recordings: { title: string; reason: string }[] }
   metadata: void
   thumbnail: string | null
   asr: number

@@ -8,6 +8,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { openDatabase } from '../src/main/db'
 import { Library, fingerprint } from '../src/main/services/library'
 import { LibraryManagement } from '../src/main/services/library/management'
+import { reconcileMounts } from '../src/main/services/library/mounts'
 import { Storage } from '../src/main/services/sync/storage'
 import { Sync } from '../src/main/services/sync'
 import { SidecarManager } from '../src/main/sidecars/manager'
@@ -460,7 +461,27 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
   }
 })
 
-test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与任务，本地与极空间均不列出不读取，移除后可恢复', { timeout: 90_000 }, async () => {
+test('旧索引按独立挂载规则处理，Windows 路径不误排除同前缀目录', async () => {
+  const store = openDatabase(':memory:', resolve('resources/migrations'))
+  const db = store.sqlite
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const library = new Library(db, '', tools, () => 0, () => {})
+  try {
+    db.prepare(`INSERT INTO storage_directories(id,kind,name,path,group_id,excluded_subdirs_json) VALUES
+      (1,'local','父目录','D:/父目录',1,'[]'),(2,'local','独立挂载','D:/父目录/独立',1,?)`).run('["Ärea/Old"]')
+    db.exec("INSERT INTO recordings(id,title) VALUES(1,'应被排除'),(2,'同前缀保留')")
+    const location = db.prepare('INSERT INTO recording_locations(recording_id,directory_id,relative_path) VALUES(?,1,?)')
+    location.run(1, '独立\\äREA\\OLD\\素材.mp4')
+    location.run(2, '独立\\äREA\\OLD_副本\\素材.mp4')
+    reconcileMounts(db, 'local')
+    assert.deepEqual(library.list({}).map(({ id }) => id), [2])
+    assert.equal(db.prepare('SELECT count(*) FROM recording_locations WHERE directory_id=2').pluck().get(), 2)
+    db.exec("UPDATE storage_directories SET excluded_subdirs_json='[]' WHERE id=2")
+    assert.deepEqual(library.list({}).map(({ id }) => id).sort(), [1, 2])
+  } finally { await library.stop(); await tools.stop(); db.close() }
+})
+
+test('排除子目录保留创作，在本地、极空间、搜索和任务同步生效并可恢复', { timeout: 90_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'lcut-blacklist-'))
   const localDir = join(root, '本地录像')
   const normalSub = join(localDir, '正常切片')
@@ -557,7 +578,7 @@ test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与�
     const nasSubdirs = await api.directorySubdirs({ directoryId: nasInfo.id })
     assert.deepEqual(nasSubdirs.map((d) => d.path).sort(), ['忽略目录', '正片'])
 
-    // 为黑名单子目录的录像添加字幕、高光以及待执行任务，验证拉黑后全部清空
+    // 为排除目录的录像准备字幕、收藏、审阅稿、导出资产和待办。
     const subs = new Subtitles(store.sqlite, () => {})
     const allBefore = await api.recordings({})
     const recBlocked = allBefore.find((r) => r.title === '废片一')!
@@ -565,6 +586,14 @@ test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与�
     const recNormal = allBefore.find((r) => r.title === '正常录像')!
     const recShared = allBefore.find((r) => r.title === '双副本录像')!
     const recNasBlocked = allBefore.find((r) => r.title === '远端废片')!
+    const assetFile = join(root, '导出样例.mp4')
+    const originalBytes = await readFile(blockedClip)
+    await copyFile(blockedClip, assetFile)
+    const assetId = Number(store.sqlite.prepare(`INSERT INTO publish_assets(source_type,recording_id,title,file_path,duration_ms)
+      VALUES('external_refined',?,'独立保留样例',?,1000)`).run(recBlocked.id, assetFile).lastInsertRowid)
+    const favoriteId = await api.favoriteSave({ recordingId: recBlocked.id, range: { title: '收藏样稿', startMs: 0, endMs: 600 } })
+    const draft = await api.clipDraftSave({ favoriteId })
+    const assetDraft = await api.clipDraftSave({ assetId })
     subs.save(recBlocked.id, 'imported', [{ startMs: 0, endMs: 800, text: '屏蔽废片独有暗语' }])
     subs.save(recNormal.id, 'imported', [{ startMs: 0, endMs: 800, text: '保留正片专有台词' }])
     store.sqlite
@@ -602,14 +631,20 @@ test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与�
     assert.ok(!afterLocal.some((r) => r.title === '废片一' || r.title === '废片二'))
     // 双副本录像因极空间正片目录还有副本，仍保留且仅剩极空间位置
     assert.ok(afterLocal.some((r) => r.id === recShared.id))
-    assert.deepEqual((await api.locations(recShared.id)).map((l) => l.directoryId), [nasInfo.id])
+    assert.deepEqual((await api.locations(recShared.id)).filter((l) => l.state === 'present').map((l) => l.directoryId), [nasInfo.id])
+    assert.equal((await api.locations(recShared.id)).find((l) => l.directoryId === localInfo.id)?.state, 'excluded')
 
     const localTree = await api.libraryFolders({ directoryId: localInfo.id })
     assert.deepEqual(localTree.map((f) => f.folderPath).sort(), ['', '正常切片'])
     assert.equal((await api.search({ query: '屏蔽废片独有暗语', mode: 'keyword' })).length, 0)
-    assert.equal(store.sqlite.prepare('SELECT count(*) FROM transcript_segments_fts').pluck().get(), 1)
+    assert.equal(store.sqlite.prepare('SELECT count(*) FROM transcript_segments_fts').pluck().get(), 2)
     assert.equal((await api.search({ query: '保留正片专有台词', mode: 'keyword' })).length, 1)
     assert.equal((await api.allHighlights({})).total, 0)
+    assert.equal((await api.favorites(undefined)).length, 0)
+    assert.deepEqual((await api.clipDrafts(undefined)).map(({ id }) => id), [assetDraft.id])
+    assert.equal((await api.allClips({}))[0]?.sourceAvailable, false)
+    assert.equal(await api.libraryCount(undefined), afterLocal.length)
+    assert.equal((await api.libraryGroups(undefined))[0].recordingCount, afterLocal.length)
 
     const jobStates = store.sqlite
       .prepare('SELECT id,status FROM jobs WHERE id IN (?,?)')
@@ -653,6 +688,20 @@ test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与�
     assert.ok(restoredTitles.includes('废片一'))
     assert.ok(restoredTitles.includes('废片二'))
     assert.ok(restoredTitles.includes('新增废片'))
+    assert.equal((await api.recordings({})).find((r) => r.title === '废片一')?.id, recBlocked.id)
+    assert.equal((await api.search({ query: '屏蔽废片独有暗语', mode: 'keyword' })).length, 1)
+    assert.equal((await api.allHighlights({})).total, 1)
+    assert.deepEqual((await api.favorites(undefined)).map(({ id }) => id), [favoriteId])
+    assert.ok((await api.clipDrafts(undefined)).some(({ id }) => id === draft.id))
+    assert.deepEqual(await readFile(blockedClip), originalBytes)
+
+    await rename(assetFile, assetFile + '.暂离')
+    await waitFor(async () => (await api.allClips({})).length === 0)
+    assert.equal((await api.pubOverview(undefined)).assets.length, 0)
+    assert.ok(!(await api.clipDrafts(undefined)).some(({ id }) => id === assetDraft.id))
+    await rename(assetFile + '.暂离', assetFile)
+    await waitFor(async () => (await api.allClips({})).length === 1)
+    assert.ok((await api.clipDrafts(undefined)).some(({ id }) => id === assetDraft.id))
   } finally {
     await queue.stop()
     await media.stop()

@@ -8,10 +8,11 @@ import type { SidecarManager } from '../../sidecars/manager'
 import type { AgentSettings } from '../agent/runtime'
 import { copySchema, type Platform, type PubAsset } from '../../../shared/ipc/publish'
 import { platforms } from '../../../shared/platforms'
+import { visibleAsset } from '../library/visibility'
 
 const previewScale = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease"
 const select =
-  'SELECT id,source_type source,recording_id recordingId,extracted_clip_id clipId,title,file_path path,duration_ms durationMs,cover_path cover FROM publish_assets'
+  'SELECT id,source_type source,recording_id recordingId,extracted_clip_id clipId,title,file_path path,duration_ms durationMs,cover_path cover FROM publish_assets a'
 export class PublishAssets {
   constructor(
     private db: Store['sqlite'],
@@ -21,11 +22,11 @@ export class PublishAssets {
     private ai: AgentSettings,
   ) {}
   list() {
-    return this.db.prepare(select + ' ORDER BY id DESC').all() as PubAsset[]
+    return this.db.prepare(select + ` WHERE ${visibleAsset('a')} ORDER BY id DESC`).all() as PubAsset[]
   }
   get(id: number) {
-    const a = this.db.prepare(select + ' WHERE id=?').get(id) as PubAsset | undefined
-    if (!a) throw new Error('发布资产不存在')
+    const a = this.db.prepare(select + ` WHERE id=? AND ${visibleAsset('a')}`).get(id) as PubAsset | undefined
+    if (!a) throw new Error('成片文件当前不可用，请检查来源')
     return a
   }
   async preview(id: number) {

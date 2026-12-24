@@ -5,19 +5,22 @@ import {
   normalizeExcludedSubdirs,
   normalizeSubdir,
   parseExcludedSubdirs,
-  purgeBlacklistedDirectory,
+  blacklistImpact,
+  lostSourceJobs,
   reconcileMounts,
   relativeMount,
-  type PurgeResult,
+  type ExclusionImpact,
 } from './library/mounts'
 import type { NasDir } from '../../shared/ipc/nas'
 import type { AsrEngine, AsrRefreshCandidate, Card } from '../../shared/ipc/agent'
-import { autoHighlightSkills, highlightLocations } from './library/groups'
+import { autoHighlightSkills, feedGroupFilter, highlightLocations } from './library/groups'
+import { sourceStatus, visibleAsset, visibleDraft, visibleLocation, visibleRecording } from './library/visibility'
+import { AssetFiles } from './library/asset-files'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 import type { Store } from '../db'
-import { readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { readFile, realpath, writeFile } from 'node:fs/promises'
 import type { SidecarManager } from '../sidecars/manager'
 import { Library, type AsrReadiness } from './library'
 import { MediaSettings } from './asr/config'
@@ -95,10 +98,7 @@ export function createMedia(
   const skills = new HighlightSkills(db, dataDir, join(tools.directory, '..', 'skills'))
   const zspaceSubtitles = new ZspaceSubtitles(db)
   const transcriptionQueue = new AsrQueueView(db)
-  const groupRecord = `(@group IS NULL OR EXISTS(
-    SELECT 1 FROM recording_locations loc JOIN storage_directories dir ON dir.id=loc.directory_id
-    WHERE loc.recording_id=r.id AND loc.state='present' AND dir.group_id=@group
-  ))`
+  const groupRecord = feedGroupFilter
   type AsrInput = Params<'asr'> & { force?: boolean }
   type AsrPayload = AsrInput & { automatic?: boolean; revision?: number | null; zspaceInit?: number; partial?: boolean }
   type ActiveAsr = { id: number; status: string; payload_json: string }
@@ -185,6 +185,12 @@ export function createMedia(
       window()?.webContents.send('recordings-changed')
     }, 120)
   }
+  const assetFiles = new AssetFiles(db, recordingsChanged)
+  store.trackAssets(assetFiles)
+  const hasRecording = (id: number) => !!db.prepare(`SELECT 1 WHERE ${visibleRecording('?')}`).get(id)
+  function requireRecording(id: number) {
+    if (!hasRecording(id)) throw new Error('录像当前没有可用来源，请检查目录或排除规则')
+  }
   const autoAsrDirectory = db.prepare('SELECT 1 FROM storage_directories WHERE id=? AND enabled AND auto_asr AND NOT is_cache')
   function onReady(id: number, dir: number, state: AsrReadiness) {
     recordingsChanged()
@@ -210,6 +216,7 @@ export function createMedia(
     (id) => enqueue('scan', { id }, true),
     {
       changed: recordingsChanged,
+      unavailable: onLostSources,
       ready: (id, dir, state) => {
         const job = onReady(id, dir, state)
         if (!state.partial) sync.trigger('after_ready', id, dir, job)
@@ -226,6 +233,7 @@ export function createMedia(
     schedule,
     () => settings.read().quietSeconds * 1000,
     onReady,
+    (ids) => { onLostSources(ids); recordingsChanged() },
   )
   function fill(dir: number) {
     const candidates = db
@@ -288,7 +296,7 @@ export function createMedia(
     db,
     settings,
     request,
-    async (id) => !!(await library.pick(id, false)),
+    async () => true,
     index,
   )
   const subs = new Subtitles(db, index)
@@ -489,7 +497,15 @@ export function createMedia(
     queue().cancelPending(ids)
   }
   const cancelOutOfScopeAsr = () => cancelPendingAutomaticAsr(true)
-  function finishBlacklistPurge(purges: PurgeResult[], dirIds: number[], kind: 'local' | 'zspace') {
+  function onLostSources(ids: number[]) {
+    const jobs = lostSourceJobs(db, ids)
+    if (!jobs.length) return
+    queue().cancelPending(jobs)
+    for (const id of jobs) queue().cancel(id)
+  }
+  const directoryRecordings = (id: number | undefined) => id === undefined ? [] : db.prepare(
+    'SELECT DISTINCT recording_id FROM recording_locations WHERE directory_id=?').pluck().all(id) as number[]
+  function applyExclusionImpact(purges: ExclusionImpact[], dirIds: number[], kind: 'local' | 'zspace') {
     for (const id of dirIds) {
       if (kind === 'local') library.forgetExcluded(id)
       else sync.forgetExcluded(id)
@@ -499,11 +515,7 @@ export function createMedia(
       queue().cancelPending(jobIds)
       for (const jobId of jobIds) queue().cancel(jobId)
     }
-    const thumbs = [...new Set(purges.flatMap((p) => p.thumbs))]
-    for (const thumb of thumbs) {
-      void rm(join(dataDir, 'thumbs', basename(thumb)), { force: true }).catch(() => {})
-    }
-    if (purges.some((p) => p.removedLocations > 0)) {
+    if (purges.some((p) => p.matchedLocations > 0)) {
       cancelOutOfScopeAsr()
       cancelOutOfScopeHighlights()
       recordingsChanged()
@@ -511,7 +523,7 @@ export function createMedia(
   }
   const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
     LEFT JOIN library_groups g ON g.id=d.group_id
-    WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND NOT d.is_cache
+    WHERE l.recording_id=r.id AND ${visibleLocation('l', 'd')}
       AND (@group IS NULL OR d.group_id=@group) AND (@directory IS NULL OR d.id=@directory)`
   const refreshRecords = `FROM recordings r JOIN transcripts t ON t.recording_id=r.id AND t.is_active
     WHERE t.engine<>@engine AND EXISTS(SELECT 1 ${refreshLocations})`
@@ -525,7 +537,8 @@ export function createMedia(
     recordingsChanged()
   }
   const methods: Methods = {
-    pubOverview: () => {
+    pubOverview: async () => {
+      await assetFiles.refresh()
       const tasks = publisher.list()
       return {
         assets: assets.list(),
@@ -710,7 +723,7 @@ export function createMedia(
       if (reason) throw new Error(reason)
     },
     allHighlights: (input) => insights.allHighlights(input),
-    insights: (id) => insights.get(id),
+    insights: (id) => hasRecording(id) ? insights.get(id) : { summary: '', highlights: [] },
     markHighlight: (x) => insights.mark(x.id, x.status),
     aiCreate: () => sessions.create(),
     aiList: () => sessions.list(),
@@ -736,30 +749,34 @@ export function createMedia(
     nasDirSave: (d) =>
       sync.exclusive(() => {
         const previous = storage.dirs().find((dir) => dir.id === d.id)
-        const purges: PurgeResult[] = []
+        const affected = directoryRecordings(d.id)
+        const purges: ExclusionImpact[] = []
         const id = storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
-          purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+          purges.push(blacklistImpact(db, dirId, excludedSubdirs))
         })
-        finishBlacklistPurge(purges, [id], 'zspace')
+        applyExclusionImpact(purges, [id], 'zspace')
+        onLostSources(affected)
         refreshNasMounts([{ ...d, id }, ...(previous ? [previous] : [])])
       }),
     nasDirsMount: (dirs) =>
       sync.exclusive(() => {
-        const purges: PurgeResult[] = []
+        const purges: ExclusionImpact[] = []
         const ids = db.transaction(() =>
           dirs.map((d) =>
             storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
-              purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+              purges.push(blacklistImpact(db, dirId, excludedSubdirs))
             }),
           ),
         )()
-        finishBlacklistPurge(purges, ids, 'zspace')
+        applyExclusionImpact(purges, ids, 'zspace')
         refreshNasMounts(ids.map((id, i) => ({ ...dirs[i], id })))
       }),
     nasDirDelete: (id) =>
       sync.exclusive(() => {
+        const affected = directoryRecordings(id)
         const previous = storage.dirs().find((dir) => dir.id === id)
         storage.deleteDir(id)
+        onLostSources(affected)
         sync.clearWaiting(id)
         if (previous) refreshNasMounts([previous])
       }),
@@ -770,7 +787,16 @@ export function createMedia(
         db.prepare('DELETE FROM sync_rules WHERE id=?').run(id)
       }),
     ruleRun: (id) => schedule('sync', { action: 'rule', id }),
-    locations: (id) => storage.locations(id),
+    locations: (id) => {
+      const flags = new Map((db.prepare('SELECT id,enabled,excluded_subdirs_json exclusions FROM storage_directories').all() as
+        { id: number; enabled: number; exclusions: string | null }[]).map((row) => [row.id, row]))
+      const excluded = db.prepare('SELECT lcut_under_exclusion(?,?)').pluck()
+      return storage.locations(id).map((location) => {
+        const dir = flags.get(location.directoryId)
+        const state = !dir?.enabled ? 'paused' : excluded.get(location.file, dir.exclusions) ? 'excluded' : location.state
+        return { ...location, state }
+      })
+    },
     backup: ({ id, dir }) => schedule('sync', { action: 'backup', id, dir }),
     pull: (id) => schedule('pull', { action: 'pull', id }),
     evict: (id) => schedule('sync', { action: 'evict', id }),
@@ -781,7 +807,7 @@ export function createMedia(
       if (path) await startServer()
       const { title, durationMs, videoCodec, audioCodec } = extractor.recording(id)
       return {
-        nasOnly: db.prepare('SELECT sync_status FROM recordings WHERE id=?').pluck().get(id) === 'nas_only',
+        nasOnly: db.prepare(`SELECT ${sourceStatus('?')}`).pluck().get(id, id) === 'nas_only',
         title,
         durationMs,
         videoCodec,
@@ -790,15 +816,39 @@ export function createMedia(
         remux: !!path && !nativeContainer(path),
       }
     },
-    allClips: (filter) => extractor.allClips(filter),
+    async allClips(filter) { await assetFiles.refresh(); return extractor.allClips(filter) },
+    async libraryAvailable({ recordingId, assetId, draftId }) {
+      if (recordingId !== undefined) return hasRecording(recordingId)
+      await assetFiles.refresh()
+      return draftId !== undefined
+        ? !!db.prepare(`SELECT 1 FROM clip_drafts d WHERE d.id=? AND ${visibleDraft('d')}`).get(draftId)
+        : !!db.prepare(`SELECT 1 FROM publish_assets a WHERE a.id=? AND ${visibleAsset('a')}`).get(assetId)
+    },
+    libraryVisibleIds: (ids) => db.prepare(`SELECT value FROM json_each(?) WHERE ${visibleRecording('value')}`)
+      .pluck().all(JSON.stringify(ids)) as number[],
+    libraryIssues: () => {
+      const where = `NOT ${visibleRecording('r.id')}`
+      const total = Number(db.prepare(`SELECT count(*) FROM recordings r WHERE ${where}`).pluck().get())
+      const recordings = db.prepare(`SELECT title,
+        CASE WHEN EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+            WHERE l.recording_id=r.id AND d.enabled AND NOT d.is_cache AND
+              lcut_under_exclusion(l.relative_path,d.excluded_subdirs_json)) THEN '来源已排除'
+          WHEN EXISTS(SELECT 1 FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
+            WHERE l.recording_id=r.id AND NOT d.enabled AND NOT d.is_cache) THEN '目录已停用'
+          ELSE '文件缺失或没有索引来源' END reason
+        FROM recordings r WHERE ${where} ORDER BY r.recorded_at DESC,r.id DESC LIMIT 30`)
+        .all() as { title: string; reason: string }[]
+      return { total, recordings }
+    },
     async assetPlayback(id) {
       await access(extractor.asset(id).path)
       await startServer()
       return server.url(id, 'assets')
     },
-    clipDraftSave: (input) => clipReview.create(input),
-    clipDrafts: (input) => clipReview.list(input?.recordingId),
+    async clipDraftSave(input) { await assetFiles.refresh(); return clipReview.create(input) },
+    async clipDrafts(input) { await assetFiles.refresh(); return clipReview.list(input?.recordingId) },
     async clipDraftGet(id) {
+      await assetFiles.refresh()
       const draft = clipReview.get(id)
       if (!draft.assetId) return { draft, playback: await methods.playback(draft.recordingId!) }
       const asset = extractor.playbackAsset(draft.assetId)
@@ -832,9 +882,9 @@ export function createMedia(
     async clipDraftExport(input) {
       return queue().enqueue('extract', await clipReview.export(input), 1)
     },
-    clips: (id) => extractor.list(id),
+    async clips(id) { await assetFiles.refresh(); return extractor.list(id) },
     favorites: () => extractor.favorites(),
-    favoriteSave: (input) => extractor.favoriteSave(input),
+    favoriteSave: (input) => { requireRecording(input.recordingId); return extractor.favoriteSave(input) },
     favoriteRename: ({ id, title }) => extractor.favoriteRename(id, title),
     favoriteRemove: (id) => extractor.favoriteRemove(id),
     async extract(input) {
@@ -1044,15 +1094,22 @@ export function createMedia(
     },
     saveDirectory: (d) =>
       sync.exclusive(async () => {
-        const purges: PurgeResult[] = []
+        const affected = directoryRecordings(d.id)
+        const purges: ExclusionImpact[] = []
         let savedId: number | undefined
         await library.save(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
           savedId = dirId
-          purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+          purges.push(blacklistImpact(db, dirId, excludedSubdirs))
         })
-        if (savedId !== undefined) finishBlacklistPurge(purges, [savedId], 'local')
+        if (savedId !== undefined) applyExclusionImpact(purges, [savedId], 'local')
+        onLostSources(affected)
       }),
-    removeDirectory: (id) => sync.exclusive(() => library.remove(id)),
+    removeDirectory: (id) => sync.exclusive(async () => {
+      const affected = directoryRecordings(id)
+      await library.remove(id)
+      onLostSources(affected)
+      recordingsChanged()
+    }),
     scan: (id) => {
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
       return enqueue('scan', { id }, true)
@@ -1072,7 +1129,7 @@ export function createMedia(
     },
     directoryPriorities: () => management.directories(),
     libraryGroups: () => management.groups(),
-    libraryCount: () => Number(db.prepare('SELECT count(*) FROM recordings').pluck().get()),
+    libraryCount: () => Number(db.prepare(`SELECT count(*) FROM recordings r WHERE ${visibleRecording('r.id')}`).pluck().get()),
     libraryFolders: (q) => management.folders(q),
     saveLibraryGroup: db.transaction((input: Params<'saveLibraryGroup'>) => {
       const id = management.saveGroup(input)
@@ -1112,9 +1169,9 @@ export function createMedia(
         const purged = db.transaction(() => {
           db.prepare('UPDATE storage_directories SET excluded_subdirs_json=? WHERE id=?').run(JSON.stringify(next), id)
           reconcileMounts(db, row.kind, row.connectionId ?? undefined)
-          return purgeBlacklistedDirectory(db, id, next)
+          return blacklistImpact(db, id, next)
         })()
-        finishBlacklistPurge([purged], [id], row.kind)
+        applyExclusionImpact([purged], [id], row.kind)
         if (row.kind === 'local') {
           await library.watchDirectory(id)
           if (relaxed && row.enabled) enqueue('scan', { id }, true)
@@ -1124,7 +1181,7 @@ export function createMedia(
         recordingsChanged()
         return {
           excludedSubdirs: next,
-          removedRecordings: purged.removedRecordings,
+          removedRecordings: purged.hiddenRecordings,
           cancelledJobs: purged.cancelJobIds.length,
         }
       }),
@@ -1146,7 +1203,7 @@ export function createMedia(
       if (input.engine) await asr.requireReady(input.engine)
       return queueAsr(input)
     },
-    transcript: (id) => subs.list(id),
+    transcript: (id) => hasRecording(id) ? subs.list(id) : [],
     async importSubs(id) {
       const r = await dialog.showOpenDialog(window(), {
         properties: ['openFile'],
@@ -1257,16 +1314,17 @@ export function createMedia(
           for (const c of storage.connections()) reconcileMounts(db, 'zspace', c.id)
           for (const dir of library.directories()) {
             if (dir.excludedSubdirs.length)
-              finishBlacklistPurge([purgeBlacklistedDirectory(db, dir.id, dir.excludedSubdirs)], [dir.id], 'local')
+              applyExclusionImpact([blacklistImpact(db, dir.id, dir.excludedSubdirs)], [dir.id], 'local')
           }
           for (const dir of storage.dirs()) {
             if (dir.excludedSubdirs.length)
-              finishBlacklistPurge([purgeBlacklistedDirectory(db, dir.id, dir.excludedSubdirs)], [dir.id], 'zspace')
+              applyExclusionImpact([blacklistImpact(db, dir.id, dir.excludedSubdirs)], [dir.id], 'zspace')
           }
           db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
           recordingsChanged()
         }),
         skills.prepare(),
+        assetFiles.start(),
         startServer(),
       ])
     },
@@ -1289,6 +1347,7 @@ export function createMedia(
         aiSettings.stop(),
         serverReady?.catch(() => {}).then(() => server.stop()),
         library.stop(),
+        assetFiles.stop(),
         sync.stopMonitoring().finally(() => rc.stop()),
       ]).finally(() => clearTimeout(recordingNotice))
     },

@@ -50,7 +50,8 @@ async function start() {
   await applyProxy(settings.read())
   const resources = resourceDirectory(app.isPackaged, app.getAppPath(), process.resourcesPath)
   const dbPath = join(settings.dataDir, 'lcut.db')
-  const { sqlite, orm } = openDatabase(dbPath, join(resources, 'migrations'))
+  const store = openDatabase(dbPath, join(resources, 'migrations'))
+  const { sqlite, orm } = store
   const sidecars = new SidecarManager(join(resources, 'bin'))
   let probe: Promise<Overview> | undefined
   function overview(): Promise<Overview> {
@@ -78,7 +79,7 @@ async function start() {
   }
 
   const media = createMedia(
-    { sqlite, orm },
+    store,
     settings.dataDir,
     sidecars,
     () => queue,

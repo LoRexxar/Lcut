@@ -109,6 +109,7 @@ export type Asset = {
 }
 export type ClipFilter = NonNullable<z.infer<typeof clipInputs.allClips>>
 export type LibraryAsset = Omit<Asset, 'source'> & {
+  sourceAvailable?: boolean
   source: Asset['source'] | 'standalone'
   recordingId: number | null
   recordingTitle: string | null

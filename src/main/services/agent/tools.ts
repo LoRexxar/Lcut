@@ -23,6 +23,7 @@ import type { SubtitleSearch } from '../search'
 import type { Storage } from '../sync/storage'
 import type { JobQueue } from '../queue'
 import { candidates, type RecordingInsights } from './insights'
+import { sourceStatus, visibleAsset, visibleRecording } from '../library/visibility'
 
 const id = z.number().int().positive(),
   ms = z.number().int().nonnegative()
@@ -45,7 +46,7 @@ function tool<S extends z.ZodType>(
   }
 }
 
-type OperationName = 'scanLibrary' | 'asr' | 'retryFailedAsr' | 'favoriteSave' | 'favoriteRemove' | 'favorites' | 'transcript' | 'aiReveal' | 'pubCreate' | 'setDirectoryPriority' | 'aiSettings'
+type OperationName = 'scanLibrary' | 'asr' | 'retryFailedAsr' | 'favoriteSave' | 'favoriteRemove' | 'favorites' | 'transcript' | 'aiReveal' | 'pubCreate' | 'setDirectoryPriority' | 'aiSettings' | 'locations'
 type Operations = { [K in OperationName]: (input: Params<K>) => MediaResults[K] | Promise<MediaResults[K]> }
 
 export class AgentTools {
@@ -237,7 +238,10 @@ export class AgentTools {
         'read_transcript_window',
         '读取录像时间窗字幕，单位毫秒，最多三百句',
         z.strictObject({ recordingId: id, startMs: ms, endMs: ms }).refine((x) => x.endMs > x.startMs),
-        (x) => insights.window(x.recordingId, x.startMs, x.endMs),
+        async (x) => {
+          if (!insights.db.prepare(`SELECT 1 WHERE ${visibleRecording('?')}`).get(x.recordingId)) throw new Error('录像当前没有可用来源')
+          return insights.window(x.recordingId, x.startMs, x.endMs)
+        },
       ),
       tool(
         'get_library_status',
@@ -248,21 +252,21 @@ export class AgentTools {
           if (!r)
             return {
               counts: db
-                .prepare('SELECT sync_status status,count(*) count FROM recordings GROUP BY sync_status')
+                .prepare(`SELECT ${sourceStatus('r.id')} status,count(*) count FROM recordings r WHERE ${visibleRecording('r.id')} GROUP BY status`)
                 .all(),
               groups: this.management.groups(),
               directories: this.management.directories(),
               recent: db
                 .prepare(
-                  'SELECT id,title,streamer_name streamer FROM recordings ORDER BY recorded_at DESC LIMIT 30',
+                  `SELECT id,title,streamer_name streamer FROM recordings r WHERE ${visibleRecording('r.id')} ORDER BY recorded_at DESC LIMIT 30`,
                 )
                 .all(),
             }
+          if (!db.prepare(`SELECT 1 WHERE ${visibleRecording('?')}`).get(r)) throw new Error('录像当前没有可用来源')
           return {
             recording: insights.recording(r),
             ...(await insights.get(r)),
-            locations: this.storage
-              .locations(r)
+            locations: (await this.methods().locations(r))
               .map(({ directoryId, dirName, file, kind, state, verifiedAt }) => ({
                 directoryId,
                 dirName,
@@ -272,7 +276,7 @@ export class AgentTools {
                 verifiedAt,
               })),
             assets: db
-              .prepare('SELECT id,title,duration_ms durationMs FROM publish_assets WHERE recording_id=?')
+              .prepare(`SELECT id,title,duration_ms durationMs FROM publish_assets a WHERE recording_id=? AND ${visibleAsset('a')}`)
               .all(r),
           }
         },

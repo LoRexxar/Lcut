@@ -1,10 +1,11 @@
 import type { Store } from '../../db'
+import { visibleLocation } from '../library/visibility'
 import type { Params, ZspaceSubtitleState } from '../../../shared/ipc/media'
 
 const locations = `
   SELECT l.recording_id id,d.id directoryId,d.priority
   FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
-  WHERE l.state='present' AND d.kind='zspace' AND d.enabled AND (@group IS NULL OR d.group_id=@group)
+  WHERE ${visibleLocation('l', 'd')} AND d.kind='zspace' AND (@group IS NULL OR d.group_id=@group)
 `
 const transcript = "EXISTS(SELECT 1 FROM transcripts t WHERE t.recording_id=r.id AND t.is_active=1)"
 const active = "type='asr' AND status IN ('pending','running','waiting')"
