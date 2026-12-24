@@ -1,7 +1,15 @@
 import { ZspaceSubtitles } from './asr/zspace'
 import { Waveforms } from './audio/waveform'
 import { LibraryManagement } from './library/management'
-import { reconcileMounts, relativeMount } from './library/mounts'
+import {
+  normalizeExcludedSubdirs,
+  normalizeSubdir,
+  parseExcludedSubdirs,
+  purgeBlacklistedDirectory,
+  reconcileMounts,
+  relativeMount,
+  type PurgeResult,
+} from './library/mounts'
 import type { NasDir } from '../../shared/ipc/nas'
 import type { AsrEngine, AsrRefreshCandidate, Card } from '../../shared/ipc/agent'
 import { autoHighlightSkills, highlightLocations } from './library/groups'
@@ -9,7 +17,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { clipboard, dialog, shell, type BrowserWindow } from 'electron'
 import type { Store } from '../db'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import type { SidecarManager } from '../sidecars/manager'
 import { Library, type AsrReadiness } from './library'
 import { MediaSettings } from './asr/config'
@@ -26,7 +34,7 @@ import type { HighlightTrace } from './agent/highlight-editor'
 import { HighlightSkills } from './agent/skills'
 import { PiSessions } from './agent/sessions'
 import { Rclone } from '../sidecars/rclone'
-import { Storage } from './sync/storage'
+import { Storage, relPath } from './sync/storage'
 import { Sync, type SyncTask } from './sync'
 import { ManualJobError, WaitForRecording, type JobQueue } from './queue'
 import { asrRecording } from './queue/asr-order'
@@ -46,7 +54,7 @@ import type { Platform, BiliOptions } from '../../shared/ipc/publish'
 import type { PlatformUploader } from './publish/uploader'
 import { Publishing } from './publish'
 import { PublishAssets } from './publish/assets'
-import { basename, join, extname } from 'node:path'
+import { basename, join, extname, isAbsolute, relative, sep } from 'node:path'
 import { access } from 'node:fs/promises'
 import { MediaServer, nativeContainer } from './media-server'
 import { Extractor, type ClipJob } from './extractor'
@@ -479,6 +487,26 @@ export function createMedia(
     queue().cancelPending(ids)
   }
   const cancelOutOfScopeAsr = () => cancelPendingAutomaticAsr(true)
+  function finishBlacklistPurge(purges: PurgeResult[], dirIds: number[], kind: 'local' | 'zspace') {
+    for (const id of dirIds) {
+      if (kind === 'local') library.forgetExcluded(id)
+      else sync.forgetExcluded(id)
+    }
+    const jobIds = [...new Set(purges.flatMap((p) => p.cancelJobIds))]
+    if (jobIds.length) {
+      queue().cancelPending(jobIds)
+      for (const jobId of jobIds) queue().cancel(jobId)
+    }
+    const thumbs = [...new Set(purges.flatMap((p) => p.thumbs))]
+    for (const thumb of thumbs) {
+      void rm(join(dataDir, 'thumbs', basename(thumb)), { force: true }).catch(() => {})
+    }
+    if (purges.some((p) => p.removedLocations > 0)) {
+      cancelOutOfScopeAsr()
+      cancelOutOfScopeHighlights()
+      recordingsChanged()
+    }
+  }
   const refreshLocations = `FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
     LEFT JOIN library_groups g ON g.id=d.group_id
     WHERE l.recording_id=r.id AND l.state='present' AND d.enabled AND NOT d.is_cache
@@ -684,12 +712,24 @@ export function createMedia(
     nasDirSave: (d) =>
       sync.exclusive(() => {
         const previous = storage.dirs().find((dir) => dir.id === d.id)
-        const id = storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)
+        const purges: PurgeResult[] = []
+        const id = storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
+          purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+        })
+        finishBlacklistPurge(purges, [id], 'zspace')
         refreshNasMounts([{ ...d, id }, ...(previous ? [previous] : [])])
       }),
     nasDirsMount: (dirs) =>
       sync.exclusive(() => {
-        const ids = db.transaction(() => dirs.map((d) => storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)))()
+        const purges: PurgeResult[] = []
+        const ids = db.transaction(() =>
+          dirs.map((d) =>
+            storage.saveDir(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
+              purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+            }),
+          ),
+        )()
+        finishBlacklistPurge(purges, ids, 'zspace')
         refreshNasMounts(ids.map((id, i) => ({ ...dirs[i], id })))
       }),
     nasDirDelete: (id) =>
@@ -930,7 +970,64 @@ export function createMedia(
       const r = await dialog.showOpenDialog(window(), { properties: ['openDirectory'] })
       return r.canceled ? null : r.filePaths[0]
     },
-    saveDirectory: (d) => sync.exclusive(() => library.save(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights)),
+    async chooseSubfolder({ basePath }) {
+      if (!isAbsolute(basePath)) throw new Error('请先填写有效的录像目录路径')
+      const base = await realpath(basePath)
+      const r = await dialog.showOpenDialog(window(), {
+        title: '选择要加入黑名单的子目录',
+        defaultPath: base,
+        properties: ['openDirectory'],
+      })
+      if (r.canceled || !r.filePaths[0]) return null
+      const picked = await realpath(r.filePaths[0])
+      const rel = relative(base, picked)
+      if (!rel || rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || isAbsolute(rel))
+        throw new Error('请选择当前录像目录内部的子目录')
+      return normalizeSubdir(rel)
+    },
+    async directorySubdirs({ directoryId, localPath: dirLocalPath, connectionId, nasPath, subpath }) {
+      const sub = subpath ? relPath(subpath) : ''
+      if (directoryId !== undefined) {
+        const row = db
+          .prepare('SELECT kind,path,nas_connection_id connectionId FROM storage_directories WHERE id=? AND NOT is_cache')
+          .get(directoryId) as { kind: string; path: string; connectionId: number | null } | undefined
+        if (!row) throw new Error('录像目录不存在')
+        if (row.kind === 'local') return library.listSubdirs(row.path, sub)
+        if (!row.connectionId) throw new Error('极空间实例不存在')
+        const base = relPath(row.path)
+        const target = relPath([base, sub].filter(Boolean).join('/'))
+        const folders = await storage.browse(row.connectionId, target)
+        return folders.map((folder) => ({
+          name: folder.name,
+          path: base && folder.path.toLowerCase().startsWith(base.toLowerCase() + '/')
+            ? folder.path.slice(base.length + 1)
+            : folder.path,
+        }))
+      }
+      if (dirLocalPath) return library.listSubdirs(dirLocalPath, sub)
+      if (connectionId !== undefined) {
+        const base = relPath(nasPath ?? '')
+        const target = relPath([base, sub].filter(Boolean).join('/'))
+        const folders = await storage.browse(connectionId, target)
+        return folders.map((folder) => ({
+          name: folder.name,
+          path: base && folder.path.toLowerCase().startsWith(base.toLowerCase() + '/')
+            ? folder.path.slice(base.length + 1)
+            : folder.path,
+        }))
+      }
+      return []
+    },
+    saveDirectory: (d) =>
+      sync.exclusive(async () => {
+        const purges: PurgeResult[] = []
+        let savedId: number | undefined
+        await library.save(d, cancelOutOfScopeAsr, cancelOutOfScopeHighlights, (dirId, excludedSubdirs) => {
+          savedId = dirId
+          purges.push(purgeBlacklistedDirectory(db, dirId, excludedSubdirs))
+        })
+        if (savedId !== undefined) finishBlacklistPurge(purges, [savedId], 'local')
+      }),
     removeDirectory: (id) => sync.exclusive(() => library.remove(id)),
     scan: (id) => {
       if (!library.directories().some((d) => d.id === id && d.enabled)) throw new Error('请先启用目录')
@@ -974,6 +1071,39 @@ export function createMedia(
       if (!autoAsr) cancelOutOfScopeAsr()
       recordingsChanged()
     }),
+    setDirectoryExcludedSubdirs: ({ id, excludedSubdirs }) =>
+      sync.exclusive(async () => {
+        const row = db
+          .prepare(
+            'SELECT id,kind,enabled,nas_connection_id connectionId,excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE id=? AND NOT is_cache',
+          )
+          .get(id) as
+          | { id: number; kind: 'local' | 'zspace'; enabled: number; connectionId: number | null; excludedSubdirsJson: string | null }
+          | undefined
+        if (!row) throw new Error('录像目录不存在')
+        const prev = parseExcludedSubdirs(row.excludedSubdirsJson)
+        const next = normalizeExcludedSubdirs(excludedSubdirs)
+        const nextKeys = new Set(next.map((item) => item.toLowerCase()))
+        const relaxed = prev.some((item) => !nextKeys.has(item.toLowerCase()))
+        const purged = db.transaction(() => {
+          db.prepare('UPDATE storage_directories SET excluded_subdirs_json=? WHERE id=?').run(JSON.stringify(next), id)
+          reconcileMounts(db, row.kind, row.connectionId ?? undefined)
+          return purgeBlacklistedDirectory(db, id, next)
+        })()
+        finishBlacklistPurge([purged], [id], row.kind)
+        if (row.kind === 'local') {
+          await library.watchDirectory(id)
+          if (relaxed && row.enabled) enqueue('scan', { id }, true)
+        } else if (relaxed && row.enabled) {
+          schedule('sync', { action: 'scan', id })
+        }
+        recordingsChanged()
+        return {
+          excludedSubdirs: next,
+          removedRecordings: purged.removedRecordings,
+          cancelledJobs: purged.cancelJobIds.length,
+        }
+      }),
     libraryPolicies: () => management.policies(),
     setLibraryPolicies: (p) => management.setPolicies(p),
     librarySelect: (q) => management.select(q),
@@ -1101,6 +1231,14 @@ export function createMedia(
           await sync.recover()
           reconcileMounts(db, 'local')
           for (const c of storage.connections()) reconcileMounts(db, 'zspace', c.id)
+          for (const dir of library.directories()) {
+            if (dir.excludedSubdirs.length)
+              finishBlacklistPurge([purgeBlacklistedDirectory(db, dir.id, dir.excludedSubdirs)], [dir.id], 'local')
+          }
+          for (const dir of storage.dirs()) {
+            if (dir.excludedSubdirs.length)
+              finishBlacklistPurge([purgeBlacklistedDirectory(db, dir.id, dir.excludedSubdirs)], [dir.id], 'zspace')
+          }
           db.prepare("DELETE FROM media_settings WHERE key GLOB 'upload-plugin.*'").run()
           recordingsChanged()
         }),

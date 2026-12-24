@@ -1213,3 +1213,44 @@ legend {
 .clip-source-references { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .45rem; }
 .clip-source-references button { white-space: normal; text-align: left; }
 .clip-music-preview audio { width: min(300px, 100%); height: 38px; }
+
+.library-folder-block {
+  flex: none;
+  min-height: var(--compact-height);
+  padding: 0 5px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+.library-folder-row:is(:hover, :focus-within) .library-folder-block,
+.library-folder-block:focus-visible { opacity: 1; }
+.library-folder-block:hover { color: var(--bad); }
+
+.blacklist-editor {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.blacklist-editor legend { font-weight: 600; padding-inline: 4px; }
+.blacklist-editor > .media-row { padding: 0; }
+.blacklist-add-row { display: flex; gap: 8px; align-items: center; }
+.blacklist-add-row input { flex: 1; min-width: 0; }
+.blacklist-add-row button { flex: none; }
+.blacklist-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.blacklist-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  font-size: 12px;
+}
+.blacklist-chip svg:first-child { flex: none; color: var(--muted); }
+.blacklist-chip code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.blacklist-chip button { min-height: 22px; padding: 0 3px; border-radius: 999px; }
+.blacklist-browser { display: grid; gap: 8px; }

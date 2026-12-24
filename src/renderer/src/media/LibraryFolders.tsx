@@ -1,16 +1,17 @@
-import { ChevronDown, ChevronRight, Folder, FolderTree, HardDrive, Database, PanelLeftClose } from 'lucide-react'
+import { Ban, ChevronDown, ChevronRight, Folder, FolderTree, HardDrive, Database, PanelLeftClose } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import type { LibraryFolder } from '../../../shared/ipc/management'
 
 export type FolderSelection = { directoryId?: number; folderPath?: string }
 const key = (id: number, path: string) => id + '/' + path.toLowerCase()
 
-export function LibraryFolders({ folders, selection, choose, collapse, subtotal }: {
+export function LibraryFolders({ folders, selection, choose, collapse, subtotal, onBlacklist }: {
   folders: LibraryFolder[]
   selection: FolderSelection
   choose: (selection: FolderSelection) => void
   collapse: () => void
   subtotal: boolean
+  onBlacklist?: (folder: LibraryFolder) => void
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const children = useMemo(() => {
@@ -47,6 +48,20 @@ export function LibraryFolders({ folders, selection, choose, collapse, subtotal 
             <Icon size={14} /><span>{name}</span>
             <span className="library-folder-count">{subtotal ? node.totalCount : node.directCount}</span>
           </button>
+          {depth > 0 && onBlacklist && (
+            <button
+              type="button"
+              className="icon sm ghost library-folder-block"
+              title={'屏蔽子目录 ' + node.folderPath}
+              aria-label={'将子目录 ' + node.folderPath + ' 加入黑名单'}
+              onClick={(e) => {
+                e.stopPropagation()
+                onBlacklist(node)
+              }}
+            >
+              <Ban size={13} />
+            </button>
+          )}
         </div>
         {nested && open && <ul>{entries(id, depth + 1)}</ul>}
       </li>

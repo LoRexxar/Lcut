@@ -62,6 +62,7 @@ test('1.4.0 与 1.5.0 数据库依次升级，保留目录归属、原字幕及�
     assert.deepEqual(db.prepare('SELECT group_id FROM storage_directories ORDER BY id').pluck().all(), [1, 1, null, 2])
     assert.deepEqual(db.prepare('SELECT auto_asr FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 1, 1])
     assert.deepEqual(db.prepare('SELECT auto_highlights FROM storage_directories ORDER BY id').pluck().all(), [1, 1, 0, 0])
+    assert.deepEqual(db.prepare('SELECT excluded_subdirs_json FROM storage_directories ORDER BY id').pluck().all(), ['[]', '[]', '[]', '[]'])
     assert.equal(db.prepare('SELECT relative_path FROM recording_locations').pluck().get(), '旧录像.mp4')
     assert.equal(new Subtitles(db, () => {}).list(1)[0].text, '升级保留字幕')
     assert.equal((db.pragma('foreign_key_check') as unknown[]).length, 0)
@@ -456,5 +457,206 @@ test('目录优先、批量队列及删除边界，精确去重核实可读保�
     await rc.stop()
     await tools.stop()
     db.close()
+  }
+})
+
+test('目录子目录黑名单：导入后配置即时屏蔽并清理索引与任务，本地与极空间均不列出不读取，移除后可恢复', { timeout: 90_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lcut-blacklist-'))
+  const localDir = join(root, '本地录像')
+  const normalSub = join(localDir, '正常切片')
+  const blockedSub = join(localDir, '废片缓存')
+  const blockedDeep = join(blockedSub, '深层')
+  const nasRoot = join(root, '极空间')
+  const nasDir = join(nasRoot, '直播归档')
+  const nasBlocked = join(nasDir, '忽略目录')
+  const nasNormal = join(nasDir, '正片')
+  await Promise.all(
+    [normalSub, blockedDeep, nasBlocked, nasNormal].map((dir) => mkdir(dir, { recursive: true })),
+  )
+  const store = openDatabase(':memory:', resolve('resources/migrations'))
+  const tools = new SidecarManager(resolve('resources/bin'))
+  const media = createMedia(store, root, tools, () => queue, () => null!, fetch)
+  const queue = new JobQueue(store.orm, media.handlers, () => {})
+  const { methods: api } = media
+  const signal = AbortSignal.timeout(75_000)
+  const waitFor = async (check: () => boolean | Promise<boolean>) => {
+    while (!(await check())) {
+      signal.throwIfAborted()
+      await wait(75, undefined, { signal })
+    }
+  }
+  const makeVideo = (file: string, color: string) =>
+    tools.run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=160x96:r=10:d=1`, '-c:v', 'libx264', file])
+
+  try {
+    await api.automation({ autoAsr: 'off' })
+    await api.saveConfig({ quietSeconds: 1 })
+    const rootClip = join(localDir, '根录像.mp4')
+    const normalClip = join(normalSub, '正常录像.mp4')
+    const blockedClip = join(blockedSub, '废片一.mp4')
+    const blockedDeepClip = join(blockedDeep, '废片二.mp4')
+    const sharedClip = join(blockedSub, '双副本录像.mp4')
+    const nasNormalClip = join(nasNormal, '远端正片.mp4')
+    const nasBlockedClip = join(nasBlocked, '远端废片.mp4')
+    await Promise.all([
+      makeVideo(rootClip, 'red'),
+      makeVideo(normalClip, 'green'),
+      makeVideo(blockedClip, 'blue'),
+      makeVideo(blockedDeepClip, 'yellow'),
+      makeVideo(sharedClip, 'cyan'),
+      makeVideo(nasNormalClip, 'magenta'),
+      makeVideo(nasBlockedClip, 'white'),
+    ])
+    // 让双副本录像在极空间正片目录也存在一份，用于验证仅移除黑名单副本而不删除跨目录录像。
+    await copyFile(sharedClip, join(nasNormal, '双副本录像.mp4'))
+
+    const groupId = (await api.libraryGroups(undefined))[0].id
+    await api.saveDirectory({
+      groupId,
+      name: '本地主库',
+      path: localDir,
+      defaultStreamer: '',
+      defaultCategory: '',
+      enabled: true,
+      watchEnabled: false,
+      autoAsr: false,
+      autoHighlights: false,
+    })
+    const connectionId = await api.nasSave({
+      name: '测试极空间',
+      smbHost: nasRoot,
+      smbShare: '',
+      webdavUrl: '',
+      preferProtocol: 'smb_only',
+    })
+    await api.nasDirSave({
+      groupId,
+      connectionId,
+      name: '极空间主库',
+      path: '直播归档',
+      defaultStreamer: '',
+      defaultCategory: '',
+      indexOnly: true,
+      enabled: true,
+      autoAsr: false,
+      autoHighlights: false,
+    })
+
+    queue.start()
+    const localInfo = (await api.directories(undefined))[0]
+    const nasInfo = (await api.nasDirs(undefined))[0]
+
+    // 等待初次导入全量扫描完成（本地 5 条 + 极空间独立 2 条 = 7 条）
+    await waitFor(async () => (await api.recordings({})).length === 7 && queue.list().every((j) => !['running', 'pending'].includes(j.status)))
+
+    // 验证子目录浏览接口支持本地与极空间目录
+    const localSubdirs = await api.directorySubdirs({ directoryId: localInfo.id })
+    assert.deepEqual(localSubdirs.map((d) => d.path).sort(), ['废片缓存', '正常切片'])
+    const localNested = await api.directorySubdirs({ directoryId: localInfo.id, subpath: '废片缓存' })
+    assert.deepEqual(localNested.map((d) => d.path), ['废片缓存/深层'])
+    const nasSubdirs = await api.directorySubdirs({ directoryId: nasInfo.id })
+    assert.deepEqual(nasSubdirs.map((d) => d.path).sort(), ['忽略目录', '正片'])
+
+    // 为黑名单子目录的录像添加字幕、高光以及待执行任务，验证拉黑后全部清空
+    const subs = new Subtitles(store.sqlite, () => {})
+    const allBefore = await api.recordings({})
+    const recBlocked = allBefore.find((r) => r.title === '废片一')!
+    const recBlockedDeep = allBefore.find((r) => r.title === '废片二')!
+    const recNormal = allBefore.find((r) => r.title === '正常录像')!
+    const recShared = allBefore.find((r) => r.title === '双副本录像')!
+    const recNasBlocked = allBefore.find((r) => r.title === '远端废片')!
+    subs.save(recBlocked.id, 'imported', [{ startMs: 0, endMs: 800, text: '屏蔽废片独有暗语' }])
+    subs.save(recNormal.id, 'imported', [{ startMs: 0, endMs: 800, text: '保留正片专有台词' }])
+    store.sqlite
+      .prepare("INSERT INTO highlights(recording_id,source,title,start_ms,end_ms,score) VALUES(?,'ai_auto','黑名单高光',0,500,90)")
+      .run(recBlocked.id)
+    const pendingSummaryJob = queue.enqueue('ai_summary', { id: recBlocked.id, transcript: 1 }, 1)
+    const pendingAsrJob = queue.enqueue('asr', { id: recBlockedDeep.id, automatic: true }, 1)
+
+    // 校验非法黑名单路径会被拒绝
+    await assert.rejects(
+      async () => api.setDirectoryExcludedSubdirs({ id: localInfo.id, excludedSubdirs: ['../逃逸'] }),
+      /无效字符|上级目录/,
+    )
+    await assert.rejects(
+      async () => api.setDirectoryExcludedSubdirs({ id: localInfo.id, excludedSubdirs: ['C:/Windows'] }),
+      /相对路径/,
+    )
+
+    // 导入后配置本地黑名单：拉黑「废片缓存」（应同时覆盖其下「深层」）
+    const localResult = await api.setDirectoryExcludedSubdirs({
+      id: localInfo.id,
+      excludedSubdirs: ['废片缓存'],
+    })
+    assert.deepEqual(localResult.excludedSubdirs, ['废片缓存'])
+    assert.equal(localResult.removedRecordings, 2)
+    assert.ok(localResult.cancelledJobs >= 2)
+
+    // 磁盘原文件绝不被删除
+    assert.ok(await stat(blockedClip))
+    assert.ok(await stat(blockedDeepClip))
+    assert.ok(await stat(sharedClip))
+
+    // 录像列表、文件夹树、分组计数、字幕搜索、高光、待办任务均已彻底清除黑名单内容
+    const afterLocal = await api.recordings({})
+    assert.ok(!afterLocal.some((r) => r.title === '废片一' || r.title === '废片二'))
+    // 双副本录像因极空间正片目录还有副本，仍保留且仅剩极空间位置
+    assert.ok(afterLocal.some((r) => r.id === recShared.id))
+    assert.deepEqual((await api.locations(recShared.id)).map((l) => l.directoryId), [nasInfo.id])
+
+    const localTree = await api.libraryFolders({ directoryId: localInfo.id })
+    assert.deepEqual(localTree.map((f) => f.folderPath).sort(), ['', '正常切片'])
+    assert.equal((await api.search({ query: '屏蔽废片独有暗语', mode: 'keyword' })).length, 0)
+    assert.equal(store.sqlite.prepare('SELECT count(*) FROM transcript_segments_fts').pluck().get(), 1)
+    assert.equal((await api.search({ query: '保留正片专有台词', mode: 'keyword' })).length, 1)
+    assert.equal((await api.allHighlights({})).total, 0)
+
+    const jobStates = store.sqlite
+      .prepare('SELECT id,status FROM jobs WHERE id IN (?,?)')
+      .all(pendingSummaryJob, pendingAsrJob) as { id: number; status: string }[]
+    for (const j of jobStates) assert.equal(j.status, 'cancelled')
+
+    // 黑名单内新增视频，重新扫描绝不会被发现或读取
+    const newlyAddedBlocked = join(blockedSub, '新增废片.mp4')
+    await makeVideo(newlyAddedBlocked, 'orange')
+    await api.scan(localInfo.id)
+    await waitFor(() => queue.list().every((j) => !['running', 'pending'].includes(j.status)))
+    assert.ok(!(await api.recordings({})).some((r) => ['废片一', '废片二', '新增废片'].includes(r.title)))
+
+    // 配置极空间目录黑名单：拉黑「忽略目录」
+    const nasResult = await api.setDirectoryExcludedSubdirs({
+      id: nasInfo.id,
+      excludedSubdirs: ['忽略目录'],
+    })
+    assert.deepEqual(nasResult.excludedSubdirs, ['忽略目录'])
+    assert.equal(nasResult.removedRecordings, 1)
+    assert.ok(await stat(nasBlockedClip))
+    assert.ok(!(await api.recordings({})).some((r) => r.id === recNasBlocked.id))
+    assert.deepEqual(
+      (await api.libraryFolders({ directoryId: nasInfo.id })).map((f) => f.folderPath).sort(),
+      ['', '正片'],
+    )
+    // 极空间重新扫描同样跳过黑名单目录，且不出现在极空间字幕初始化统计中
+    await api.nasScan(nasInfo.id)
+    await waitFor(() => queue.list().every((j) => !['running', 'pending'].includes(j.status)))
+    assert.ok(!(await api.recordings({})).some((r) => r.title === '远端废片'))
+    assert.equal((await api.subtitleInit({})).zspace.total, 2)
+
+    // 将「废片缓存」移出本地黑名单后，自动触发重扫并恢复入库
+    await api.setDirectoryExcludedSubdirs({ id: localInfo.id, excludedSubdirs: [] })
+    await waitFor(
+      async () =>
+        (await api.recordings({ directoryId: localInfo.id })).some((r) => r.title === '新增废片') &&
+        queue.list().every((j) => !['running', 'pending'].includes(j.status)),
+    )
+    const restoredTitles = (await api.recordings({ directoryId: localInfo.id })).map((r) => r.title)
+    assert.ok(restoredTitles.includes('废片一'))
+    assert.ok(restoredTitles.includes('废片二'))
+    assert.ok(restoredTitles.includes('新增废片'))
+  } finally {
+    await queue.stop()
+    await media.stop()
+    await tools.stop()
+    store.sqlite.close()
   }
 })

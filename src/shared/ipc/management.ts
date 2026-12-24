@@ -76,6 +76,10 @@ export const managementInputs = {
   setDirectoryPriority: z.object({ id, priority: z.number().int().min(-1000000).max(1000000) }),
   setDirectoryAutoHighlights: z.object({ id, autoHighlights: z.boolean() }),
   setDirectoryAutoAsr: z.object({ id, autoAsr: z.boolean() }),
+  setDirectoryExcludedSubdirs: z.object({
+    id,
+    excludedSubdirs: z.array(z.string().trim().max(2048)).max(200),
+  }),
   libraryPolicies: z.undefined(),
   setLibraryPolicies: policySchema,
   librarySelect: recordingFilter,
@@ -98,6 +102,7 @@ export type DirectoryPriority = {
   enabled: boolean
   autoHighlights: boolean
   autoAsr: boolean
+  excludedSubdirs: string[]
   groupId: number | null
   groupName: string | null
   recordingCount: number
@@ -176,6 +181,7 @@ export interface ManagementResults {
   setDirectoryPriority: void
   setDirectoryAutoHighlights: void
   setDirectoryAutoAsr: void
+  setDirectoryExcludedSubdirs: { excludedSubdirs: string[]; removedRecordings: number; cancelledJobs: number }
   libraryPolicies: LibraryPolicies
   setLibraryPolicies: void
   librarySelect: RecordingSelection[]

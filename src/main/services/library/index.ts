@@ -1,6 +1,6 @@
 import { libraryPolicies } from './policies'
 import { directoryGroup, locationPath, slashPath } from './groups'
-import { excluded, excludedPaths, mountRows, reconcileMounts, relativeMount } from './mounts'
+import { excluded, excludedPaths, isBlacklisted, mountRows, normalizeExcludedSubdirs, parseExcludedSubdirs, reconcileMounts, relativeMount } from './mounts'
 import { localPath, relPath } from '../sync/storage'
 import { sourceInput, type Source, type RemoteSource } from '../source'
 import { createHash } from 'node:crypto'
@@ -122,12 +122,25 @@ export class Library {
     const rows = this.db
       .prepare(
         `SELECT id,name,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,
-      watch_enabled watchEnabled,enabled,auto_asr autoAsr,auto_highlights autoHighlights,priority,group_id groupId FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
+      watch_enabled watchEnabled,enabled,auto_asr autoAsr,auto_highlights autoHighlights,priority,group_id groupId,
+      excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE kind='local' AND NOT is_cache ORDER BY priority DESC,id`,
       )
-      .all() as Directory[]
-    return rows.map((r) => ({ ...r, enabled: !!r.enabled, watchEnabled: !!r.watchEnabled, autoHighlights: !!r.autoHighlights, autoAsr: !!r.autoAsr }))
+      .all() as (Omit<Directory, 'excludedSubdirs'> & { excludedSubdirsJson: string | null })[]
+    return rows.map(({ excludedSubdirsJson, ...r }) => ({
+      ...r,
+      enabled: !!r.enabled,
+      watchEnabled: !!r.watchEnabled,
+      autoHighlights: !!r.autoHighlights,
+      autoAsr: !!r.autoAsr,
+      excludedSubdirs: parseExcludedSubdirs(excludedSubdirsJson),
+    }))
   }
-  async save(input: Params<'saveDirectory'>, onAutoAsrDisabled?: () => void, onHighlightsDisabled?: () => void) {
+  async save(
+    input: Params<'saveDirectory'>,
+    onAutoAsrDisabled?: () => void,
+    onHighlightsDisabled?: () => void,
+    onBlacklistUpdated?: (id: number, excludedSubdirs: string[]) => void,
+  ) {
     if (!isAbsolute(input.path)) throw new Error('请选择绝对目录')
     const old = this.directories().find((d) => d.id === input.id)
     const path = input.path === old?.path ? old.path : await realpath(input.path)
@@ -140,6 +153,11 @@ export class Library {
     const group = directoryGroup(this.db, input.groupId ?? old?.groupId ?? undefined)
     const autoHighlights = input.autoHighlights ?? old?.autoHighlights ?? false
     const autoAsr = input.autoAsr ?? old?.autoAsr ?? true
+    const excludedSubdirs =
+      input.excludedSubdirs !== undefined
+        ? normalizeExcludedSubdirs(input.excludedSubdirs)
+        : (old?.excludedSubdirs ?? [])
+    const excludedJson = JSON.stringify(excludedSubdirs)
     const values = [
       input.name,
       path,
@@ -149,17 +167,19 @@ export class Library {
       +input.watchEnabled,
       group,
       +autoAsr, +autoHighlights,
+      excludedJson,
     ]
     const id = this.db.transaction(() => {
       if (input.id === undefined) {
         const created = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,group_id,auto_asr,auto_highlights,kind) VALUES(?,?,?,?,?,?,?,?,?,'local')",
+              "INSERT INTO storage_directories(name,path,default_streamer,default_category,enabled,watch_enabled,group_id,auto_asr,auto_highlights,excluded_subdirs_json,kind) VALUES(?,?,?,?,?,?,?,?,?,?,'local')",
             )
             .run(...values).lastInsertRowid,
         )
         reconcileMounts(this.db, 'local')
+        onBlacklistUpdated?.(created, excludedSubdirs)
         return created
       }
       if (!old) throw new Error('目录已移除')
@@ -169,15 +189,46 @@ export class Library {
       }
       this.db
         .prepare(
-          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=?,group_id=?,auto_asr=?,auto_highlights=? WHERE id=?',
+          'UPDATE storage_directories SET name=?,path=?,default_streamer=?,default_category=?,enabled=?,watch_enabled=?,group_id=?,auto_asr=?,auto_highlights=?,excluded_subdirs_json=? WHERE id=?',
         )
         .run(...values, old.id)
       reconcileMounts(this.db, 'local')
+      onBlacklistUpdated?.(old.id, excludedSubdirs)
       if (old.autoHighlights && (!autoHighlights || !input.enabled)) onHighlightsDisabled?.()
       if (old.autoAsr && !autoAsr) onAutoAsrDisabled?.()
       return old.id
     })()
+    this.forgetExcluded(id)
     await this.refreshMounts(id, [path, ...(old ? [old.path] : [])])
+  }
+  forgetExcluded(id: number) {
+    const dirs = this.directories()
+    const d = dirs.find((dir) => dir.id === id)
+    const roots = d?.enabled ? excludedPaths(dirs, d) : null
+    for (const [key, v] of this.residents) {
+      if (v.dir === id && (roots === null || excluded(v.file, roots))) this.forget(key)
+    }
+    for (const key of [...this.rejected.keys()]) {
+      if (!key.startsWith(id + '/')) continue
+      const rel = key.slice(String(id).length + 1)
+      if (roots === null || excluded(rel, roots)) this.rejected.delete(key)
+    }
+  }
+  async listSubdirs(basePath: string, subpath = '') {
+    if (!isAbsolute(basePath)) throw new Error('请选择绝对目录')
+    const sub = relPath(subpath)
+    const target = sub ? await localPath(basePath, sub) : await realpath(basePath)
+    const st = await stat(target)
+    if (!st.isDirectory()) throw new Error('路径不是目录')
+    const cacheDir = resolve(this.dataDir, 'nas-cache')
+    const entries = await readdir(target, { withFileTypes: true })
+    return entries
+      .filter((entry) => entry.isDirectory() && relative(cacheDir, join(target, entry.name)) !== '')
+      .map((entry) => ({
+        name: entry.name,
+        path: relPath([sub, entry.name].filter(Boolean).join('/')),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
   }
   async remove(id: number) {
     const previous = this.directories().find((d) => d.id === id)
@@ -230,6 +281,7 @@ export class Library {
         if (!video.test(path)) return
         const rel = relative(d.path, path),
           key = d.id + '/' + rel
+        if (excluded(rel, roots)) return
         if (event === 'unlink') {
           this.forget(key)
           this.db
@@ -327,6 +379,7 @@ export class Library {
     if (errors.length) throw new Error(errors.slice(0, 3).join('\n'))
   }
   private observe(d: Directory, rel: string, st: { size: number; mtimeMs: number }, monitor: boolean) {
+    if (isBlacklisted(rel, d.excludedSubdirs)) return
     const path = join(d.path, rel),
       key = d.id + '/' + rel,
       v = this.residents.get(key),
@@ -378,7 +431,8 @@ export class Library {
   }
   async readWaiting(id: number, rel: string) {
     const d = this.directories().find((x) => x.id === id && x.enabled)
-    if (!d || this.residents.get(d.id + '/' + rel)?.file !== rel) throw new Error('文件已结束驻留，请刷新')
+    if (!d || excluded(rel, excludedPaths(this.directories(), d)) || this.residents.get(d.id + '/' + rel)?.file !== rel)
+      throw new Error('文件已结束驻留，请刷新')
     await this.check(d, rel, true, this.life.signal)
   }
   private async check(d: Directory, rel: string, manual: boolean, signal: AbortSignal) {
@@ -747,7 +801,7 @@ export class Library {
     const { readPolicy } = libraryPolicies(this.db)
     const rows = this.db
       .prepare(
-        `SELECT l.id,l.directory_id dir,d.path,d.kind,l.relative_path file,l.observed_size size,l.observed_mtime mtime
+        `SELECT l.id,l.directory_id dir,d.path,d.kind,d.is_cache isCache,d.excluded_subdirs_json excludedSubdirsJson,l.relative_path file,l.observed_size size,l.observed_mtime mtime
       FROM recording_locations l JOIN storage_directories d ON d.id=l.directory_id
       WHERE l.recording_id=? AND l.state='present' AND d.enabled
       ORDER BY d.is_cache,
@@ -759,11 +813,14 @@ export class Library {
       dir: number
       path: string
       kind: string
+      isCache: number
+      excludedSubdirsJson: string | null
       file: string
       size: number | null
       mtime: number | null
     }[]
     for (const r of rows) {
+      if (!r.isCache && isBlacklisted(r.file, parseExcludedSubdirs(r.excludedSubdirsJson))) continue
       if (r.kind === 'zspace') {
         if (localOnly) continue
         const path = await this.nas?.source(id, hydrate, r.id)

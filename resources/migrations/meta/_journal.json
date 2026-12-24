@@ -134,6 +134,13 @@
       "when": 1797915598847,
       "tag": "0018_highlight_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798122400000,
+      "tag": "0019_directory_blacklist",
+      "breakpoints": true
     }
   ]
 }

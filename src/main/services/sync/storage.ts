@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import { realpath, lstat } from 'node:fs/promises'
 import type { Rclone } from '../../sidecars/rclone'
 import { directoryGroup } from '../library/groups'
-import { reconcileMounts } from '../library/mounts'
+import { normalizeExcludedSubdirs, parseExcludedSubdirs, reconcileMounts } from '../library/mounts'
 
 export function relPath(input: string) {
   const path = input.replaceAll('\\', '/').replace(/\/$/, '')
@@ -146,19 +146,36 @@ export class Storage {
     return (
       this.db
         .prepare(
-          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,auto_asr autoAsr,auto_highlights autoHighlights,priority,group_id groupId FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
+          `SELECT id,name,nas_connection_id connectionId,path,coalesce(default_streamer,'') defaultStreamer,coalesce(default_category,'') defaultCategory,index_only indexOnly,enabled,auto_asr autoAsr,auto_highlights autoHighlights,priority,group_id groupId,excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE kind='zspace' ORDER BY priority DESC,id`,
         )
-        .all() as NasDir[]
-    ).map((d) => ({ ...d, indexOnly: !!d.indexOnly, enabled: !!d.enabled, autoHighlights: !!d.autoHighlights, autoAsr: !!d.autoAsr }))
+        .all() as (Omit<NasDir, 'excludedSubdirs'> & { excludedSubdirsJson: string | null })[]
+    ).map(({ excludedSubdirsJson, ...d }) => ({
+      ...d,
+      indexOnly: !!d.indexOnly,
+      enabled: !!d.enabled,
+      autoHighlights: !!d.autoHighlights,
+      autoAsr: !!d.autoAsr,
+      excludedSubdirs: parseExcludedSubdirs(excludedSubdirsJson),
+    }))
   }
-  saveDir(d: NasInput<'nasDirSave'>, onAutoAsrDisabled?: () => void, onHighlightsDisabled?: () => void) {
+  saveDir(
+    d: NasInput<'nasDirSave'>,
+    onAutoAsrDisabled?: () => void,
+    onHighlightsDisabled?: () => void,
+    onBlacklistUpdated?: (id: number, excludedSubdirs: string[]) => void,
+  ) {
     const path = relPath(d.path)
     const dirs = this.dirs()
     const old = dirs.find((x) => x.id === d.id)
     const group = directoryGroup(this.db, d.groupId ?? old?.groupId ?? undefined)
     const autoHighlights = d.autoHighlights ?? old?.autoHighlights ?? false
     const autoAsr = d.autoAsr ?? old?.autoAsr ?? false
-    const args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled, group, +autoAsr, +autoHighlights]
+    const excludedSubdirs =
+      d.excludedSubdirs !== undefined
+        ? normalizeExcludedSubdirs(d.excludedSubdirs)
+        : (old?.excludedSubdirs ?? [])
+    const excludedJson = JSON.stringify(excludedSubdirs)
+    const args = [d.name, d.connectionId, path, d.defaultStreamer, d.defaultCategory, +d.indexOnly, +d.enabled, group, +autoAsr, +autoHighlights, excludedJson]
     const c = this.connectionRows().find((x) => x.id === d.connectionId)
     if (!c) throw new Error('极空间实例不存在')
     if (c.preferProtocol !== 'webdav_only' && smbServerRoot(c) && !path)
@@ -175,11 +192,12 @@ export class Storage {
         const id = Number(
           this.db
             .prepare(
-              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,group_id,auto_asr,auto_highlights,kind) VALUES(?,?,?,?,?,?,?,?,?,?,'zspace')",
+              "INSERT INTO storage_directories(name,nas_connection_id,path,default_streamer,default_category,index_only,enabled,group_id,auto_asr,auto_highlights,excluded_subdirs_json,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,'zspace')",
             )
             .run(...args).lastInsertRowid,
         )
         reconcileMounts(this.db, 'zspace', d.connectionId)
+        onBlacklistUpdated?.(id, excludedSubdirs)
         return id
       } else {
         if (!old) throw new Error('极空间目录不存在')
@@ -189,10 +207,11 @@ export class Storage {
         }
         this.db
           .prepare(
-            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=?,group_id=?,auto_asr=?,auto_highlights=? WHERE id=?',
+            'UPDATE storage_directories SET name=?,nas_connection_id=?,path=?,default_streamer=?,default_category=?,index_only=?,enabled=?,group_id=?,auto_asr=?,auto_highlights=?,excluded_subdirs_json=? WHERE id=?',
           )
           .run(...args, d.id)
         reconcileMounts(this.db, 'zspace', d.connectionId)
+        onBlacklistUpdated?.(d.id, excludedSubdirs)
         if (old.autoHighlights && (!autoHighlights || !d.enabled)) onHighlightsDisabled?.()
         if (old.autoAsr && !autoAsr) onAutoAsrDisabled?.()
         return d.id

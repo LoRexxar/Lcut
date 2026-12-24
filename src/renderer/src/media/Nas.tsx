@@ -1,5 +1,6 @@
 import { DirectoryPriorities } from './Management'
 import { GroupField } from './LibraryGroups'
+import { BlacklistEditor } from './BlacklistEditor'
 import type { LibraryGroup } from '../../../shared/ipc/management'
 import { Drawer } from '../ui'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
@@ -394,6 +395,7 @@ export function NasDirectories({
         autoAsr: false,
         defaultStreamer: '',
         defaultCategory: '',
+        excludedSubdirs: [],
       },
     )
   }
@@ -500,6 +502,15 @@ export function NasDirectories({
         <Toggle name="启用目录" checked={draft.enabled} onChange={(enabled) => change({ enabled })} />
         <Toggle name="新增录像字幕完成后自动生成 AI 高光" checked={!!draft.autoHighlights} onChange={(autoHighlights) => change({ autoHighlights })} />
         <Toggle name="新增录像自动转写字幕" checked={!!draft.autoAsr} onChange={(autoAsr) => change({ autoAsr })} />
+        <BlacklistEditor
+          kind="zspace"
+          directoryId={draft.id}
+          connectionId={draft.connectionId}
+          nasPath={selected.length === 1 ? selected[0] : draft.path}
+          value={draft.excludedSubdirs ?? []}
+          onChange={(excludedSubdirs) => change({ excludedSubdirs })}
+          disabled={busy}
+        />
       </Form>
     )
   }
@@ -517,6 +528,7 @@ export function NasDirectories({
               {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
               {servers.find((s) => s.id === d.connectionId)?.name} / {d.path || '根目录'} ·{' '}
               {d.enabled ? '启用' : '停用'} · {d.autoAsr ? '自动转写' : '手动转写'} · {d.autoHighlights ? '自动高光' : '手动高光'}
+              {d.excludedSubdirs.length > 0 && ` · 已屏蔽 ${d.excludedSubdirs.length} 个子目录`}
             </small>
           </div>
           <div className="buttons">

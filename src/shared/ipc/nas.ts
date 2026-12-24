@@ -40,10 +40,12 @@ export const nasInputs = {
     indexOnly: z.boolean(),
     enabled: z.boolean(),
     autoAsr: z.boolean().optional(), autoHighlights: z.boolean().optional(),
+    excludedSubdirs: z.array(z.string().trim().max(2048)).max(200).optional(),
   }),
   nasDirsMount: z.array(z.object({
     connectionId: id, name, path: str, defaultStreamer: str, defaultCategory: str, groupId: id.optional(),
     indexOnly: z.boolean(), enabled: z.boolean(), autoAsr: z.boolean().optional(), autoHighlights: z.boolean().optional(),
+    excludedSubdirs: z.array(z.string().trim().max(2048)).max(200).optional(),
   })).min(1).max(500),
   nasDirDelete: id,
   nasScan: id,

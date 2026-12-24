@@ -118,11 +118,22 @@ export class Rclone {
     }
     return result
   }
-  async list(fs: string, recursive: boolean, signal?: AbortSignal) {
+  async list(fs: string, recursive: boolean, signal?: AbortSignal, excludeDirs?: string[]) {
+    const excludeRules = recursive && excludeDirs?.length
+      ? excludeDirs
+          .map((dir) => dir.replaceAll('\\', '/').replace(/^\/+|\/+$/g, ''))
+          .filter(Boolean)
+          .map((dir) => '/' + dir.replace(/[\\*?[\]{}]/g, '\\$&') + '/**')
+      : []
     return (
       await this.call<{ list: Entry[] }>(
         'operations/list',
-        { fs, remote: '', opt: { recurse: recursive, filesOnly: recursive, noMimeType: true } },
+        {
+          fs,
+          remote: '',
+          opt: { recurse: recursive, filesOnly: recursive, noMimeType: true },
+          ...(excludeRules.length ? { _filter: { IgnoreCase: true, ExcludeRule: excludeRules } } : {}),
+        },
         signal,
       )
     ).list

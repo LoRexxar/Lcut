@@ -9,7 +9,7 @@ import { setImmediate as yieldToMain } from 'node:timers/promises'
 import type { Store } from '../../db'
 import type { Location, Rule } from '../../../shared/ipc/nas'
 import { Library, fingerprint, type AsrReadiness } from '../library'
-import { excluded, excludedPaths, mountRows, owner } from '../library/mounts'
+import { excluded, excludedPaths, isBlacklisted, mountRows, owner, parseExcludedSubdirs } from '../library/mounts'
 import { Storage, relPath, localPath, smbMount } from './storage'
 import type { Entry } from '../../sidecars/rclone'
 
@@ -20,6 +20,7 @@ type Dir = {
   connectionId: number | null
   enabled: number
   indexOnly: number
+  excludedSubdirs: string[]
 }
 type RecordInfo = { id: number; size: number; hash: string | null; duration: number | null }
 export type SyncTask = {
@@ -64,6 +65,16 @@ export class Sync {
         clearTimeout(v.timer)
         this.waitingFiles.delete(key)
       }
+  }
+  forgetExcluded(dirId: number) {
+    const d = this.storage.dirs().find((dir) => dir.id === dirId)
+    const roots = d?.enabled ? excludedPaths(mountRows(this.db, 'zspace', d.connectionId), d) : null
+    for (const [key, v] of this.waitingFiles) {
+      if (v.dir === dirId && (roots === null || excluded(v.file, roots))) {
+        clearTimeout(v.timer)
+        this.waitingFiles.delete(key)
+      }
+    }
   }
   async stopMonitoring() {
     this.monitoring.abort()
@@ -117,14 +128,15 @@ export class Sync {
   private get rc() {
     return this.storage.rc
   }
-  private dir(id: number) {
+  private dir(id: number): Dir {
     const d = this.db
       .prepare(
-        'SELECT id,kind,path,nas_connection_id connectionId,enabled,index_only indexOnly FROM storage_directories WHERE id=?',
+        'SELECT id,kind,path,nas_connection_id connectionId,enabled,index_only indexOnly,excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE id=?',
       )
-      .get(id) as Dir | undefined
+      .get(id) as (Omit<Dir, 'excludedSubdirs'> & { excludedSubdirsJson: string | null }) | undefined
     if (!d?.enabled) throw new Error('目录已停用或移除')
-    return d
+    const { excludedSubdirsJson, ...rest } = d
+    return { ...rest, excludedSubdirs: parseExcludedSubdirs(excludedSubdirsJson) }
   }
   private record(id: number) {
     const r = this.db
@@ -144,6 +156,8 @@ export class Sync {
     const dir = this.dir(l.directoryId)
     const file = relPath(l.file)
     if (!file) throw new Error('副本路径为空')
+    if (l.kind !== 'cache' && isBlacklisted(file, dir.excludedSubdirs))
+      throw new Error('副本位于目录黑名单内，已禁止读取')
     if (dir.kind !== 'zspace') {
       const path = await localPath(dir.path, file)
       const handle = await open(path, 'r')
@@ -240,6 +254,8 @@ export class Sync {
       if (target && target.id !== dir) {
         dir = target.id
         file = mount.kind === 'local' && process.platform === 'win32' ? target.file.replaceAll('/', '\\') : target.file
+      } else if (root && isBlacklisted(file, root.excludedSubdirs)) {
+        return
       }
     }
     this.db
@@ -285,7 +301,7 @@ export class Sync {
     if (!d) throw new Error('极空间目录已停用或移除')
     const roots = excludedPaths(mountRows(this.db, 'zspace', d.connectionId), d)
     const fs = await this.fs(this.dir(dirId), s),
-      files = (await this.rc.list(fs, true, s)).filter(
+      files = (await this.rc.list(fs, true, s, roots)).filter(
         (e) => !e.IsDir && /\.(mp4|flv|ts|mkv|mov)$/i.test(e.Path) && !excluded(e.Path, roots),
       )
     const prior = new Map(this.present(dirId).map((l) => [l.file, l]))
@@ -497,16 +513,19 @@ export class Sync {
     return bytes
   }
   private orderedLocations(id: number) {
-    const priorities = this.db.prepare('SELECT id,priority FROM storage_directories WHERE enabled').all() as {
+    const priorities = this.db.prepare('SELECT id,priority,is_cache isCache,excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE enabled').all() as {
       id: number
       priority: number
+      isCache: number
+      excludedSubdirsJson: string | null
     }[]
     const priority = new Map(priorities.map((d) => [d.id, d.priority]))
+    const blacklists = new Map(priorities.map((d) => [d.id, d.isCache ? [] : parseExcludedSubdirs(d.excludedSubdirsJson)]))
     const { readPolicy } = libraryPolicies(this.db)
     const preferred = readPolicy === 'local_first' ? 'local' : readPolicy === 'zspace_first' ? 'zspace' : null
     return this.storage
       .locations(id)
-      .filter((l) => l.state === 'present' && priority.has(l.directoryId))
+      .filter((l) => l.state === 'present' && priority.has(l.directoryId) && !isBlacklisted(l.file, blacklists.get(l.directoryId)))
       .sort(
         (a, b) =>
           Number(a.kind === 'cache') - Number(b.kind === 'cache') ||
@@ -614,9 +633,9 @@ export class Sync {
           l.directoryId === r.sourceDirId || (r.mode === 'bidirectional' && l.directoryId === r.targetDirId),
       )) {
         const d = this.db
-          .prepare('SELECT enabled,index_only idx FROM storage_directories WHERE id=?')
-          .get(l.directoryId) as { enabled: number; idx: number }
-        if (d.enabled && !d.idx)
+          .prepare('SELECT enabled,index_only idx,excluded_subdirs_json excludedSubdirsJson FROM storage_directories WHERE id=?')
+          .get(l.directoryId) as { enabled: number; idx: number; excludedSubdirsJson: string | null }
+        if (d.enabled && !d.idx && !isBlacklisted(l.file, parseExcludedSubdirs(d.excludedSubdirsJson)))
           this.enqueue('sync', {
             action: 'rule',
             id: r.id,
@@ -642,6 +661,10 @@ export class Sync {
       from = relPath(l.file),
       to = relPath(file),
       record = this.record(l.recordingId)
+    if (l.kind !== 'cache' && isBlacklisted(from, source.excludedSubdirs))
+      throw new Error('源文件位于目录黑名单内，已禁止同步')
+    if (target.kind !== 'cache' && isBlacklisted(to, target.excludedSubdirs))
+      throw new Error('目标路径位于目录黑名单内，已禁止写入')
     if (target.kind !== 'zspace') {
       await mkdir(target.path, { recursive: true })
       await localPath(target.path, to)
@@ -836,7 +859,10 @@ export class Sync {
             } else await this.library.scan(d.id, () => {}, s)
           }
           const rows = this.present(source).filter(
-            (l) => !task.location || (task.location === l.id && task.recording === l.recordingId),
+            (l) =>
+              (!task.location || (task.location === l.id && task.recording === l.recordingId)) &&
+              !isBlacklisted(l.file, d.excludedSubdirs) &&
+              !isBlacklisted(rule.preserveSubdirs ? l.file : basename(l.file), target.excludedSubdirs),
           )
           for (const row of rows)
             planned.push({

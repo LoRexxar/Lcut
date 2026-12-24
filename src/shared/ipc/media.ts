@@ -40,6 +40,14 @@ export const mediaInputs = {
   readWaiting: z.object({ dir: id, file: z.string().min(1).max(32767) }),
   directories: z.undefined(),
   chooseFolder: z.undefined(),
+  chooseSubfolder: z.object({ basePath: z.string().trim().min(1).max(2048) }),
+  directorySubdirs: z.object({
+    directoryId: id.optional(),
+    localPath: z.string().trim().max(2048).optional(),
+    connectionId: id.optional(),
+    nasPath: z.string().trim().max(2048).optional(),
+    subpath: z.string().trim().max(2048).optional(),
+  }),
   saveDirectory: z.object({
     id: id.optional(),
     groupId: id.optional(),
@@ -50,6 +58,7 @@ export const mediaInputs = {
     enabled: z.boolean(),
     autoAsr: z.boolean().optional(), autoHighlights: z.boolean().optional(),
     watchEnabled: z.boolean(),
+    excludedSubdirs: z.array(z.string().trim().max(2048)).max(200).optional(),
   }),
   removeDirectory: id,
   scan: id,
@@ -131,6 +140,7 @@ export type InitState = {
 export type MediaChannel = keyof typeof mediaInputs
 export type Params<K extends MediaChannel> = z.infer<(typeof mediaInputs)[K]>
 export type Directory = Required<Omit<Params<'saveDirectory'>, 'groupId'>> & { groupId?: number | null; priority?: number }
+export type DirectorySubdir = { name: string; path: string }
 export type Recording = {
   syncStatus: SyncStatus
   id: number
@@ -186,6 +196,8 @@ export interface MediaResults
   readWaiting: void
   directories: Directory[]
   chooseFolder: string | null
+  chooseSubfolder: string | null
+  directorySubdirs: DirectorySubdir[]
   saveDirectory: void
   removeDirectory: void
   scan: number

@@ -60,6 +60,7 @@ export const storageDirectories = sqliteTable('storage_directories', {
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
   autoHighlights: integer('auto_highlights', { mode: 'boolean' }).notNull().default(false),
   autoAsr: integer('auto_asr', { mode: 'boolean' }).notNull().default(true),
+  excludedSubdirsJson: text('excluded_subdirs_json').notNull().default('[]'),
 })
 
 export const syncRules = sqliteTable('sync_rules', {

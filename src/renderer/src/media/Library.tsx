@@ -4,6 +4,7 @@ import { Grid3X3, LayoutGrid, List, FolderOpen, ScanLine, RotateCw, Film, ArrowU
 import { Segments, Pill, Empty, Drawer, notify } from '../ui'
 import { useEffect, useState } from 'react'
 import { NasDirectories, ReplicaPanel } from './Nas'
+import { BlacklistEditor } from './BlacklistEditor'
 import { LibraryFolders, type FolderSelection } from './LibraryFolders'
 import { GroupField, GroupManager } from './LibraryGroups'
 import type { Connection, NasDir, SyncStatus } from '../../../shared/ipc/nas'
@@ -22,6 +23,7 @@ const blank: Params<'saveDirectory'> = {
   enabled: true,
   watchEnabled: true,
   autoAsr: true,
+  excludedSubdirs: [],
 }
 const syncNames: Record<SyncStatus, string> = {
   local_only: '仅本地',
@@ -42,6 +44,7 @@ function Directories({ rows, groups, groupId, refresh }: {
             <small>
               {groups.find((group) => group.id === d.groupId)?.name ?? '未分组'} ·{' '}
               {d.path} · {d.enabled ? (d.watchEnabled ? '自动监听' : '手动扫描') : '已停用'} · {d.autoAsr ? '自动转写' : '手动转写'} · {d.autoHighlights ? '自动高光' : '手动高光'}
+              {d.excludedSubdirs.length > 0 && ` · 已屏蔽 ${d.excludedSubdirs.length} 个子目录`}
             </small>
           </div>
           <div className="buttons">
@@ -150,6 +153,14 @@ function Directories({ rows, groups, groupId, refresh }: {
             onChange={(e) => set({ ...draft, autoHighlights: e.target.checked })} />
             新增录像字幕完成后自动生成 AI 高光
           </label>
+          <BlacklistEditor
+            kind="local"
+            directoryId={draft.id}
+            localPath={draft.path}
+            value={draft.excludedSubdirs ?? []}
+            onChange={(excludedSubdirs) => set({ ...draft, excludedSubdirs })}
+            disabled={busy}
+          />
           <div className="buttons">
             <button disabled={busy}>保存目录</button>
             <button type="button" onClick={() => set(undefined)}>
@@ -527,6 +538,35 @@ export function LibraryPage({
     (d) => d.enabled && (!query.directoryId || d.id === query.directoryId),
   )
   const refreshDirs = () => bump((n) => n + 1)
+  const blacklistFolder = (folder: LibraryFolder) => {
+    const dir = [...dirs, ...remote].find((item) => item.id === folder.directoryId)
+    if (!dir) return
+    if (
+      !window.confirm(
+        `将子目录「${folder.folderPath}」加入「${folder.directoryName}」的黑名单？\n该子目录内的录像将从 Lcut 列表、字幕搜索、高光与待办任务中移除，磁盘或极空间上的原文件不会被删除。后续可在录像目录管理中恢复。`,
+      )
+    )
+      return
+    void act(async () => {
+      const next = [...dir.excludedSubdirs, folder.folderPath]
+      const result = await media('setDirectoryExcludedSubdirs', { id: dir.id, excludedSubdirs: next })
+      if (
+        query.directoryId === folder.directoryId &&
+        query.folderPath &&
+        (query.folderPath.toLowerCase() === folder.folderPath.toLowerCase() ||
+          query.folderPath.toLowerCase().startsWith(folder.folderPath.toLowerCase() + '/'))
+      ) {
+        changeFolder({ directoryId: folder.directoryId, folderPath: '' })
+      }
+      refreshDirs()
+      notify(
+        result.removedRecordings > 0
+          ? `已屏蔽子目录「${folder.folderPath}」，移出 ${result.removedRecordings} 条库记录`
+          : `已屏蔽子目录「${folder.folderPath}」`,
+        'good',
+      )
+    })
+  }
   useEffect(() => window.lcut.onRecordings(() => bump((n) => n + 1)), [])
   const update = (v: Partial<typeof query>) => set((old) => ({ ...old, offset: 0, ...v }))
   const changeFolder = ({ directoryId, folderPath }: FolderSelection) => {
@@ -728,7 +768,8 @@ export function LibraryPage({
       </div>
       <div className={'library-layout' + (collapsed ? ' is-collapsed' : '')}>
       {!collapsed && <LibraryFolders key={groupId ?? 'all'} folders={folders} selection={query}
-        choose={changeFolder} collapse={() => setCollapsed(true)} subtotal={query.includeSubfolders !== false} />}
+        choose={changeFolder} collapse={() => setCollapsed(true)} subtotal={query.includeSubfolders !== false}
+        onBlacklist={blacklistFolder} />}
       <div className="library-results media-stack">
       <div className="library-location-bar">
         {collapsed && <button type="button" onClick={() => setCollapsed(false)}><PanelLeftOpen size={15} /> 文件夹</button>}

@@ -22,6 +22,7 @@ import type { Params } from '../../../shared/ipc/media'
 import type { Subtitles } from '../asr/subtitles'
 import { libraryPolicies } from './policies'
 import { directoryGroup, folders, parseGroupSkills, slashPath } from './groups'
+import { parseExcludedSubdirs } from './mounts'
 
 type Copy = DuplicateCopy & { hash: string | null; duration: number | null; enabled: number }
 type RecordRow = {
@@ -165,13 +166,19 @@ export class LibraryManagement {
     return (
       this.db
         .prepare(
-          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.auto_highlights autoHighlights,d.group_id groupId,g.name groupName,
+          `SELECT d.id,d.name,d.path,d.kind,d.priority,d.enabled,d.auto_asr autoAsr,d.auto_highlights autoHighlights,d.excluded_subdirs_json excludedSubdirsJson,d.group_id groupId,g.name groupName,
           (SELECT count(DISTINCT l.recording_id) FROM recording_locations l WHERE l.directory_id=d.id AND l.state='present') recordingCount
           FROM storage_directories d LEFT JOIN library_groups g ON g.id=d.group_id
           WHERE NOT d.is_cache ORDER BY d.priority DESC,d.id`,
         )
-        .all() as DirectoryPriority[]
-    ).map((row) => ({ ...row, enabled: !!row.enabled, autoHighlights: !!row.autoHighlights, autoAsr: !!row.autoAsr }))
+        .all() as (Omit<DirectoryPriority, 'excludedSubdirs'> & { excludedSubdirsJson: string | null })[]
+    ).map(({ excludedSubdirsJson, ...row }) => ({
+      ...row,
+      enabled: !!row.enabled,
+      autoHighlights: !!row.autoHighlights,
+      autoAsr: !!row.autoAsr,
+      excludedSubdirs: parseExcludedSubdirs(excludedSubdirsJson),
+    }))
   }
   priority(id: number, priority: number) {
     if (
