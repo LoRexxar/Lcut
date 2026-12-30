@@ -138,7 +138,7 @@ export function SearchPage({
         }}
       >
         <label className="search-input">
-          <Search size={19} />
+          <Search size={16} />
           <input
             aria-label="搜索字幕"
             required

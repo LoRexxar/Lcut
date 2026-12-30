@@ -118,7 +118,7 @@ export function Drawer({
       <header>
         <h2>{title}</h2>
         <button className="icon ghost" aria-label="关闭面板" onClick={close}>
-          <X size={17} />
+          <X size={16} />
         </button>
       </header>
       <div className="drawer-body">{children}</div>
@@ -139,7 +139,7 @@ function ToastItem({ item, remove }: { item: Toast; remove: (id: number) => void
   const Icon = item.tone === 'good' ? CheckCircle2 : item.tone === 'bad' ? AlertCircle : Info
   return (
     <div className={'toast ' + item.tone} role={item.tone === 'bad' ? 'alert' : 'status'}>
-      <Icon size={18} />
+      <Icon size={16} />
       <span>{item.text}</span>
       <button className="icon ghost" aria-label="关闭通知" onClick={() => remove(item.id)}>
         <X size={14} />

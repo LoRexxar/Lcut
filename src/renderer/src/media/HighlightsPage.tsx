@@ -1,4 +1,4 @@
-import { Search, Sparkles } from 'lucide-react'
+import { Search, Flag } from 'lucide-react'
 import { useState, useEffect } from 'react'
 import type { Job } from '../../../shared/ipc'
 import type { AgentResults, HighlightFeedItem, HighlightFilter } from '../../../shared/ipc/agent'
@@ -80,7 +80,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets, choose }:
       <PageActions><button onClick={viewAssets}>片段管理</button><button className="primary" onClick={choose}>选择录像</button></PageActions></div>
     <FeedProgress jobs={jobs} type="ai_summary" />
     <div className="panel media-box feed-toolbar">
-      <label className="search-input"><Search size={15} /><input aria-label="搜索高光" placeholder="搜索高光、录像或标签" value={filter.keyword ?? ''} onChange={(e) => change({ keyword: e.target.value })} /></label>
+      <label className="search-input"><Search size={16} /><input aria-label="搜索高光" placeholder="搜索高光、录像或标签" value={filter.keyword ?? ''} onChange={(e) => change({ keyword: e.target.value })} /></label>
       <GroupSelect value={filter.groupId} change={(groupId) => change({ groupId })} />
       <Segments label="高光来源" value={filter.source ?? 'all'} change={(source) => change({ source })}
         choices={[[ 'all','全部'],['ai_auto','自动生成'],['pi_agent','AI 助手']]} />
@@ -101,7 +101,7 @@ export function HighlightsPage({ jobs, playClip, editClip, viewAssets, choose }:
         <input type="checkbox" checked={copy} onChange={(event) => setCopy(event.target.checked)} /> 无损剪辑</label>
       <button className="primary" disabled={busy} onClick={() => apply(picked,'extract')}>批量导出所选高光（{picked.length}）</button>
       <button className="danger" disabled={busy} onClick={() => apply(picked,'dismissed')}>批量删除</button></div>}
-    {!data.items.length && <div className="panel"><Empty icon={<Sparkles />} title={filters ? '没有符合筛选条件的高光' : '暂无可用高光'}>
+    {!data.items.length && <div className="panel"><Empty icon={<Flag size={18} />} title={filters ? '没有符合筛选条件的高光' : '暂无可用高光'}>
       {filters ? '尝试清除筛选，查看其他来源。' : '从录像库打开一场录像。已有字幕时可开始分析；失败的任务可在最近高光分析中恢复。'}
     </Empty>{!!filters && <PageActions><button onClick={() => {setSelected([]); setFilter({})}}>清除全部筛选</button></PageActions>}</div>}
     {data.items.map((h) => <article key={h.id} className="panel media-box feed-card highlight-card" onClick={(e) => {

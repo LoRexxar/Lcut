@@ -1,6 +1,6 @@
 import { CoverEditor } from './CoverEditor'
 import { defaultDelivery } from '../../../shared/ipc/publish'
-import { Image, Film, Sparkles, FileText } from 'lucide-react'
+import { Image, Film, FileText } from 'lucide-react'
 import { Segments, Pill, PlatformBadge, Empty } from '../ui'
 import { useEffect, useState } from 'react'
 import type { Job } from '../../../shared/ipc'
@@ -727,7 +727,7 @@ export function PublishPage({ jobs, viewClip, openDraft, selectedAssetId }: { se
                     void act(async () => apply(await media('pubGenerate', { asset, platforms: targets })))
                   }
                 >
-                  <Sparkles size={14} />用 pi 生成文案
+                  <FileText size={16} />用 pi 生成文案
                 </button>
                 <select
                   aria-label="套用已保存文案"

@@ -64,25 +64,19 @@ export function Waveform({ data, threshold, mode, now, marks, seek, range, onRan
     el.height = Math.round(height * pixel)
     ctx.scale(el.width / width, el.height / height)
     const baseline = height * baselineY / 100
-    const gradient = (tip: string, base: string) => {
-      const fill = ctx.createLinearGradient(0, height * laneY(0) / 100, 0, baseline)
-      fill.addColorStop(0, tip)
-      fill.addColorStop(1, base)
-      return fill
-    }
-    const speech = gradient(dark ? '#72dcf3' : '#20a8dc', dark ? '#a48cff' : '#6856dc')
-    const ambient = gradient(dark ? '#9bb1ca' : '#8faeca', dark ? '#647592' : '#8798b2')
-    const speechPeak = gradient(dark ? '#77c8fd56' : '#3eaade41', dark ? '#ac9aff32' : '#8472eb26')
-    const ambientPeak = gradient(dark ? '#a6bdd845' : '#91acc748', dark ? '#859ab829' : '#9eb0c42d')
+    const speech = dark ? '#e66b37' : '#d95826'
+    const ambient = dark ? '#52525b' : '#a1a1aa'
+    const speechPeak = dark ? 'rgba(230, 107, 55, 0.28)' : 'rgba(217, 88, 38, 0.24)'
+    const ambientPeak = dark ? 'rgba(133, 133, 139, 0.24)' : 'rgba(115, 115, 115, 0.2)'
     const bars = Math.min(data.rms.length, Math.max(1, Math.floor(width / 2.6)))
     const step = width / bars
-    const bar = Math.min(5, step * .68)
+    const bar = Math.min(4, step * 0.68)
     const draw = (x: number, db: number, padding: number) => {
       const top = height * laneY(db) / 100
       const h = baseline - top
       if (h <= 0) return
       const w = bar + padding
-      const r = Math.min(w / 2, h)
+      const r = Math.min(1.5, w / 2, h)
       ctx.beginPath()
       ctx.roundRect(x - padding / 2, top, w, h, [r, r, 0, 0])
       ctx.fill()

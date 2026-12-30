@@ -8,12 +8,13 @@ import {
   ChevronRight,
   Clapperboard,
   Cpu,
-  Database,
+  Flag,
   FolderOpen,
   HardDrive,
   LayoutDashboard,
   ListChecks,
   LoaderCircle,
+  MessageSquare,
   Monitor,
   Network,
   Moon,
@@ -25,7 +26,6 @@ import {
   Search,
   Settings2,
   SlidersHorizontal,
-  Sparkles,
   Scissors,
   Upload,
 } from 'lucide-react'
@@ -56,14 +56,14 @@ declare global {
 }
 function applyTheme(dark: boolean) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0C0E12' : '#F7F8FA')
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#141415' : '#fafafa')
 }
 applyTheme(localStorage.getItem('lcut.theme') === 'dark')
 const categories = [
   ['常规与存储', HardDrive],
   ['语音转写与检索', Languages],
   ['极空间与同步', Network],
-  ['AI 与自动化', Sparkles],
+  ['AI 与自动化', Cpu],
 ] as const
 const api = window.lcut
 const settingLinks = [
@@ -83,11 +83,11 @@ const nav = [
   ['系统状态概览', LayoutDashboard],
   ['录像库', Clapperboard],
   ['字幕搜索', Search],
-  ['AI 高光', Sparkles],
+  ['AI 高光', Flag],
   ['片段提取', Scissors],
   ['片段管理', FolderOpen],
   ['多平台发布', Upload],
-  ['AI 助手', Sparkles],
+  ['AI 助手', MessageSquare],
   ['任务中心', ListChecks],
   ['设置', Settings2],
 ] as const
@@ -139,16 +139,17 @@ function Badge({ ok, children }: { ok: boolean; children: ReactNode }) {
 
 function Status({ info }: { info: Overview }) {
   const ready = info.binaries.filter((bin) => bin.ready).length
+  const availableEncoders = info.encoders.filter((e) => e.available).length
   return (
     <>
       <div className="stats">
         <article>
-          <header><small>本地数据库</small><Database /></header>
+          <header><small>本地数据库</small><i className="dot" aria-hidden="true" /></header>
           <strong>已连接</strong>
           <span>SQLite {info.database.version}</span>
         </article>
         <article>
-          <header><small>受控引擎</small><Network /></header>
+          <header><small>受控引擎</small><span className="count">{ready === info.binaries.length ? '全部就绪' : '需检查'}</span></header>
           <strong>
             {ready}
             <em> / {info.binaries.length}</em>
@@ -156,18 +157,18 @@ function Status({ info }: { info: Overview }) {
           <span>通过版本检查</span>
         </article>
         <article>
-          <header><small>硬件编码器</small><Cpu /></header>
+          <header><small>硬件编码器</small><span className="count">H.264</span></header>
           <strong>
-            {info.encoders.filter((e) => e.available).length}
-            <em> 项可用</em>
+            {availableEncoders}
+            <em> / {info.encoders.length} 可用</em>
           </strong>
-          <span>H.264 单帧试编码</span>
+          <span>单帧试编码探测</span>
         </article>
       </div>
       <div className="panels">
         <section className="panel">
           <header>
-            <Network size={18} />
+            <Network size={16} />
             <h2>Sidecar 引擎</h2>
           </header>
           {info.binaries.map((bin) => (
@@ -184,7 +185,7 @@ function Status({ info }: { info: Overview }) {
         <div className="stack">
           <section className="panel">
             <header>
-              <Cpu size={18} />
+              <Cpu size={16} />
               <h2>硬件编码器</h2>
             </header>
             {info.encoders.map((e) => (
@@ -201,7 +202,7 @@ function Status({ info }: { info: Overview }) {
           </section>
           <section className="panel">
             <header>
-              <HardDrive size={18} />
+              <HardDrive size={16} />
               <h2>存储信息</h2>
             </header>
             <div className="storage">
@@ -217,7 +218,7 @@ function Status({ info }: { info: Overview }) {
                     )
                   }
                 >
-                  <Copy size={15} />
+                  <Copy size={16} />
                 </button>
               </div>
               <small>
@@ -258,7 +259,7 @@ function Tasks({
   return (
     <section className="panel">
       <header>
-        <ListChecks size={18} />
+        <ListChecks size={16} />
         <h2>任务记录</h2>
         <span className="count">{data?.total ?? 0}</span>
       </header>
@@ -283,7 +284,7 @@ function Tasks({
               </option>
             ))}
           </select>
-          <button type="button" onClick={() => refresh.current()} disabled={busy}><RefreshCw size={15} />刷新任务</button>
+          <button type="button" onClick={() => refresh.current()} disabled={busy}><RefreshCw size={16} />刷新任务</button>
         </div>
       </div>
       {!shown.length ? (
@@ -483,9 +484,10 @@ function App() {
       <aside className="sidebar">
         <div className="brand">
           <span className="brandmark">
-            <Clapperboard size={22} />
+            <Clapperboard size={16} />
           </span>
           <strong>Lcut</strong>
+          <i className="brand-tally" aria-hidden="true" />
         </div>
         <nav aria-label="主导航">
           {navGroups.map(([group, items]) => (
@@ -498,7 +500,7 @@ function App() {
                   aria-current={name === page ? 'page' : undefined}
                   onClick={() => { setAssetRecording(undefined); setReview(undefined); setPublishDraft(undefined); setPublishAsset(undefined); setPage(name) }}
                 >
-                  <Icon size={17} />
+                  <Icon size={16} />
                   {name}
                   {name === '任务中心' && running > 0 && <span className="count">{running}</span>}
                 </button>
@@ -508,7 +510,7 @@ function App() {
         </nav>
         <div className="foot">
           <span className="machine">
-            <Monitor size={17} />
+            <Monitor size={16} />
           </span>
           <div>
             <b>本地工作台</b>
@@ -521,9 +523,9 @@ function App() {
       </aside>
       <main>
         <div className="bar">
-          <PanelLeft size={15} />
+          <PanelLeft size={16} />
           <span>工作台</span>
-          <ChevronRight size={13} />
+          <ChevronRight size={14} />
           <b>{page}</b>
           <div className="bar-actions">
             {' '}
@@ -677,7 +679,7 @@ function App() {
                 {category === '常规与存储' && settings && (
                   <section className="panel settings" id="settings-general" tabIndex={-1}>
                     <header>
-                      <SlidersHorizontal size={18} />
+                      <SlidersHorizontal size={16} />
                       <h2>工作台偏好</h2>
                     </header>
                     <div className="row">

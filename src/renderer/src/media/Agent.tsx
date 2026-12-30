@@ -2,7 +2,6 @@ import { DirectoryScope } from './DirectoryScope'
 import { ResultSummary, actionLabels, sizeLabel } from './Management'
 import type { RecordingSelection } from '../../../shared/ipc/management'
 import {
-  Sparkles,
   Square,
   ArrowUp,
   Plus,
@@ -147,11 +146,11 @@ function ProposalCard({
     <section className="ai-card">
       <header>
         {p.kind === 'extract' ? (
-          <Scissors size={17} />
+          <Scissors size={16} />
         ) : p.kind === 'pull' ? (
-          <Download size={17} />
+          <Download size={16} />
         ) : (
-          <FileText size={17} />
+          <FileText size={16} />
         )}
         <b>{title}</b>
         <Pill tone={card.status === 'pending' ? 'warn' : card.status === 'confirmed' ? 'good' : 'neutral'}>
@@ -310,7 +309,6 @@ function Message({ m }: { m: ChatItem }) {
   return (
     <div className={'ai-message ' + m.kind}>
       <small>
-        {m.kind === 'assistant' && <Sparkles size={14} />}{' '}
         {m.kind === 'user' ? '你' : m.kind === 'assistant' ? 'Lcut 助手' : '运行提示'}
       </small>
       <div className="message-text">
@@ -546,7 +544,7 @@ export function AgentPage(links: Links & {
           ) : (
             <>
               {!view?.items.length && !view?.partial && (
-                <Empty icon={<Sparkles />} title="想从哪段录像开始？">
+                <Empty icon={<MessageSquare size={18} />} title="想从哪段录像开始？">
                   输入台词线索，或让助手为一场录像起草提取方案。
                 </Empty>
               )}

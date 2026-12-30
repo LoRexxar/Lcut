@@ -224,7 +224,7 @@ async function start() {
     icon,
     autoHideMenuBar: true,
     show: false,
-    backgroundColor: '#F7F8FA',
+    backgroundColor: '#fafafa',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
