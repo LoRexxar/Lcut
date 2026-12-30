@@ -74,8 +74,9 @@ const settingLinks = [
   ['离线语音模型', '语音转写与检索', 'settings-offline', '本地 SenseVoice'],
   ['极空间实例', '极空间与同步', 'settings-nas', 'NAS 连接 目录'],
   ['同步规则', '极空间与同步', 'settings-sync', '备份 缓存'],
-  ['模型与视觉复核', 'AI 与自动化', 'settings-models', '主对话 后台 九宫格'],
-  ['服务授权', 'AI 与自动化', 'provider-access', '登录 API 密钥'],
+  ['模型配置与连通性诊断', 'AI 与自动化', 'settings-models', '主对话 后台 九宫格 思考 实测 诊断'],
+  ['自定义兼容接口', 'AI 与自动化', 'custom-providers', 'OpenAI Anthropic Base URL 代理 中转 自定义'],
+  ['提供商授权', 'AI 与自动化', 'provider-access', '登录 API 密钥 pi'],
   ['高光策略', 'AI 与自动化', 'settings-highlights', '技能 Skill'],
   ['目录自动化', 'AI 与自动化', 'settings-automation', '自动高光 自动转写 分组'],
 ] as const

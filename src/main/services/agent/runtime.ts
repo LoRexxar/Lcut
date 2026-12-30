@@ -1,11 +1,31 @@
+import { randomBytes } from 'node:crypto'
 import type { AgentMessage, AgentTool } from '@earendil-works/pi-agent-core'
 import type { Model, Api, Context, SimpleStreamOptions, AssistantMessage } from '@earendil-works/pi-ai'
 import type { Store } from '../../db'
 import type { Vault } from '../vault'
 import { join } from 'node:path'
-import { asrEngine, type AsrEngine, type AsrPriority, type AiSettings, type Catalog, type ProviderLogin, type ProviderTest } from '../../../shared/ipc/agent'
+import {
+  asrEngine,
+  type AsrEngine,
+  type AsrPriority,
+  type AiSettings,
+  type AuthSource,
+  type Catalog,
+  type CustomProvider,
+  type ProviderLogin,
+  type ProviderTest,
+  type ResolvedRole,
+  type RoleCheckItem,
+  type RoleTestResult,
+} from '../../../shared/ipc/agent'
 import type { Params } from '../../../shared/ipc/media'
 import { loadDeclaredAudio, modelKey } from './audio-model-config'
+import { parseModelJson } from './highlight-run'
+
+const PROBE_JPEG_BASE64 =
+  '/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjExLjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABKAAEAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAAAAAAAAAAAAAAAAEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAEAAQAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8AAA//2Q=='
+
+type StoredCustomProvider = Omit<CustomProvider, 'hasKey'>
 
 type Role = 'chat' | 'background'
 type Saved = Omit<AiSettings, Role | 'executionMode'> & Record<Role, { baseUrl: string; model: string }>
@@ -87,6 +107,85 @@ export class AgentSettings {
       .run(JSON.stringify({ ...this.read(), visualHighlightReview: enabled }))
   }
 
+  private readCustomProviders(): StoredCustomProvider[] {
+    const row = this.db.prepare("SELECT value FROM media_settings WHERE key='lcut.custom_providers'").pluck().get() as
+      | string
+      | undefined
+    if (!row) return []
+    try {
+      const parsed = JSON.parse(row) as StoredCustomProvider[]
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+  private writeCustomProviders(items: StoredCustomProvider[]) {
+    this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('lcut.custom_providers',?)")
+      .run(JSON.stringify(items))
+  }
+  async saveCustomProvider(input: Params<'aiSaveCustomProvider'>): Promise<CustomProvider> {
+    const existing = this.readCustomProviders()
+    const id = input.id || 'custom-' + randomBytes(4).toString('hex')
+    const baseUrl = input.baseUrl.trim().replace(/\/+$/, '')
+    const dedup = new Map<string, { id: string; name: string; vision: boolean; reasoning: boolean }>()
+    for (const m of input.models) {
+      const mid = m.id.trim()
+      if (!mid) continue
+      dedup.set(mid, { id: mid, name: (m.name?.trim() || mid), vision: !!m.vision, reasoning: !!m.reasoning })
+    }
+    const models = [...dedup.values()]
+    if (!models.length) throw new Error('请至少填写一个有效模型 ID')
+    const entry: StoredCustomProvider = { id, name: input.name.trim(), api: input.api, baseUrl, models }
+    const next = existing.some((item) => item.id === id)
+      ? existing.map((item) => (item.id === id ? entry : item))
+      : [...existing, entry]
+    this.db.transaction(() => {
+      this.writeCustomProviders(next)
+      if (input.key !== undefined) {
+        const vk = 'pi.provider.' + id
+        if (input.key) this.vault.set(vk, input.key)
+        else this.vault.remove(vk)
+      }
+    })()
+    this.loading = undefined
+    await this.models()
+    return {
+      ...entry,
+      hasKey: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + id),
+    }
+  }
+  async deleteCustomProvider(id: string) {
+    const existing = this.readCustomProviders()
+    if (!existing.some((item) => item.id === id)) throw new Error('自定义服务不存在')
+    this.db.transaction(() => {
+      this.writeCustomProviders(existing.filter((item) => item.id !== id))
+      this.vault.remove('pi.provider.' + id)
+      const disabled = this.disabledProviders()
+      if (disabled.delete(id)) {
+        this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('pi.disabled_providers',?)")
+          .run(JSON.stringify([...disabled]))
+      }
+      const prefs = this.prefs()
+      let changed = false
+      for (const role of ['chat', 'background', 'audio'] as const) {
+        if (prefs.selection[role]?.provider === id) {
+          prefs.selection[role] = null
+          changed = true
+        }
+      }
+      if (changed) {
+        this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('pi.selection',?)")
+          .run(JSON.stringify(prefs))
+      }
+    })()
+    this.loading = undefined
+    await this.models()
+  }
+  async reloadCatalog(): Promise<Catalog> {
+    this.loading = undefined
+    return this.catalog()
+  }
+
   private loading?: ReturnType<AgentSettings['load']>
   private async load() {
     const { ModelRuntime, ModelRegistry, getAgentDir } = await import('@earendil-works/pi-coding-agent')
@@ -123,6 +222,36 @@ export class AgentSettings {
       name: id === 'gpt-audio' ? 'GPT Audio' : id,
       baseUrl: openai.baseUrl,
     })) : []
+
+    // 注册用户在 Lcut 中创建的自定义兼容服务
+    for (const custom of this.readCustomProviders()) {
+      runtime.registerProvider(custom.id, {
+        name: custom.name,
+        baseUrl: custom.baseUrl,
+        api: custom.api,
+        models: custom.models.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          input: m.vision ? (['text', 'image'] as ['text', 'image']) : (['text'] as ['text']),
+          reasoning: !!m.reasoning,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 128_000,
+          maxTokens: 8192,
+          ...(custom.api === 'openai-completions'
+            ? {
+                compat: {
+                  supportsDeveloperRole: false,
+                  supportsStore: false,
+                  supportsStrictMode: false,
+                  maxTokensField: 'max_tokens' as const,
+                },
+              }
+            : {}),
+        })),
+      })
+      const savedKey = this.vault.get('pi.provider.' + custom.id)
+      await runtime.setRuntimeApiKey(custom.id, savedKey || 'local')
+    }
 
     for (const { key } of this.db
       .prepare("SELECT key FROM vault_entries WHERE key LIKE 'pi.provider.%'")
@@ -218,44 +347,407 @@ export class AgentSettings {
     this.db.prepare("INSERT OR REPLACE INTO media_settings(key,value) VALUES('pi.disabled_providers',?)")
       .run(JSON.stringify([...providers]))
   }
+  private authSourceOf(
+    runtime: Awaited<ReturnType<AgentSettings['load']>>['runtime'],
+    provider: string,
+  ): AuthSource {
+    if (this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + provider)) return 'lcut'
+    if (this.readCustomProviders().some((c) => c.id === provider)) return 'none'
+    if (runtime.isUsingOAuth(provider)) return 'oauth'
+    if (runtime.hasConfiguredAuth(provider)) return 'pi_or_env'
+    return 'none'
+  }
+  private sanitizeError(provider: string, raw: string) {
+    const key = this.vault.get('pi.provider.' + provider)
+    return (key ? raw.replaceAll(key, '***') : raw).slice(0, 600)
+  }
+  private suggestFix(detail: string, kind: 'stream' | 'json' | 'vision', thinking: string) {
+    if (/401|403|invalid.{0,10}key|unauthori[sz]ed|authentication/i.test(detail))
+      return '鉴权失败：请检查 API Key、OAuth 登录状态或该密钥对当前模型的访问权限'
+    if (/404|model.{0,20}not found|does not exist|unknown model/i.test(detail))
+      return '模型不存在或路径错误：请核对 Base URL（通常需含 /v1）与模型 ID 拼写'
+    if (/402|429|quota|credit|balance|billing|rate.?limit/i.test(detail))
+      return '额度或限流异常：请检查账户余额、配额或并发限流'
+    if (/timeout|timed out|超时|aborted/i.test(detail)) {
+      if (thinking !== 'off') return '请求超时：当前开启了推理思考，建议将思考档位切回「关闭」或换用更快的模型'
+      return '请求超时：请检查网络代理、服务地址连通性或中转站延迟'
+    }
+    if (kind === 'vision')
+      return '当前接口或模型不支持图像输入：建议关闭「VLM 九宫格画面复核」，或改用实际支持视觉的模型'
+    if (kind === 'json')
+      return '模型未能返回合法 JSON：AI 高光依赖结构化 JSON 输出，建议更换遵循指令更稳定的模型或关闭思考档位'
+    if (/400|invalid.{0,15}param|unsupported|thinking|reasoning|max_tokens/i.test(detail))
+      return '接口参数不兼容：请检查协议类型（OpenAI Completions / Responses / Anthropic）或关闭思考/推理开关'
+    return '请检查网络代理、接口地址（Base URL）、协议类型和模型可用性'
+  }
+  private async probeStream(
+    runtime: Awaited<ReturnType<AgentSettings['load']>>['runtime'],
+    model: Model<Api>,
+    context: Context,
+    thinking: 'off' | 'low' | 'medium' | 'high',
+    timeoutMs: number,
+    maxTokens = 64,
+  ) {
+    const started = Date.now()
+    let firstOutputMs: number | undefined
+    const signal = AbortSignal.timeout(timeoutMs)
+    const opts: SimpleStreamOptions = {
+      signal,
+      maxTokens,
+      ...(model.reasoning && thinking !== 'off' ? { reasoning: thinking } : {}),
+    }
+    const stream = runtime.streamSimple(model, context, opts)
+    for await (const event of stream) {
+      if (firstOutputMs === undefined && event.type !== 'start') firstOutputMs = Date.now() - started
+    }
+    const reply = await stream.result()
+    const durationMs = Date.now() - started
+    signal.throwIfAborted()
+    if (reply.stopReason === 'error' || reply.stopReason === 'aborted') {
+      throw new Error(reply.errorMessage || '模型未完成响应')
+    }
+    const text = reply.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('').trim()
+    return { text, durationMs, firstOutputMs: firstOutputMs ?? durationMs, stopReason: reply.stopReason }
+  }
   async testProvider(provider: string): Promise<ProviderTest> {
     const started = Date.now()
-    const { runtime, registry } = await this.models()
+    const { runtime, registry, findModel } = await this.models()
+    const prefs = this.prefs()
+    const preferred = [prefs.selection.chat, prefs.selection.background]
+      .find((sel) => sel?.provider === provider)
     const models = registry.getAll().filter((m) => m.provider === provider && m.input.includes('text'))
-    const model = models.find((m) => !m.reasoning && !/embed|image|tts|live|audio/i.test(m.id)) ?? models[0]
-    const result = (ok: boolean, message: string): ProviderTest =>
-      ({ ok, model: model?.id ?? '', durationMs: Date.now() - started, message })
+    const model =
+      (preferred ? findModel(preferred.provider, preferred.id, false) : undefined) ??
+      models.find((m) => !m.reasoning && !/embed|image|tts|live|audio/i.test(m.id)) ??
+      models[0]
+    const authSource = this.authSourceOf(runtime, provider)
+    const result = (ok: boolean, message: string, firstOutputMs?: number): ProviderTest => ({
+      ok,
+      model: model?.id ?? '',
+      baseUrl: model?.baseUrl ?? '',
+      api: model?.api ?? '',
+      authSource,
+      firstOutputMs,
+      durationMs: Date.now() - started,
+      message,
+    })
     if (!model) return result(false, '此提供商没有可用于测试的对话模型')
     if (this.disabledProviders().has(provider)) return result(false, '请在 Lcut 中恢复启用此提供商后再测试')
     if (!runtime.hasConfiguredAuth(provider)) return result(false, '请先保存有效的 API Key 或完成 pi 授权')
-    const signal = AbortSignal.timeout(15_000)
     try {
-      const reply = await runtime.completeSimple(model, {
-        messages: [{ role: 'user', timestamp: Date.now(), content: '回复 OK。' }],
-      }, { signal, maxTokens: 16 })
-      signal.throwIfAborted()
-      if (reply.stopReason === 'error' || reply.stopReason === 'aborted')
-        throw new Error(reply.errorMessage || '提供商未完成请求')
-      return result(true, '提供商已响应')
+      const probe = await this.probeStream(
+        runtime,
+        model,
+        { messages: [{ role: 'user', timestamp: Date.now(), content: '回复 OK。' }] },
+        'off',
+        20_000,
+        32,
+      )
+      return result(true, `流式接口已响应（首字 ${probe.firstOutputMs} ms）`, probe.firstOutputMs)
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error)
-      const detail = signal.aborted ? '请求超过 15 秒。' + raw : raw
-      const suggestion = /401|403|invalid.{0,10}key|unauthori[sz]ed/i.test(detail)
-        ? '请更新 API Key 或检查模型访问权限'
-        : /402|429|quota|credit|balance|billing/i.test(detail)
-          ? '请检查余额、配额和请求限流'
-          : '请检查网络代理、服务地址和模型可用性'
-      const key = this.vault.get('pi.provider.' + provider)
-      return result(false, (key ? detail.replaceAll(key, '***') : detail) +
-        '。' + suggestion + '，也可在 Lcut 中停用此提供商。')
+      const detail = this.sanitizeError(provider, raw)
+      return result(false, `${detail}。${this.suggestFix(detail, 'stream', 'off')}，也可在 Lcut 中停用此提供商。`)
+    }
+  }
+  async testRole(role: Role): Promise<RoleTestResult> {
+    const started = Date.now()
+    const { runtime, registry, findModel } = await this.models()
+    const prefs = this.prefs()
+    const disabled = this.disabledProviders()
+    const explicit = prefs.selection[role] ?? (role === 'background' ? prefs.selection.chat : null)
+    const automatic = !explicit || disabled.has(explicit.provider)
+    const thinking = role === 'background' ? prefs.highlightThinking : prefs.thinking
+    let model: Model<Api> | undefined
+    let resolveIssue: string | undefined
+    if (explicit && disabled.has(explicit.provider)) {
+      resolveIssue = `所选提供商 ${explicit.provider} 已在 Lcut 停用`
+    } else if (explicit) {
+      model = findModel(explicit.provider, explicit.id, false)
+      if (!model) resolveIssue = `模型 ${explicit.provider}/${explicit.id} 未在当前目录中找到`
+    } else {
+      model = registry.getAvailable().find((m) => !disabled.has(m.provider))
+      if (!model) resolveIssue = '当前没有已授权的可用模型'
+    }
+    if (!model) {
+      return {
+        ok: false,
+        role,
+        provider: explicit?.provider ?? '',
+        model: explicit?.id ?? '',
+        baseUrl: '',
+        api: '',
+        authSource: explicit ? this.authSourceOf(runtime, explicit.provider) : 'none',
+        thinking,
+        automatic,
+        durationMs: Date.now() - started,
+        fixAction: 'edit_provider',
+        checks: [{
+          id: 'stream',
+          label: '连接与流式响应',
+          ok: false,
+          durationMs: Date.now() - started,
+          detail: resolveIssue || '未解析到可用模型',
+          suggestion: '请在上方重新选择已授权模型，或在下方添加/修复对应提供商配置',
+        }],
+      }
+    }
+    const authSource = this.authSourceOf(runtime, model.provider)
+    const effectiveThinking = model.reasoning ? thinking : 'off'
+    const checks: RoleCheckItem[] = []
+    let fixAction: RoleTestResult['fixAction']
+
+    if (!runtime.hasConfiguredAuth(model.provider)) {
+      return {
+        ok: false,
+        role,
+        provider: model.provider,
+        model: model.id,
+        baseUrl: model.baseUrl,
+        api: model.api,
+        authSource,
+        thinking: effectiveThinking,
+        automatic,
+        durationMs: Date.now() - started,
+        fixAction: 'edit_provider',
+        checks: [{
+          id: 'stream',
+          label: '连接与流式响应',
+          ok: false,
+          durationMs: Date.now() - started,
+          detail: `提供商 ${model.provider} 尚未配置有效密钥或登录授权`,
+          suggestion: '请在下方填写并保存该提供商的 API Key 或完成登录',
+        }],
+      }
+    }
+
+    // 1. 真实流式链路检测（按该角色实际思考档位）
+    const streamStart = Date.now()
+    try {
+      const probe = await this.probeStream(
+        runtime,
+        model,
+        { messages: [{ role: 'user', timestamp: Date.now(), content: '回复 OK。' }] },
+        effectiveThinking,
+        effectiveThinking === 'off' ? 25_000 : 45_000,
+        effectiveThinking === 'off' ? 64 : 256,
+      )
+      checks.push({
+        id: 'stream',
+        label: '连接与流式响应',
+        ok: true,
+        durationMs: probe.durationMs,
+        firstOutputMs: probe.firstOutputMs,
+        detail: `首字 ${probe.firstOutputMs} ms · 总耗时 ${probe.durationMs} ms · 结束原因 ${probe.stopReason}`,
+      })
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const detail = this.sanitizeError(model.provider, raw)
+      if (/timeout|timed out|超时/i.test(detail) && effectiveThinking !== 'off' && role === 'background') fixAction = 'thinking_off'
+      else fixAction = 'edit_provider'
+      checks.push({
+        id: 'stream',
+        label: '连接与流式响应',
+        ok: false,
+        durationMs: Date.now() - streamStart,
+        detail,
+        suggestion: this.suggestFix(detail, 'stream', effectiveThinking),
+      })
+      return {
+        ok: false,
+        role,
+        provider: model.provider,
+        model: model.id,
+        baseUrl: model.baseUrl,
+        api: model.api,
+        authSource,
+        thinking: effectiveThinking,
+        automatic,
+        durationMs: Date.now() - started,
+        checks,
+        fixAction,
+      }
+    }
+
+    // 2. 后台高光角色：实测 JSON 结构化输出（与 AI 高光一致）
+    if (role === 'background') {
+      const jsonStart = Date.now()
+      try {
+        const probe = await this.probeStream(
+          runtime,
+          model,
+          {
+            messages: [{
+              role: 'user',
+              timestamp: Date.now(),
+              content: '只返回一个合法 JSON 对象，不要输出任何额外解释：{"ok":true,"status":"ready"}',
+            }],
+          },
+          effectiveThinking,
+          effectiveThinking === 'off' ? 25_000 : 45_000,
+          effectiveThinking === 'off' ? 96 : 256,
+        )
+        const parsed = parseModelJson(probe.text, probe.stopReason)
+        if (!parsed.ok) {
+          fixAction ??= effectiveThinking !== 'off' ? 'thinking_off' : 'edit_provider'
+          checks.push({
+            id: 'json',
+            label: '高光 JSON 输出',
+            ok: false,
+            durationMs: probe.durationMs,
+            firstOutputMs: probe.firstOutputMs,
+            detail: `返回内容无法解析为单个 JSON（${parsed.code}，结束原因 ${probe.stopReason}）`,
+            suggestion: this.suggestFix(parsed.code, 'json', effectiveThinking),
+          })
+        } else {
+          checks.push({
+            id: 'json',
+            label: '高光 JSON 输出',
+            ok: true,
+            durationMs: probe.durationMs,
+            firstOutputMs: probe.firstOutputMs,
+            detail: `已返回合法 JSON 对象 · ${probe.durationMs} ms`,
+          })
+        }
+      } catch (error) {
+        const raw = error instanceof Error ? error.message : String(error)
+        const detail = this.sanitizeError(model.provider, raw)
+        fixAction ??= /timeout|超时/i.test(detail) && effectiveThinking !== 'off' ? 'thinking_off' : 'edit_provider'
+        checks.push({
+          id: 'json',
+          label: '高光 JSON 输出',
+          ok: false,
+          durationMs: Date.now() - jsonStart,
+          detail,
+          suggestion: this.suggestFix(detail, 'json', effectiveThinking),
+        })
+      }
+
+      // 3. 若启用 VLM 九宫格画面复核，实测实际视觉模型是否真正接受图片输入
+      const visual = await this.visualReviewModel()
+      if (this.read().visualHighlightReview && visual) {
+        const visStart = Date.now()
+        try {
+          const probe = await this.probeStream(
+            runtime,
+            visual.model,
+            {
+              messages: [{
+                role: 'user',
+                timestamp: Date.now(),
+                content: [
+                  { type: 'text', text: '这张测试图能否正常读取？只需回复 OK。' },
+                  { type: 'image', mimeType: 'image/jpeg', data: PROBE_JPEG_BASE64 },
+                ],
+              }],
+            },
+            visual.model.reasoning ? prefs.highlightThinking : 'off',
+            35_000,
+            64,
+          )
+          checks.push({
+            id: 'vision',
+            label: `VLM 视觉复核（${visual.model.provider}/${visual.model.id}）`,
+            ok: true,
+            durationMs: probe.durationMs,
+            firstOutputMs: probe.firstOutputMs,
+            detail: `图像输入已通过 · 首字 ${probe.firstOutputMs} ms · 总耗时 ${probe.durationMs} ms`,
+          })
+        } catch (error) {
+          const raw = error instanceof Error ? error.message : String(error)
+          const detail = this.sanitizeError(visual.model.provider, raw)
+          fixAction ??= 'disable_visual'
+          checks.push({
+            id: 'vision',
+            label: `VLM 视觉复核（${visual.model.provider}/${visual.model.id}）`,
+            ok: false,
+            durationMs: Date.now() - visStart,
+            detail,
+            suggestion: this.suggestFix(detail, 'vision', prefs.highlightThinking),
+          })
+        }
+      }
+    }
+
+    return {
+      ok: checks.every((c) => c.ok),
+      role,
+      provider: model.provider,
+      model: model.id,
+      baseUrl: model.baseUrl,
+      api: model.api,
+      authSource,
+      thinking: effectiveThinking,
+      automatic,
+      durationMs: Date.now() - started,
+      checks,
+      fixAction,
+    }
+  }
+  private describeRole(
+    runtime: Awaited<ReturnType<AgentSettings['load']>>['runtime'],
+    registry: Awaited<ReturnType<AgentSettings['load']>>['registry'],
+    findModel: Awaited<ReturnType<AgentSettings['load']>>['findModel'],
+    role: Role,
+    customIds: Set<string>,
+  ): ResolvedRole | null {
+    const prefs = this.prefs()
+    const disabled = this.disabledProviders()
+    const explicit = prefs.selection[role] ?? (role === 'background' ? prefs.selection.chat : null)
+    const thinking = role === 'background' ? prefs.highlightThinking : prefs.thinking
+    const automatic = !explicit || disabled.has(explicit.provider)
+    const model = explicit && !disabled.has(explicit.provider)
+      ? findModel(explicit.provider, explicit.id, false)
+      : registry.getAvailable().find((m) => !disabled.has(m.provider))
+    if (!model) {
+      if (!explicit) return null
+      return {
+        provider: explicit.provider,
+        id: explicit.id,
+        name: explicit.id,
+        baseUrl: '',
+        api: '',
+        authSource: this.authSourceOf(runtime, explicit.provider),
+        thinking,
+        vision: false,
+        reasoning: false,
+        automatic: false,
+        ready: false,
+        custom: customIds.has(explicit.provider),
+        issue: disabled.has(explicit.provider) ? '提供商已停用' : '模型不在当前目录中',
+      }
+    }
+    const authSource = this.authSourceOf(runtime, model.provider)
+    const ready = !disabled.has(model.provider) && runtime.hasConfiguredAuth(model.provider)
+    return {
+      provider: model.provider,
+      id: model.id,
+      name: model.name,
+      baseUrl: model.baseUrl,
+      api: model.api,
+      authSource,
+      thinking: model.reasoning ? thinking : 'off',
+      vision: model.input.includes('image'),
+      reasoning: !!model.reasoning,
+      automatic,
+      ready,
+      custom: customIds.has(model.provider),
+      issue: !ready ? '未配置有效密钥或授权' : undefined,
     }
   }
   async catalog(): Promise<Catalog> {
-    const { runtime, registry, presets, format } = await this.models()
+    const { runtime, registry, presets, findModel, format } = await this.models()
     const disabled = this.disabledProviders()
     const prefs = this.prefs(),
       available = new Set(registry.getAvailable().map((m) => m.provider + '\n' + m.id))
-    const models = registry.getAll().map((m) => ({
+    const customStored = this.readCustomProviders()
+    const customIds = new Set(customStored.map((c) => c.id))
+    const customProviders: CustomProvider[] = customStored.map((c) => ({
+      ...c,
+      hasKey: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + c.id),
+    }))
+    const allModels = registry.getAll()
+    const models = allModels.map((m) => ({
       provider: m.provider,
       id: m.id,
       name: m.name,
@@ -274,19 +766,62 @@ export class AgentSettings {
         audio: true,
         vision: false,
       })
-    const providers = runtime.getProviders().map((p) => ({
-      id: p.id,
-      name: registry.getProviderDisplayName(p.id),
-      oauth: !!p.auth.oauth,
-      signedIn: runtime.isUsingOAuth(p.id),
-      disabled: disabled.has(p.id),
-      ready: !disabled.has(p.id) && runtime.hasConfiguredAuth(p.id),
-      local: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + p.id),
-    }))
+    const byProvider = new Map<string, Model<Api>[]>()
+    for (const m of allModels) {
+      const list = byProvider.get(m.provider)
+      if (list) list.push(m)
+      else byProvider.set(m.provider, [m])
+    }
+    const providers = runtime.getProviders().map((p) => {
+      const list = byProvider.get(p.id) ?? []
+      const first = list[0]
+      return {
+        id: p.id,
+        name: registry.getProviderDisplayName(p.id),
+        oauth: !!p.auth.oauth,
+        signedIn: runtime.isUsingOAuth(p.id),
+        disabled: disabled.has(p.id),
+        ready: !disabled.has(p.id) && runtime.hasConfiguredAuth(p.id),
+        local: !!this.db.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + p.id),
+        baseUrl: first?.baseUrl ?? '',
+        api: first?.api ?? '',
+        authSource: this.authSourceOf(runtime, p.id),
+        modelCount: list.length,
+        custom: customIds.has(p.id),
+      }
+    })
     const enabled = this.read().visualHighlightReview
     const visual = await this.visualReviewModel()
     const model = visual ? { provider: visual.model.provider, id: visual.model.id } : null
-    return { ...prefs, models, providers, highlightReview: { enabled, model } }
+    const visualResolved: ResolvedRole | null = visual
+      ? {
+          provider: visual.model.provider,
+          id: visual.model.id,
+          name: visual.model.name,
+          baseUrl: visual.model.baseUrl,
+          api: visual.model.api,
+          authSource: this.authSourceOf(runtime, visual.model.provider),
+          thinking: visual.model.reasoning ? prefs.highlightThinking : 'off',
+          vision: true,
+          reasoning: !!visual.model.reasoning,
+          automatic: false,
+          ready: true,
+          custom: customIds.has(visual.model.provider),
+        }
+      : null
+    return {
+      ...prefs,
+      models,
+      providers,
+      highlightReview: { enabled, model },
+      customProviders,
+      runtimeError: runtime.getError() ?? null,
+      resolved: {
+        chat: this.describeRole(runtime, registry, findModel, 'chat', customIds),
+        background: this.describeRole(runtime, registry, findModel, 'background', customIds),
+        visual: visualResolved,
+      },
+    }
   }
   private loginFlow?: {
     view: ProviderLogin

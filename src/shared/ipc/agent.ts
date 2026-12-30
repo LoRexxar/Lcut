@@ -161,14 +161,73 @@ const session = z.uuid()
 export const engineMode = z.enum(['off', ...asrEngine.options])
 const choice = z.object({ provider: z.string().min(1).max(160), id: z.string().min(1).max(500) })
 export type ModelChoice = z.infer<typeof choice>
+export type AuthSource = 'lcut' | 'oauth' | 'pi_or_env' | 'none'
+export type CustomProviderApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages'
+export const customProviderModelSchema = z.object({
+  id: z.string().trim().min(1).max(200),
+  name: z.string().trim().max(200).optional(),
+  vision: z.boolean().default(false),
+  reasoning: z.boolean().default(false),
+})
+export const customProviderInput = z.object({
+  id: z.string().trim().regex(/^custom-[a-z0-9-]+$/).max(80).optional(),
+  name: z.string().trim().min(1).max(80),
+  api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']).default('openai-completions'),
+  baseUrl: z.string().trim().url().max(500).refine((url) => /^https?:\/\//i.test(url), '接口地址必须以 http:// 或 https:// 开头'),
+  key: z.string().trim().max(8192).optional(),
+  models: z.array(customProviderModelSchema).min(1).max(50),
+})
+export type CustomProvider = {
+  id: string
+  name: string
+  api: CustomProviderApi
+  baseUrl: string
+  hasKey: boolean
+  models: { id: string; name: string; vision: boolean; reasoning: boolean }[]
+}
+export type ResolvedRole = {
+  provider: string
+  id: string
+  name: string
+  baseUrl: string
+  api: string
+  authSource: AuthSource
+  thinking: 'off' | 'low' | 'medium' | 'high'
+  vision: boolean
+  reasoning: boolean
+  automatic: boolean
+  ready: boolean
+  custom: boolean
+  issue?: string
+}
 export type HighlightReviewConfig = { enabled: boolean; model: ModelChoice | null }
 export type Catalog = {
   models: (ModelChoice & { name: string; ready: boolean; audio: boolean; vision: boolean; reasoning: boolean })[]
-  providers: { id: string; name: string; ready: boolean; disabled: boolean; local: boolean; oauth: boolean; signedIn: boolean }[]
+  providers: {
+    id: string
+    name: string
+    ready: boolean
+    disabled: boolean
+    local: boolean
+    oauth: boolean
+    signedIn: boolean
+    baseUrl?: string
+    api?: string
+    authSource?: AuthSource
+    modelCount?: number
+    custom?: boolean
+  }[]
   selection: Record<'chat' | 'background' | 'audio', ModelChoice | null>
   thinking: 'off' | 'low' | 'medium' | 'high'
   highlightThinking: 'off' | 'low' | 'medium' | 'high'
   highlightReview: HighlightReviewConfig
+  customProviders?: CustomProvider[]
+  runtimeError?: string | null
+  resolved?: {
+    chat: ResolvedRole | null
+    background: ResolvedRole | null
+    visual: ResolvedRole | null
+  }
 }
 export type ProviderLogin = {
   provider: string
@@ -178,7 +237,39 @@ export type ProviderLogin = {
   link: boolean
   prompt?: { label: string; secret: boolean; options?: { id: string; label: string }[] }
 }
-export type ProviderTest = { ok: boolean; model: string; durationMs: number; message: string }
+export type ProviderTest = {
+  ok: boolean
+  model: string
+  durationMs: number
+  message: string
+  baseUrl?: string
+  api?: string
+  authSource?: AuthSource
+  firstOutputMs?: number
+}
+export type RoleCheckItem = {
+  id: 'stream' | 'json' | 'vision'
+  label: string
+  ok: boolean
+  durationMs: number
+  firstOutputMs?: number
+  detail: string
+  suggestion?: string
+}
+export type RoleTestResult = {
+  ok: boolean
+  role: 'chat' | 'background'
+  provider: string
+  model: string
+  baseUrl: string
+  api: string
+  authSource: AuthSource
+  thinking: string
+  automatic: boolean
+  durationMs: number
+  checks: RoleCheckItem[]
+  fixAction?: 'disable_visual' | 'thinking_off' | 'edit_provider'
+}
 export const skillName = z.string().trim().min(1).max(128)
 export type SkillInfo = {
   name: string
@@ -190,6 +281,7 @@ export type SkillInfo = {
 export type SkillCatalog = { selected: string; enabled: string[]; skills: SkillInfo[] }
 export const agentInputs = {
   aiCatalog: z.undefined(),
+  aiReloadCatalog: z.undefined(),
   setVisualHighlightReview: z.boolean(),
   setHighlightThinking: z.enum(['off', 'low', 'medium', 'high']),
   aiLogin: z.string().min(1).max(160),
@@ -205,6 +297,9 @@ export const agentInputs = {
   }),
   aiProviderKey: z.object({ provider: z.string().min(1).max(160), key: z.string().trim().max(8192) }),
   aiTestProvider: z.string().min(1).max(160),
+  aiTestRole: z.enum(['chat', 'background']),
+  aiSaveCustomProvider: customProviderInput,
+  aiDeleteCustomProvider: z.string().trim().regex(/^custom-[a-z0-9-]+$/).max(80),
   aiDisableProvider: z.object({ provider: z.string().min(1).max(160), disabled: z.boolean() }),
   automation: z.object({
     autoAsr: engineMode,
@@ -278,11 +373,15 @@ export interface AgentResults {
   aiLoginCancel: void
   aiLogout: void
   aiCatalog: Catalog
+  aiReloadCatalog: Catalog
   setVisualHighlightReview: void
   setHighlightThinking: void
   aiChoose: void
   aiProviderKey: void
   aiTestProvider: ProviderTest
+  aiTestRole: RoleTestResult
+  aiSaveCustomProvider: CustomProvider
+  aiDeleteCustomProvider: void
   aiDisableProvider: void
   automation: void
   asrPriority: AsrPriority

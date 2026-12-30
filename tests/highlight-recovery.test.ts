@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import { mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -433,6 +436,151 @@ test('后台高光思考档位独立于对话模型，aiSummary resume 模式复
     await queue.stop()
     await media.stop()
     await tools.stop()
+    store.sqlite.close()
+  }
+})
+
+test('自定义兼容服务 CRUD、真实路径角色诊断（流式/JSON/视觉）与一键修复建议', async () => {
+  let mode: 'ok' | 'reject_vision' | 'bad_json' | 'unauthorized' = 'ok'
+  const seenRequests: { model: string; hasImage: boolean; auth: string }[] = []
+  const sse = (text: string) =>
+    `data: ${JSON.stringify({ id: 'diag', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\n` +
+    `data: ${JSON.stringify({ id: 'diag', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`
+
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c)
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      model: string
+      messages: { role: string; content: string | { type: string; text?: string }[] }[]
+    }
+    const last = body.messages.at(-1)!
+    const hasImage = Array.isArray(last.content) && last.content.some((p) => p.type === 'image_url')
+    const text = typeof last.content === 'string'
+      ? last.content
+      : last.content.map((p) => p.text ?? '').join('')
+    seenRequests.push({ model: body.model, hasImage, auth: String(req.headers.authorization ?? '') })
+
+    if (mode === 'unauthorized') {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'Invalid secret sk-test-custom-secret-999' } }))
+      return
+    }
+    if (hasImage && mode === 'reject_vision') {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'image_url is not supported by this gateway' } }))
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (text.includes('JSON')) {
+      res.end(sse(mode === 'bad_json' ? '好的，这是测试结果，并非合法 JSON。' : '{"ok":true,"status":"ready"}'))
+      return
+    }
+    res.end(sse('OK'))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+
+  const store = openDatabase(':memory:', migrations)
+  const testVault = {
+    get: (k: string) => {
+      const row = store.sqlite.prepare('SELECT ciphertext FROM vault_entries WHERE key=?').get(k) as { ciphertext: Buffer } | undefined
+      return row?.ciphertext.toString('utf8')
+    },
+    set: (k: string, v: string) => {
+      store.sqlite.prepare('INSERT OR REPLACE INTO vault_entries(key,ciphertext) VALUES(?,?)').run(k, Buffer.from(v, 'utf8'))
+    },
+    remove: (k: string) => {
+      store.sqlite.prepare('DELETE FROM vault_entries WHERE key=?').run(k)
+    },
+  }
+  const ai = new AgentSettings(store.sqlite, testVault)
+  try {
+    // 1. 新增自定义 OpenAI 兼容提供商（含视觉模型与推理模型）
+    const saved = await ai.saveCustomProvider({
+      name: '测试中转',
+      api: 'openai-completions',
+      baseUrl,
+      key: 'sk-test-custom-secret-999',
+      models: [
+        { id: 'relay-vision', name: 'Relay Vision', vision: true, reasoning: false },
+        { id: 'relay-reason', name: 'Relay Reason', vision: false, reasoning: true },
+      ],
+    })
+    const customId = saved.id
+    assert.equal(saved.hasKey, true)
+    assert.equal(saved.models.length, 2)
+    const afterSave = await ai.catalog()
+    assert.equal(afterSave.customProviders?.length, 1)
+    assert.ok(afterSave.models.some((m) => m.provider === customId && m.id === 'relay-vision' && m.vision && m.ready))
+
+    // 2. 设为 chat 和 background，核实 catalog().resolved 精确暴露生效端点与来源
+    await ai.choose({ role: 'chat', model: { provider: customId, id: 'relay-vision' } })
+    await ai.choose({ role: 'background', model: { provider: customId, id: 'relay-vision' } })
+    ai.setVisualHighlightReview(true)
+    const cat = await ai.catalog()
+    assert.equal(cat.resolved?.chat?.provider, customId)
+    assert.equal(cat.resolved?.chat?.baseUrl, baseUrl)
+    assert.equal(cat.resolved?.chat?.api, 'openai-completions')
+    assert.equal(cat.resolved?.chat?.authSource, 'lcut')
+    assert.equal(cat.resolved?.chat?.vision, true)
+    assert.equal(cat.resolved?.visual?.id, 'relay-vision')
+
+    // 3. 全部正常：chat 流式通过；background 三项（流式 + JSON + 视觉九宫格）全通过
+    const chatOk = await ai.testRole('chat')
+    assert.equal(chatOk.ok, true)
+    assert.equal(chatOk.checks.length, 1)
+    assert.equal(chatOk.checks[0].id, 'stream')
+    assert.equal(typeof chatOk.checks[0].firstOutputMs, 'number')
+
+    const bgOk = await ai.testRole('background')
+    assert.equal(bgOk.ok, true)
+    assert.deepEqual(bgOk.checks.map((c) => [c.id, c.ok]), [['stream', true], ['json', true], ['vision', true]])
+    assert.ok(seenRequests.some((r) => r.hasImage && r.auth === 'Bearer sk-test-custom-secret-999'))
+
+    // 4. 网关拒绝 image_url -> stream & json 通过，vision 失败，并给出 disable_visual 一键修复动作
+    mode = 'reject_vision'
+    const bgVisFail = await ai.testRole('background')
+    assert.equal(bgVisFail.ok, false)
+    assert.deepEqual(bgVisFail.checks.map((c) => [c.id, c.ok]), [['stream', true], ['json', true], ['vision', false]])
+    assert.equal(bgVisFail.fixAction, 'disable_visual')
+
+    // 关闭视觉复核后再测 -> 跳过 vision 检查并直接通过
+    ai.setVisualHighlightReview(false)
+    const bgNoVis = await ai.testRole('background')
+    assert.equal(bgNoVis.ok, true)
+    assert.deepEqual(bgNoVis.checks.map((c) => c.id), ['stream', 'json'])
+
+    // 5. 模型输出非 JSON -> stream 通过，json 失败并指出 json_parse_error
+    mode = 'bad_json'
+    const bgJsonFail = await ai.testRole('background')
+    assert.equal(bgJsonFail.ok, false)
+    assert.equal(bgJsonFail.checks[0].ok, true)
+    assert.equal(bgJsonFail.checks[1].ok, false)
+    assert.match(bgJsonFail.checks[1].detail, /json_parse_error/)
+
+    // 6. 401 鉴权失败 -> 错误信息脱敏不泄露密钥，并给出 edit_provider 修复动作
+    mode = 'unauthorized'
+    const chatAuthFail = await ai.testRole('chat')
+    assert.equal(chatAuthFail.ok, false)
+    assert.equal(chatAuthFail.fixAction, 'edit_provider')
+    assert.ok(!chatAuthFail.checks[0].detail.includes('sk-test-custom-secret-999'))
+    assert.match(chatAuthFail.checks[0].detail, /\*\*\*/)
+
+    // 7. 刷新目录与删除自定义提供商（自动清理 vault key 与已选模型）
+    const reloaded = await ai.reloadCatalog()
+    assert.equal(reloaded.customProviders?.length, 1)
+    await ai.deleteCustomProvider(customId)
+    const deleted = await ai.catalog()
+    assert.equal(deleted.customProviders?.length, 0)
+    assert.equal(deleted.selection.chat, null)
+    assert.equal(deleted.selection.background, null)
+    assert.equal(store.sqlite.prepare('SELECT 1 FROM vault_entries WHERE key=?').get('pi.provider.' + customId), undefined)
+  } finally {
+    server.close()
+    await ai.stop()
     store.sqlite.close()
   }
 })

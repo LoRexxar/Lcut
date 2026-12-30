@@ -12,70 +12,335 @@ import {
   Scissors,
   Download,
   FileText,
+  RefreshCw,
+  Activity,
 } from 'lucide-react'
 import { Pill, Empty, Segments } from '../ui'
 import { useEffect, useRef, useState } from 'react'
-import type { AiSettings, LibraryOperation, Card, ChatItem, SessionRow, SessionView } from '../../../shared/ipc/agent'
+import type {
+  AiSettings,
+  AuthSource,
+  LibraryOperation,
+  Card,
+  ChatItem,
+  ResolvedRole,
+  RoleTestResult,
+  SessionRow,
+  SessionView,
+} from '../../../shared/ipc/agent'
 import { platforms } from '../../../shared/platforms'
 import { media, useActions } from './common'
 import { preciseTime } from './ClipPlayer'
 import './agent.css'
 import { ModelPicker, useModelCatalog } from './ModelPicker'
 import { ProviderAccess } from './ProviderAccess'
+import { CustomProviders } from './CustomProviders'
 import { HighlightSkillPreferences } from './HighlightSkills'
+
+const authSourceText: Record<AuthSource, string> = {
+  lcut: 'Lcut 加密密钥',
+  oauth: '本机 pi OAuth',
+  pi_or_env: '本机 pi / 环境变量',
+  none: '未授权',
+}
+
+function RoleMetaStrip({ role, label }: { role: ResolvedRole | null | undefined; label?: string }) {
+  if (!role) {
+    return (
+      <div className="model-meta-strip">
+        <span className="form-error">{label ? `${label}：` : ''}未解析到可用模型，请先在下方授权提供商或添加自定义服务</span>
+      </div>
+    )
+  }
+  return (
+    <div className="model-meta-strip">
+      {label && <b>{label}</b>}
+      <span>实际生效：<code>{role.provider}/{role.id}</code></span>
+      {role.automatic && <Pill tone="warn">自动回退选择</Pill>}
+      {role.issue && <Pill tone="bad">{role.issue}</Pill>}
+      {role.api && <span>协议：<code>{role.api}</code></span>}
+      {role.baseUrl && <span>地址：<code>{role.baseUrl}</code></span>}
+      <span>鉴权：{role.custom && role.authSource !== 'lcut' ? '自定义无密钥/本地' : authSourceText[role.authSource]}</span>
+      {role.vision && <Pill>视觉</Pill>}
+      {role.reasoning && <Pill>推理 · {role.thinking}</Pill>}
+    </div>
+  )
+}
+
+function RoleDiagnosticCard({
+  result,
+  busy,
+  onDisableVisual,
+  onThinkingOff,
+  onLocateProvider,
+}: {
+  result: RoleTestResult
+  busy: boolean
+  onDisableVisual: () => void
+  onThinkingOff: () => void
+  onLocateProvider: (provider: string) => void
+}) {
+  return (
+    <div className="role-test-box" role="status">
+      <div className="role-check-head">
+        <Pill tone={result.ok ? 'good' : 'bad'}>{result.ok ? '实测全部通过' : '发现配置问题'}</Pill>
+        {result.provider && <code>{result.provider}/{result.model}</code>}
+        <small>总耗时 {result.durationMs} ms · 思考档位 {result.thinking}</small>
+      </div>
+      {(result.baseUrl || result.api) && (
+        <div className="model-meta-strip">
+          {result.api && <span>协议：<code>{result.api}</code></span>}
+          {result.baseUrl && <span>地址：<code>{result.baseUrl}</code></span>}
+          <span>鉴权：{authSourceText[result.authSource]}</span>
+        </div>
+      )}
+      <div className="role-checks">
+        {result.checks.map((item) => (
+          <div key={item.id} className="role-check-row">
+            <div className="role-check-head">
+              <Pill tone={item.ok ? 'good' : 'bad'}>{item.ok ? '通过' : '失败'}</Pill>
+              <b>{item.label}</b>
+              <small>{item.durationMs} ms</small>
+            </div>
+            <small className={item.ok ? undefined : 'form-error'}>{item.detail}</small>
+            {item.suggestion && <small>建议：{item.suggestion}</small>}
+          </div>
+        ))}
+      </div>
+      {!result.ok && (
+        <div className="buttons">
+          {result.fixAction === 'disable_visual' && (
+            <button type="button" className="sm primary" disabled={busy} onClick={onDisableVisual}>
+              一键关闭 VLM 视觉复核
+            </button>
+          )}
+          {result.fixAction === 'thinking_off' && (
+            <button type="button" className="sm primary" disabled={busy} onClick={onThinkingOff}>
+              一键将高光思考切为关闭
+            </button>
+          )}
+          {result.provider && (
+            <button type="button" className="sm" disabled={busy} onClick={() => onLocateProvider(result.provider)}>
+              定位并修改此提供商
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export function AgentPreferences() {
   const modelCatalog = useModelCatalog()
-  const review = modelCatalog.catalog?.highlightReview
-  const highlightThinking = modelCatalog.catalog?.highlightThinking ?? 'off'
-  const { act, busy } = useActions()
+  const catalog = modelCatalog.catalog
+  const review = catalog?.highlightReview
+  const highlightThinking = catalog?.highlightThinking ?? 'off'
+  const { act, busy, setNotice } = useActions()
+  const [testingRole, setTestingRole] = useState<'chat' | 'background' | 'all'>()
+  const [roleResults, setRoleResults] = useState<Partial<Record<'chat' | 'background', RoleTestResult>>>({})
+  const [focusProvider, setFocusProvider] = useState<string>()
+  const [editCustomId, setEditCustomId] = useState<string>()
+
+  const locateProvider = (provider: string) => {
+    if (catalog?.customProviders?.some((c) => c.id === provider)) {
+      setEditCustomId(provider)
+    } else {
+      setFocusProvider(provider)
+    }
+  }
+
+  const testOne = async (role: 'chat' | 'background') => {
+    setTestingRole(role)
+    try {
+      const res = await media('aiTestRole', role)
+      setRoleResults((prev) => ({ ...prev, [role]: res }))
+    } finally {
+      setTestingRole(undefined)
+    }
+  }
+
+  const testAll = () =>
+    void act(async () => {
+      setTestingRole('all')
+      try {
+        const chatRes = await media('aiTestRole', 'chat')
+        setRoleResults((prev) => ({ ...prev, chat: chatRes }))
+        const bgRes = await media('aiTestRole', 'background')
+        setRoleResults((prev) => ({ ...prev, background: bgRes }))
+      } finally {
+        setTestingRole(undefined)
+      }
+    })
+
+  const reloadAll = () =>
+    void act(async () => {
+      await media('aiReloadCatalog', undefined)
+      await modelCatalog.reload()
+      setRoleResults({})
+      setNotice('模型目录已刷新')
+    })
+
   return (
     <div className="media-stack">
       <section className="panel media-box media-stack" id="settings-models" tabIndex={-1}>
-        <h2>模型与视觉复核</h2>
-        <div className="agent-models">
-          <ModelPicker role="chat" label="主对话模型" {...modelCatalog} />
-          <ModelPicker role="background" label="后台摘要模型" {...modelCatalog} />
+        <header className="provider-heading">
+          <h2>模型配置与连通性诊断</h2>
+          <div className="buttons">
+            <button type="button" className="sm" disabled={busy || !!testingRole} onClick={reloadAll}>
+              <RefreshCw size={14} /> 刷新目录
+            </button>
+            <button type="button" className="sm primary" disabled={busy || !!testingRole || !catalog} onClick={testAll}>
+              <Activity size={14} /> {testingRole === 'all' ? '正在实测…' : '实测当前配置'}
+            </button>
+          </div>
+        </header>
+        <small>实测会使用与「AI 助手」「AI 高光」完全一致的流式链路、思考档位、JSON 校验及 VLM 图像输入，定位真实调用报错。</small>
+
+        {catalog?.runtimeError && (
+          <div className="errorText" role="alert">
+            本机 pi 配置文件存在异常：{catalog.runtimeError}
+          </div>
+        )}
+
+        <div className="model-role-card">
+          <div className="media-row">
+            <div className="model-role-title">
+              <b>主对话模型</b>
+              <small>用于 AI 助手对话、工具调用与方案起草</small>
+            </div>
+            <div className="buttons">
+              <ModelPicker role="chat" label="选择模型" {...modelCatalog} />
+              <button
+                type="button"
+                className="sm"
+                disabled={busy || !!testingRole || !catalog}
+                onClick={() => void act(() => testOne('chat'))}
+              >
+                {testingRole === 'chat' ? '实测中…' : '实测对话'}
+              </button>
+            </div>
+          </div>
+          <RoleMetaStrip role={catalog?.resolved?.chat} />
+          {roleResults.chat && (
+            <RoleDiagnosticCard
+              result={roleResults.chat}
+              busy={busy}
+              onDisableVisual={() => {}}
+              onThinkingOff={() => {}}
+              onLocateProvider={locateProvider}
+            />
+          )}
         </div>
-        <div className="media-row">
-          <label className="agent-visual-review">
-            <input type="checkbox" role="switch" checked={review?.enabled ?? true} disabled={busy || !review}
-              onChange={(event) => {
-                const enabled = event.target.checked
+
+        <div className="model-role-card">
+          <div className="media-row">
+            <div className="model-role-title">
+              <b>后台摘要与高光模型</b>
+              <small>用于 AI 高光分析、字幕精校与多平台文案生成</small>
+            </div>
+            <div className="buttons">
+              <ModelPicker role="background" label="选择模型" {...modelCatalog} />
+              <button
+                type="button"
+                className="sm"
+                disabled={busy || !!testingRole || !catalog}
+                onClick={() => void act(() => testOne('background'))}
+              >
+                {testingRole === 'background' ? '实测中…' : '实测高光链路'}
+              </button>
+            </div>
+          </div>
+          <div className="media-row">
+            <label className="agent-visual-review">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={review?.enabled ?? true}
+                disabled={busy || !review}
+                onChange={(event) => {
+                  const enabled = event.target.checked
+                  void act(async () => {
+                    await media('setVisualHighlightReview', enabled)
+                    await modelCatalog.reload()
+                    setRoleResults((prev) => ({ ...prev, background: undefined }))
+                  })
+                }}
+              />
+              VLM 九宫格画面复核
+            </label>
+            <label className="buttons">
+              <small>高光分析思考档位</small>
+              <select
+                aria-label="高光分析思考档位"
+                value={highlightThinking}
+                disabled={busy || !catalog}
+                onChange={(event) => {
+                  const level = event.target.value as 'off' | 'low' | 'medium' | 'high'
+                  void act(async () => {
+                    await media('setHighlightThinking', level)
+                    await modelCatalog.reload()
+                    setRoleResults((prev) => ({ ...prev, background: undefined }))
+                  })
+                }}
+              >
+                <option value="off">关闭（推荐，更快更稳）</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+          </div>
+          {highlightThinking !== 'off' && (
+            <small role="status">提示：部分推理模型仅支持开启/关闭思考，low/medium 也会以完整思考运行，可能拉长高光分析耗时。</small>
+          )}
+          <RoleMetaStrip role={catalog?.resolved?.background} label="文本/JSON" />
+          {review && (
+            review.enabled ? (
+              catalog?.resolved?.visual ? (
+                <RoleMetaStrip role={catalog.resolved.visual} label="视觉复核" />
+              ) : (
+                <small role="status">视觉复核：当前模型未声明支持图像输入，将自动降级为多阶段文本与韵律终审</small>
+              )
+            ) : (
+              <small role="status">视觉复核：已关闭，使用多阶段文本与韵律终审</small>
+            )
+          )}
+          {roleResults.background && (
+            <RoleDiagnosticCard
+              result={roleResults.background}
+              busy={busy}
+              onDisableVisual={() =>
                 void act(async () => {
-                  await media('setVisualHighlightReview', enabled)
+                  await media('setVisualHighlightReview', false)
                   await modelCatalog.reload()
+                  setRoleResults((prev) => ({ ...prev, background: undefined }))
+                  setNotice('已关闭 VLM 九宫格画面复核')
                 })
-              }} />
-            VLM 九宫格画面复核
-          </label>
-          <label className="buttons">
-            <small>高光分析思考档位</small>
-            <select
-              aria-label="高光分析思考档位"
-              value={highlightThinking}
-              disabled={busy || !modelCatalog.catalog}
-              onChange={(event) => {
-                const level = event.target.value as 'off' | 'low' | 'medium' | 'high'
+              }
+              onThinkingOff={() =>
                 void act(async () => {
-                  await media('setHighlightThinking', level)
+                  await media('setHighlightThinking', 'off')
                   await modelCatalog.reload()
+                  setRoleResults((prev) => ({ ...prev, background: undefined }))
+                  setNotice('已将高光分析思考档位切为关闭')
                 })
-              }}
-            >
-              <option value="off">关闭（推荐，更快更稳）</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-            </select>
-          </label>
+              }
+              onLocateProvider={locateProvider}
+            />
+          )}
         </div>
-        {highlightThinking !== 'off' && <small role="status">提示：部分推理模型仅支持开启/关闭思考，low/medium 也会以完整思考运行，可能显著拉长高光分析耗时。</small>}
-        {review && <small role="status">{!review.enabled ? '已关闭 · 使用多阶段文本与韵律终审'
-          : review.model ? '已就绪 · 使用 ' + review.model.provider + '/' + review.model.id + ' 抽帧复核候选高光'
-            : '当前模型未就绪或暂不支持图像输入，将使用多阶段文本与韵律终审'}</small>}
       </section>
-      <ProviderAccess {...modelCatalog} />
+      <CustomProviders
+        catalog={catalog}
+        reload={modelCatalog.reload}
+        editId={editCustomId}
+        onClearEdit={() => setEditCustomId(undefined)}
+      />
+      <ProviderAccess
+        {...modelCatalog}
+        focusProvider={focusProvider}
+        onFocused={() => setFocusProvider(undefined)}
+      />
       <div id="settings-highlights" tabIndex={-1}><HighlightSkillPreferences /></div>
       <div id="settings-automation" tabIndex={-1}><DirectoryScope field="autoHighlights" /></div>
     </div>

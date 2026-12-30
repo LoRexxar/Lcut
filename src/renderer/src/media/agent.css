@@ -460,12 +460,15 @@
   right: 0;
 }
 
-.provider-heading {
+.provider-heading,
+.panel > header.provider-heading {
   display: flex;
   justify-content: space-between;
   gap: 8px 16px;
   align-items: center;
   flex-wrap: wrap;
+  padding: 0;
+  border-bottom: 0;
 }
 
 .provider-heading h2 {
@@ -582,3 +585,130 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Model Role Diagnostics & Custom Providers */
+.model-role-card {
+  display: grid;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+}
+
+.model-role-card > .media-row {
+  padding: 0;
+  border-top: 0;
+}
+
+.model-role-card > .media-row + .media-row {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.model-role-title {
+  display: grid;
+  gap: 2px;
+}
+
+.model-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+[data-theme='dark'] .model-meta-strip {
+  background: var(--soft);
+}
+
+.model-meta-strip b {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.model-meta-strip code {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.role-test-box {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+  background: var(--paper);
+}
+
+.role-checks {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.role-check-row {
+  display: grid;
+  gap: 4px;
+}
+
+.role-check-row + .role-check-row {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.role-check-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.role-check-head small {
+  margin-left: auto;
+  font-family: var(--font-mono);
+}
+
+.role-check-detail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.custom-provider-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+}
+
+.custom-provider-list {
+  display: grid;
+  gap: 8px;
+}
+
+.custom-provider-item {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+}
+
+.custom-provider-item > .media-row {
+  padding: 0;
+}
+
